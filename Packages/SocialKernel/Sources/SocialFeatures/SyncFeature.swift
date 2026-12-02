@@ -61,6 +61,14 @@ public struct SyncFeature {
         /// failed: the sender is the only one I know serves it, so it is asked again when it is
         /// next reachable. Bounded at `maxAwaitingRoster`, oldest dropped.
         public var awaitingRoster: [NudgeKey] = []
+        /// Outbox rows proved delivered while this store runs. The row's delete is asynchronous, so
+        /// this is what keeps a retry pass that starts right after the proof from resending it.
+        /// Cleared past `maxOutboxSettled` (by then the deletes have long landed).
+        public var outboxSettled: Set<OutboxKey> = []
+        /// Rows handed to the mesh at publish while their recipient had no path, in publish order.
+        /// The mesh keeps the newest `MeshClient.pathlessQueueDepth` per recipient and sends them
+        /// when the path appears, so the recipient becoming reachable counts as their try.
+        public var outboxQueued: [OutboxKey] = []
 
         public init(me: IdentityHash, book: CircleBook = CircleBook(), friends: Set<IdentityHash> = [],
                     held: [RecordEnvelope] = []) {
@@ -75,6 +83,20 @@ public struct SyncFeature {
         public var scope: SocialKernel.Scope
         public var sender: IdentityHash
     }
+
+    /// One outbox row: a record I published and a recipient it is owed to.
+    public struct OutboxKey: Hashable, Sendable {
+        public var record: RecordID
+        public var recipient: IdentityHash
+
+        public init(record: RecordID, recipient: IdentityHash) {
+            self.record = record
+            self.recipient = recipient
+        }
+    }
+
+    /// Proved rows remembered in state, at most.
+    public static let maxOutboxSettled = 4096
 
     public enum Action: Sendable {
         /// Rebuild the book from the store, install the serve responder, subscribe to incoming.
@@ -96,6 +118,12 @@ public struct SyncFeature {
         case pulled(SyncReply, scope: SocialKernel.Scope, from: IdentityHash)
         /// A pull of `scope` reached nobody (the server, its retries, and one other member).
         case pullFailed(SocialKernel.Scope, from: IdentityHash)
+        /// A publish handed these rows to the mesh while their recipient had no path.
+        case outboxQueued([OutboxKey])
+        /// `Outbox.reachableSettleDelay` after `peer` became reachable (nil: after the transport came
+        /// online): retry its rows (every row); `flushed` are the ones the mesh held for `peer` and
+        /// sent as the path appeared.
+        case outboxRetry(IdentityHash?, flushed: [OutboxKey])
 
         @CasePathable
         public enum Delegate: Equatable, Sendable {
@@ -106,6 +134,7 @@ public struct SyncFeature {
 
     @Dependency(\.meshClient) var mesh
     @Dependency(\.recordStore) var recordStore
+    @Dependency(\.outboxStore) var outbox
     @Dependency(\.continuousClock) var clock
     @Dependency(\.date.now) var now
 
@@ -122,9 +151,9 @@ public struct SyncFeature {
                         let rosters = try await recordStore.all([.roster]).compactMap { $0.decode(RosterBody.self) }
                         await send(.bookLoaded(CircleBook.rebuild(from: rosters)))
                     },
-                    .run { [mesh, recordStore] _ in
+                    .run { [mesh, recordStore, outbox] _ in
                         await mesh.serve { request, requester in
-                            await Self.respond(to: request, requester: requester, store: recordStore)
+                            await Self.respond(to: request, requester: requester, store: recordStore, outbox: outbox)
                         }
                     },
                     .run { [mesh] send in
@@ -132,7 +161,10 @@ public struct SyncFeature {
                             await send(.mesh(event))
                         }
                     }
-                    .cancellable(id: CancelID.incoming, cancelInFlight: true)
+                    .cancellable(id: CancelID.incoming, cancelInFlight: true),
+                    // Launch: whatever the last run left owed goes again (nothing it sent is still
+                    // waiting in memory, so the retry gap does not apply).
+                    outboxPass(state, launch: true)
                 )
 
             case let .bookLoaded(book):
@@ -150,10 +182,35 @@ public struct SyncFeature {
                 if record.kind == .roster, let roster = record.decode(RosterBody.self) {
                     state.book.apply(roster)
                 }
+                let createdAt = Self.millis(now)
                 return .concatenate(
                     store([record]),
-                    .run { [mesh] _ in await mesh.deliver(record, recipients) }
+                    // Owed rows are written BEFORE the send: a crash between the two loses nothing.
+                    .run { [mesh, outbox] send in
+                        if !recipients.isEmpty { try? await outbox.enqueue(record.id, recipients, createdAt) }
+                        var pathless: [IdentityHash] = []
+                        for recipient in recipients where !(await mesh.hasPath(recipient)) {
+                            pathless.append(recipient)
+                        }
+                        await mesh.deliver(record, recipients)
+                        let onAir = recipients.filter { !pathless.contains($0) }
+                        if !onAir.isEmpty { try? await outbox.markTried(record.id, onAir, createdAt) }
+                        if !pathless.isEmpty {
+                            await send(.outboxQueued(pathless.map { OutboxKey(record: record.id, recipient: $0) }))
+                        }
+                    }
                 )
+
+            case let .outboxQueued(keys):
+                state.outboxQueued += keys.filter { !state.outboxSettled.contains($0) }
+                return .none
+
+            case let .mesh(.delivered(id, recipient)):
+                let key = OutboxKey(record: id, recipient: recipient)
+                if state.outboxSettled.count >= Self.maxOutboxSettled { state.outboxSettled = [] }
+                state.outboxSettled.insert(key)
+                state.outboxQueued.removeAll { $0 == key }
+                return .run { [outbox] _ in try? await outbox.settle([id], recipient) }
 
             case let .mesh(.recordReceived(bytes, _)):
                 guard let record = RecordEnvelope(verifying: bytes) else { return .none }
@@ -185,13 +242,21 @@ public struct SyncFeature {
                 for key in state.awaitingRoster where key.sender == peer && !scopes.contains(key.scope) {
                     scopes.append(key.scope)
                 }
-                return .merge(scopes.map { .send(.pullScope($0, from: peer)) })
+                // What the mesh held for them while they had no path goes now: count it as a try.
+                let held = state.outboxQueued.filter { $0.recipient == peer }
+                state.outboxQueued.removeAll { $0.recipient == peer }
+                let flushed = Array(held.suffix(MeshClient.pathlessQueueDepth))
+                return .merge(scopes.map { .send(.pullScope($0, from: peer)) }
+                              + [scheduleOutboxRetry(peer: peer, flushed: flushed)])
+
+            case let .outboxRetry(peer, flushed):
+                return outboxPass(state, launch: false, peer: peer, flushed: flushed)
 
             case .mesh(.peerLost):
                 return .none
 
             case .mesh(.transportOnline):
-                return .send(.catchUp)
+                return .merge(.send(.catchUp), scheduleOutboxRetry(peer: nil, flushed: []))
 
             case .catchUp:
                 let targets = Self.readableScopes(state).map { scope in
@@ -256,6 +321,76 @@ public struct SyncFeature {
 
             case .delegate:
                 return .none
+            }
+        }
+    }
+
+    // MARK: - Outbox
+
+    /// When there are rows owed (to `peer`, or to anyone when nil), retry them after
+    /// `Outbox.reachableSettleDelay`: what just became reachable gets time to prove what the mesh
+    /// held for it, and to pull from me (its `have` list settles rows), before a second copy goes.
+    private func scheduleOutboxRetry(peer: IdentityHash?, flushed: [OutboxKey]) -> Effect<Action> {
+        .run { [outbox, clock] send in
+            guard let rows = try? await outbox.rows(),
+                  rows.contains(where: { peer == nil || $0.recipient == peer })
+            else { return }
+            try await clock.sleep(for: Outbox.reachableSettleDelay)
+            await send(.outboxRetry(peer, flushed: flushed))
+        }
+    }
+
+    /// One pass over the outbox (at launch, on `transportOnline`, on `peerReachable(peer)`):
+    /// expired rows end; `flushed` rows (the mesh just sent what it held for `peer`) count as a try;
+    /// every other owed row whose recipient has a path, that has tries left and is past
+    /// `Outbox.minRetryGap` (ignored at launch), is rebuilt from the stored record and sent; a
+    /// recipient with no path has its path requested (no try is counted).
+    private func outboxPass(_ state: State, launch: Bool, peer: IdentityHash? = nil,
+                            flushed: [OutboxKey] = []) -> Effect<Action> {
+        let settled = state.outboxSettled
+        let nowMs = Self.millis(now)
+        return .run { [mesh, outbox, recordStore] _ in
+            try? await outbox.expire(nowMs > Outbox.expiry ? nowMs - Outbox.expiry : 0)
+            guard var rows = try? await outbox.rows(), !rows.isEmpty else { return }
+            if let peer { rows = rows.filter { $0.recipient == peer } }
+            rows = rows.filter {
+                !settled.contains(OutboxKey(record: $0.record, recipient: $0.recipient))
+                    && $0.attempts < Outbox.maxAttempts
+            }
+            let flushedSet = Set(flushed)
+            for key in flushed where rows.contains(where: { $0.record == key.record && $0.recipient == key.recipient }) {
+                try? await outbox.markTried(key.record, [key.recipient], nowMs)
+            }
+            rows.removeAll { flushedSet.contains(OutboxKey(record: $0.record, recipient: $0.recipient)) }
+
+            var hasPath: [IdentityHash: Bool] = [:]
+            for row in rows where hasPath[row.recipient] == nil {
+                hasPath[row.recipient] = await mesh.hasPath(row.recipient)
+            }
+            for (recipient, reachable) in hasPath.sorted(by: { $0.key < $1.key }) where !reachable {
+                await mesh.requestPath(recipient)
+            }
+            let due = rows.filter {
+                hasPath[$0.recipient] == true
+                    && (launch || $0.lastTriedAt == 0 || nowMs >= $0.lastTriedAt + Outbox.minRetryGap)
+            }
+            var order: [RecordID] = []
+            var byRecord: [RecordID: [IdentityHash]] = [:]
+            for row in due {
+                if byRecord[row.record] == nil { order.append(row.record) }
+                byRecord[row.record, default: []].append(row.recipient)
+            }
+            for id in order {
+                guard let recipients = byRecord[id] else { continue }
+                let found: RecordEnvelope?
+                do { found = try await recordStore.record(id) } catch { continue }
+                guard let record = found else {
+                    // The record is gone from my store: nothing to send, ever.
+                    for recipient in recipients { try? await outbox.settle([id], recipient) }
+                    continue
+                }
+                try? await outbox.markTried(id, recipients, nowMs)
+                await mesh.deliver(record, recipients)
             }
         }
     }
@@ -335,7 +470,21 @@ public struct SyncFeature {
     /// The serve responder: the records in the requested scope that the requester lacks, issued at or
     /// after `since`, if `Authorization.mayRead` allows the requester; else an empty reply. The book
     /// is rebuilt from the rosters in the store, so it is never older than what this node holds.
-    static func respond(to request: SyncRequest, requester: IdentityHash?, store: RecordStore) async -> SyncReply {
+    ///
+    /// An identified requester settles my outbox rows for every record it names in `have` and every
+    /// record the reply serves it: either way it has them.
+    static func respond(to request: SyncRequest, requester: IdentityHash?, store: RecordStore,
+                        outbox: OutboxStore = .disabled) async -> SyncReply {
+        let reply = await reply(to: request, requester: requester, store: store)
+        if let requester {
+            let served = reply.records.compactMap { RecordEnvelope(storedBytes: $0)?.id }
+            let held = request.have + served
+            if !held.isEmpty { try? await outbox.settle(held, requester) }
+        }
+        return reply
+    }
+
+    private static func reply(to request: SyncRequest, requester: IdentityHash?, store: RecordStore) async -> SyncReply {
         guard let records = try? await store.records(request.scope) else { return .empty }
         var book = CircleBook()
         var rosters: [SignedRecord<RosterBody>] = []

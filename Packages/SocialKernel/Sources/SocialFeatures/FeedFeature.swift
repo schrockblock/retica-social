@@ -50,6 +50,9 @@ public struct FeedFeature {
         public var records: [RecordID: ReceivedRecord]
         public var composer: ComposerFeature.State
         @Presents public var detail: PostDetailFeature.State?
+        /// People I blocked (set by the parent). Their records stay in `records` and are left out of
+        /// the fold: no post, comment or reaction of theirs shows until I unblock them.
+        public var blocked: Set<IdentityHash> = []
 
         public init(me: IdentityHash, people: People = People(), readable: Set<SocialKernel.Scope> = [],
                     groups: [Circle] = []) {
@@ -97,9 +100,12 @@ public struct FeedFeature {
         }
 
         mutating func refold() {
+            let blocked = self.blocked
             let folded = FeedFold.items(
                 me: me,
-                records: records.values.map { ($0.envelope, receivedAt: $0.receivedAt) },
+                records: records.values
+                    .filter { !blocked.contains($0.envelope.author) }
+                    .map { ($0.envelope, receivedAt: $0.receivedAt) },
                 canRead: { canRead($0) })
             items = IdentifiedArray(uniqueElements: folded)
             guard let open = detail else { return }
@@ -126,6 +132,8 @@ public struct FeedFeature {
         case peopleChanged(People)
         /// The group circles I belong to: audience menu entries and badge names.
         case groupsChanged([Circle])
+        /// The people I blocked now: their posts, comments and reactions leave (or rejoin) the feed.
+        case blockedChanged(Set<IdentityHash>)
         case postTapped(RecordID)
         case authorTapped(IdentityHash)
         case refreshPulled
@@ -183,6 +191,12 @@ public struct FeedFeature {
                 state.circleNames = names
                 state.detail?.circleNames = names
                 return .send(.composer(.groupsChanged(groups)))
+
+            case let .blockedChanged(blocked):
+                guard blocked != state.blocked else { return .none }
+                state.blocked = blocked
+                state.refold()
+                return .none
 
             case let .postTapped(id):
                 guard let item = state.items[id: id] else { return .none }

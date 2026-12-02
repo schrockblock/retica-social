@@ -25,13 +25,17 @@ public struct GroupDetailFeature {
         public var composer: ComposerFeature.State
         @Presents public var post: PostDetailFeature.State?
         @Presents public var members: GroupMembersFeature.State?
+        /// People I blocked: their posts, comments and reactions are left out of the fold. They stay
+        /// in the member list (the owner removes members there).
+        public var blocked: Set<IdentityHash>
 
         public init(me: IdentityHash, circle: Circle, records: [ReceivedRecord] = [], people: People = People(),
-                    friends: Set<IdentityHash> = []) {
+                    friends: Set<IdentityHash> = [], blocked: Set<IdentityHash> = []) {
             self.me = me
             self.circle = circle
             self.people = people
             self.friends = friends
+            self.blocked = blocked
             self.records = [:]
             items = []
             composer = ComposerFeature.State(me: me, groups: [circle], fixedAudience: .circle(circle.id))
@@ -56,9 +60,12 @@ public struct GroupDetailFeature {
 
         mutating func refold() {
             let scope = self.scope
+            let blocked = self.blocked
             let folded = FeedFold.items(
                 me: me,
-                records: records.values.map { ($0.envelope, receivedAt: $0.receivedAt) },
+                records: records.values
+                    .filter { !blocked.contains($0.envelope.author) }
+                    .map { ($0.envelope, receivedAt: $0.receivedAt) },
                 canRead: { $0 == scope })
             items = IdentifiedArray(uniqueElements: folded)
             guard let open = post else { return }

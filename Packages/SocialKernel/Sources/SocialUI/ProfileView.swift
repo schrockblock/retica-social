@@ -18,18 +18,42 @@ public struct ProfileView<Extra: View>: View {
     public var body: some View {
         List {
             header
-            primaryButton
-            extra
-            if let bio = store.profile?.bio, !bio.isEmpty {
-                Section("About") {
-                    Text(bio)
-                        .accessibilityIdentifier("profile.bio")
+            if store.isBlocked {
+                blockedSection
+            } else {
+                primaryButton
+                extra
+                if let bio = store.profile?.bio, !bio.isEmpty {
+                    Section("About") {
+                        Text(bio)
+                            .accessibilityIdentifier("profile.bio")
+                    }
                 }
+                friendsSection
+                timeline
             }
-            friendsSection
-            timeline
         }
         .navigationTitle(store.displayName)
+        .toolbar {
+            if store.blockMenu != .none {
+                ToolbarItem(placement: .primaryAction) {
+                    Menu {
+                        if store.blockMenu == .block {
+                            Button("Block", systemImage: "hand.raised", role: .destructive) {
+                                store.send(.blockTapped)
+                            }
+                            .accessibilityIdentifier("profile.menu.block")
+                        } else {
+                            Button("Unblock", systemImage: "hand.raised.slash") { store.send(.unblockTapped) }
+                                .accessibilityIdentifier("profile.menu.unblock")
+                        }
+                    } label: {
+                        Label("More", systemImage: "ellipsis.circle")
+                    }
+                    .accessibilityIdentifier("profile.menu")
+                }
+            }
+        }
         .confirmationDialog($store.scope(state: \.confirmation, action: \.confirmation))
         .sheet(isPresented: $store.isEditing) {
             NavigationStack {
@@ -45,7 +69,7 @@ public struct ProfileView<Extra: View>: View {
                 Text(store.displayName)
                     .font(.title2.weight(.semibold))
                     .accessibilityIdentifier("profile.name")
-                if store.profile == nil {
+                if store.profile == nil, !store.isBlocked {
                     HStack(spacing: 6) {
                         ProgressView().controlSize(.small)
                         Text(store.isMe ? "You haven't set a name yet." : "Waiting for their profile…")
@@ -95,7 +119,22 @@ public struct ProfileView<Extra: View>: View {
                         .accessibilityIdentifier("profile.unfriend")
                 }
                 .accessibilityIdentifier("profile.friends")
+            case .unblock:
+                fullWidthButton("Unblock", systemImage: "hand.raised.slash") { store.send(.unblockTapped) }
+                    .accessibilityIdentifier("profile.unblock")
             }
+        }
+    }
+
+    /// A blocked person's profile: their name (in the header), this line and Unblock. Nothing else.
+    private var blockedSection: some View {
+        Section {
+            Label(ProfileFeature.blockedLine, systemImage: "hand.raised.fill")
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityIdentifier("profile.blocked")
+            fullWidthButton("Unblock", systemImage: "hand.raised.slash") { store.send(.unblockTapped) }
+                .accessibilityIdentifier("profile.unblock")
         }
     }
 

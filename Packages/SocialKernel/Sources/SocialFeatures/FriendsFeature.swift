@@ -36,6 +36,11 @@ public struct FriendsFeature {
         public var isShowingScanner: Bool
         /// Profiles opened from this tab, deepest last.
         public var path: StackState<ProfileFeature.State>
+        /// People I blocked (set by the parent). Our friendship records stay held, but the book
+        /// leaves the pair out while the block lasts: no request from them, none from me shown as
+        /// Sent, and no friendship (blocking unfriends first). Unblocking folds the pair back in as
+        /// it stands: a request still pending shows again; an ended friendship stays ended.
+        public var blocked: Set<IdentityHash> = []
 
         public init(
             me: IdentityHash,
@@ -106,8 +111,25 @@ public struct FriendsFeature {
                 profileIssuedAt: people.entries[person]?.issuedAt,
                 status: book.status(of: person),
                 friends: friendsList(of: person),
-                people: people)
+                people: people,
+                isBlocked: blocked.contains(person))
             return profile
+        }
+
+        /// The book from the friendship records I hold, leaving out pairs with blocked people.
+        /// Returns true if `book.friends` changed.
+        @discardableResult
+        mutating func rebuildBook() -> Bool {
+            let before = book.friends
+            let blocked = self.blocked
+            let me = self.me
+            let records = friendshipRecords.all.filter { record in
+                guard let parties = record.scope.parties else { return true }
+                let other = parties.low == me ? parties.high : parties.low
+                return !blocked.contains(other)
+            }
+            book = FriendBook.rebuild(me: me, from: records)
+            return book.friends != before
         }
 
         func sortedByName(_ ids: Set<IdentityHash>) -> [IdentityHash] {
@@ -136,9 +158,7 @@ public struct FriendsFeature {
             }
             people.add(profiles)
             guard friendshipChanged else { return false }
-            let before = book.friends
-            book = FriendBook.rebuild(me: me, from: friendshipRecords.all)
-            return book.friends != before
+            return rebuildBook()
         }
     }
 
@@ -155,6 +175,8 @@ public struct FriendsFeature {
         case codeScanned(String)
         case openProfile(IdentityHash)
         case refusalDismissed
+        /// The people I blocked now (from the parent).
+        case blockedChanged(Set<IdentityHash>)
         case path(StackActionOf<ProfileFeature>)
         case delegate(Delegate)
 
@@ -199,6 +221,10 @@ public struct FriendsFeature {
 
     public static func alreadyRequestedMessage(_ name: String) -> String {
         "You've already sent \(name) a friend request."
+    }
+
+    public static func blockedMessage(_ name: String) -> String {
+        "You blocked \(name). Unblock them on their profile first."
     }
 
     /// The scanner's check: nil to accept `payload`, else the caption to show while scanning on.
@@ -272,6 +298,13 @@ public struct FriendsFeature {
                 state.refusal = nil
                 return .none
 
+            case let .blockedChanged(blocked):
+                guard blocked != state.blocked else { return .none }
+                state.blocked = blocked
+                let changed = state.rebuildBook()
+                refreshProfiles(&state)
+                return changed ? friendsChanged(&state) : .none
+
             case let .path(.element(id: _, action: .delegate(delegate))):
                 switch delegate {
                 case let .publish(envelope):
@@ -286,6 +319,9 @@ public struct FriendsFeature {
                     return unfriend(other, &state)
                 case let .openProfile(person):
                     state.path.append(state.profileState(of: person))
+                    return .none
+                case .block, .unblock:
+                    // The parent owns the block list; it unfriends through `unfriend` first.
                     return .none
                 }
 
@@ -307,6 +343,10 @@ public struct FriendsFeature {
         let other = target.identity
         guard other != state.me else {
             state.refusal = Self.selfRequestMessage
+            return .none
+        }
+        guard !state.blocked.contains(other) else {
+            state.refusal = Self.blockedMessage(state.people.name(of: other))
             return .none
         }
         switch state.book.status(of: other) {
@@ -422,7 +462,8 @@ public struct FriendsFeature {
                 profileIssuedAt: fresh.profileIssuedAt,
                 status: fresh.status,
                 friends: fresh.friends,
-                people: fresh.people)
+                people: fresh.people,
+                isBlocked: fresh.isBlocked)
         }
     }
 }

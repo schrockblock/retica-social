@@ -18,7 +18,9 @@ import SocialNotify
 ///   when the node comes back online (offline → online, or a relay's TCP client reconnecting);
 /// - single packets to a peer's sync destination, queued (at most `maxPendingPerDestination`,
 ///   newest kept) while no usable path is known, the path requested, and flushed in order when it is
-///   learned;
+///   learned; a packet sent with a receipt token asks for a delivery proof (`.delegate(.delivered)`);
+/// - a proof for every packet that reaches our sync destination (`proveSinglePacket`), so senders
+///   learn it arrived;
 /// - an announce filter: only an announce of a peer's own `reticasocial.sync` is a peer
 ///   (`SocialSyncDestination.reachablePeer`); the same identity's `lxmf.delivery` is not;
 /// - Link verbs for pulls: open a Link to a peer's sync destination (waiting for a path if needed),
@@ -35,7 +37,7 @@ import SocialNotify
 @Reducer
 public struct MeshRoot {
     /// Packets kept per pathless destination while its path request is outstanding (newest kept).
-    public static let maxPendingPerDestination = 4
+    public static let maxPendingPerDestination = MeshClient.pathlessQueueDepth
     /// Minimum spacing between our announces (a burst of connects must not become an announce storm).
     public static let reannounceMinInterval: Duration = .seconds(5)
     /// Request paths this node serves. A request on any other path is not surfaced.
@@ -96,6 +98,10 @@ public struct MeshRoot {
         /// Links whose request was sent raw (`sendRawRequest`): their response is surfaced as is,
         /// not unwrapped from a msgpack `.bin`.
         public var rawResponseLinks: Set<Data>
+        /// The receipt token of each packet still queued or recently sent (keyed by its plaintext),
+        /// so a packet flushed or requeued later still asks for its proof. Pruned to the packets in
+        /// `pendingByDestination` and `sentByDestination`.
+        public var receiptTokens: [Data: Data] = [:]
 
         public init(identity: Identity,
                     endpoint: TransportEndpoint.State = TransportEndpoint.State(),
@@ -148,6 +154,13 @@ public struct MeshRoot {
             sent.append(bytes)
             sentByDestination[destination] = Array(sent.suffix(MeshRoot.maxPendingPerDestination))
         }
+
+        /// Forget the tokens of packets no longer queued or remembered as sent.
+        mutating func pruneReceiptTokens() {
+            guard !receiptTokens.isEmpty else { return }
+            let live = Set(pendingByDestination.values.joined()).union(sentByDestination.values.joined())
+            receiptTokens = receiptTokens.filter { live.contains($0.key) }
+        }
     }
 
     public enum Action: Equatable {
@@ -156,8 +169,9 @@ public struct MeshRoot {
         /// Stop every driver (the hub sees the socket close). Outstanding link opens are forgotten.
         case stop
         /// One single packet to `peer`'s sync destination: sent now if a usable path is known,
-        /// otherwise queued and the path requested.
-        case sendPacket(to: IdentityHash, plaintext: Data)
+        /// otherwise queued and the path requested. With a `receiptToken` the packet asks for a
+        /// delivery proof, reported as `.delegate(.delivered(token:))` when the recipient proves it.
+        case sendPacket(to: IdentityHash, plaintext: Data, receiptToken: Data? = nil)
         /// Set the display name our announces carry and announce (rate-limited) when online.
         case announce(String?)
         /// Ask the network for a path to `peer`'s sync destination.
@@ -193,6 +207,8 @@ public struct MeshRoot {
         public enum Delegate: Equatable, Sendable {
             /// A single packet addressed to our sync destination (decrypted plaintext).
             case packet(Data)
+            /// The recipient proved the packet sent with `token` (`sendPacket(receiptToken:)`).
+            case delivered(token: Data)
             /// A peer's own `reticasocial.sync` announce arrived (its identity hash).
             case peerReachable(IdentityHash)
             /// The node went from no connected interface to at least one.
@@ -234,15 +250,18 @@ public struct MeshRoot {
                 state.trailingAnnounceScheduled = false
                 return .merge(.cancel(id: CancelID.trailingAnnounce), .send(.endpoint(.stop)))
 
-            case let .sendPacket(peer, plaintext):
+            case let .sendPacket(peer, plaintext, token):
                 let destination = MeshRoot.syncDestination(for: peer)
+                if let token { state.receiptTokens[plaintext] = token }
                 // Send only when the router will transmit: a learned path on a CONNECTED interface.
                 // A learned entry outlives its interface; sending then fails. Otherwise queue it.
                 if state.endpoint.transport.reachableLearned(destination) != nil {
                     state.recordSent(plaintext, to: destination)
-                    return .send(.endpoint(.send(destinationHash: destination, plaintext: plaintext, receiptToken: nil)))
+                    state.pruneReceiptTokens()
+                    return .send(.endpoint(.send(destinationHash: destination, plaintext: plaintext, receiptToken: token)))
                 }
                 state.enqueue([plaintext], for: destination)
+                state.pruneReceiptTokens()
                 return .send(.endpoint(.requestPath(destinationHash: destination)))
 
             case let .announce(name):
@@ -312,11 +331,20 @@ public struct MeshRoot {
         var trailing: Effect<Action> = .none
 
         switch endpointAction {
-        case let .delegate(.messageReceived(destination, plaintext, _, _)):
+        case let .delegate(.messageReceived(destination, plaintext, packetHash, interfaceID)):
             // Ours only; anything else that reached a local destination is not ReticaSocial's.
             if let ours = state.syncHash, destination == ours {
                 effects.append(.send(.delegate(.packet(plaintext))))
+                // Prove it, so the sender's outbox can let the row go (ReTiCA proves nothing on its
+                // own; LXMFNode does the same for lxmf.delivery). A pushed packet's interface may
+                // not be registered: ReTiCA then drops the proof, and the sender stopped waiting
+                // long ago anyway.
+                effects.append(.send(.endpoint(.proveSinglePacket(
+                    packetHash: packetHash, interfaceID: interfaceID, identity: state.identity))))
             }
+
+        case let .delegate(.singlePacketDelivered(token)):
+            effects.append(.send(.delegate(.delivered(token: token))))
 
         case let .delegate(.announceReceived(destination, _, _, _)):
             // Every announce on the network lands here. Only a peer's own `reticasocial.sync`
@@ -340,6 +368,7 @@ public struct MeshRoot {
             guard reason == .notLearned || reason == .interfaceUnavailable,
                   let sent = state.sentByDestination.removeValue(forKey: destination) else { break }
             state.enqueue(sent, for: destination)
+            state.pruneReceiptTokens()
             effects.append(.send(.endpoint(.requestPath(destinationHash: destination))))
 
         case let .transport(.interfaceConnected(interfaceID, _)):
@@ -469,8 +498,9 @@ public struct MeshRoot {
         if let queued = state.pendingByDestination.removeValue(forKey: destination) {
             for bytes in queued {
                 state.recordSent(bytes, to: destination)
-                effects.append(.send(.endpoint(.send(destinationHash: destination, plaintext: bytes, receiptToken: nil))))
-            }
+                effects.append(.send(.endpoint(.send(destinationHash: destination, plaintext: bytes,
+                                                     receiptToken: state.receiptTokens[bytes]))))            }
+            state.pruneReceiptTokens()
         }
         if let parked = state.parkedLinkOpens.removeValue(forKey: destination) {
             effects += parked.map { _ in .send(.endpoint(.openLink(destinationHash: destination))) }

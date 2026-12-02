@@ -30,7 +30,7 @@ final class MeshLinkRequests: Sendable {
             correlator.responseReceived(linkID: linkID, data: body)
         case let .requestFailed(linkID), let .linkClosed(linkID):
             correlator.requestFailed(linkID: linkID)
-        case .packet, .peerReachable, .online, .offline, .requestReceived:
+        case .packet, .delivered, .peerReachable, .online, .offline, .requestReceived:
             break
         }
         return nil

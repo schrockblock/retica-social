@@ -174,8 +174,24 @@ public final class MeshRuntime {
     /// path requested (`MeshRoot`).
     public func deliver(_ record: RecordEnvelope, to recipients: [IdentityHash]) {
         for (peer, plaintext) in Self.packets(for: record, to: recipients, sender: identity) {
-            store.send(.sendPacket(to: peer, plaintext: plaintext))
+            store.send(.sendPacket(to: peer, plaintext: plaintext,
+                                   receiptToken: Self.receiptToken(record: record.id, recipient: peer)))
         }
+    }
+
+    /// The receipt token of the packet carrying `record` to `recipient`: the record id then the
+    /// recipient's identity hash, so a proof names the outbox row it settles without a lookup.
+    nonisolated static func receiptToken(record: RecordID, recipient: IdentityHash) -> Data {
+        record.bytes + recipient.bytes
+    }
+
+    /// The (record, recipient) a receipt token names; nil for a token not made by `receiptToken`.
+    nonisolated static func decodeReceiptToken(_ token: Data) -> (record: RecordID, recipient: IdentityHash)? {
+        guard token.count == RecordID.length + IdentityHash.length,
+              let record = RecordID(Data(token.prefix(RecordID.length))),
+              let recipient = IdentityHash(Data(token.suffix(IdentityHash.length)))
+        else { return nil }
+        return (record, recipient)
     }
 
     nonisolated static func packets(for record: RecordEnvelope, to recipients: [IdentityHash],
@@ -260,6 +276,10 @@ public final class MeshRuntime {
             if let event = event(forPacket: plaintext, state: state, keyFor: keyFor) { hub.emit(event) }
         case let .peerReachable(peer):
             hub.emit(.peerReachable(peer))
+        case let .delivered(token):
+            if let (record, recipient) = decodeReceiptToken(token) {
+                hub.emit(.delivered(record: record, to: recipient))
+            }
         case .online:
             hub.emit(.transportOnline)
         case let .requestReceived(linkID, requestID, path, body, requester):

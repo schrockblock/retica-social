@@ -42,6 +42,10 @@ public struct GroupsFeature {
         public var records: [RecordID: ReceivedRecord]
         /// Why the last change was refused; shown until the next change or a dismissal.
         public var refusal: String?
+        /// People I blocked (set by the parent). A group one of them owns is never pending (it
+        /// shows nowhere until I unblock them); a group I accepted stays, and their posts in it
+        /// are hidden on its page.
+        public var blocked: Set<IdentityHash> = []
         @Presents public var newGroup: NewGroupFeature.State?
         @Presents public var detail: GroupDetailFeature.State?
 
@@ -83,7 +87,7 @@ public struct GroupsFeature {
         }
 
         func pendingGroups() -> IdentifiedArrayOf<Circle> {
-            Self.byName(book.circles.values.filter { mine($0) && isPending($0) })
+            Self.byName(book.circles.values.filter { mine($0) && isPending($0) && !blocked.contains($0.owner) })
         }
 
         /// "You were added by <owner>" for a group I did not create; nil for my own.
@@ -136,6 +140,8 @@ public struct GroupsFeature {
         case recordsStored([ReceivedRecord])
         case friendsChanged(Set<IdentityHash>)
         case peopleChanged(People)
+        /// The people I blocked now.
+        case blockedChanged(Set<IdentityHash>)
         case newGroupTapped
         case groupTapped(CircleID)
         case refusalDismissed
@@ -244,6 +250,14 @@ public struct GroupsFeature {
                 state.newGroup?.people = people
                 return state.detail == nil ? .none : .send(.detail(.presented(.peopleChanged(people))))
 
+            case let .blockedChanged(blocked):
+                guard blocked != state.blocked else { return .none }
+                state.blocked = blocked
+                state.detail?.blocked = blocked
+                state.detail?.refold()
+                let before = state.groups
+                return refresh(&state, before: before)
+
             case .newGroupTapped:
                 state.refusal = nil
                 state.newGroup = NewGroupFeature.State(friends: state.friends, people: state.people)
@@ -255,7 +269,7 @@ public struct GroupsFeature {
                 state.detail = GroupDetailFeature.State(
                     me: state.me, circle: circle,
                     records: state.records.values.filter { $0.envelope.scope == .circle(id) },
-                    people: state.people, friends: state.friends)
+                    people: state.people, friends: state.friends, blocked: state.blocked)
                 return .none
 
             case .refusalDismissed:

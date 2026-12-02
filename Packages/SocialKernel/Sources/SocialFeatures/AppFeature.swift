@@ -48,6 +48,10 @@ extension DependencyValues {
 /// - After launch and after anything that can change friends, circles, names, known keys or my
 ///   posts, the notification snapshot is rebuilt (`NotifySnapshotBuilder`) and written when it
 ///   differs from the last one written.
+/// - Blocking (`docs/testing/block-scenarios.md`): the block list is loaded from the `BlockStore`
+///   before the records, handed to the mesh decorator's `BlockedPeople` and to Friends, Feed and
+///   Groups (which hide), and to the snapshot. Block (from any profile) unfriends a friend first;
+///   Unblock comes from a profile or Me > Blocked people.
 @Reducer
 public struct AppFeature {
     public enum Tab: String, CaseIterable, Equatable, Sendable {
@@ -75,6 +79,8 @@ public struct AppFeature {
         /// The Me tab: my own profile.
         public var meProfile: ProfileFeature.State
         public var relays: RelaySettingsFeature.State
+        /// The people I blocked (Me tab > Blocked people), loaded from the `BlockStore` at launch.
+        public var blocked = BlockedFeature.State()
         /// Push registration and the inbox drain (`PushRouting`); nil unless the app installs it.
         public var push: PushRouting.State? = nil
         @Presents public var onboarding: OnboardingFeature.State?
@@ -117,6 +123,7 @@ public struct AppFeature {
             NotifySnapshotBuilder.build(
                 me: me,
                 friends: friends.book.friends,
+                blocked: blocked.people,
                 requesters: friends.book.incoming,
                 people: friends.people,
                 book: sync.book,
@@ -132,6 +139,9 @@ public struct AppFeature {
         case onboarding(PresentationAction<OnboardingFeature.Action>)
         /// The result of `task`'s profile lookup: my latest profile, or nil when I have none.
         case profileLoaded(ProfileBody?)
+        /// Every block, read once at launch before the records (so nothing from a blocked person
+        /// is shown, served or accepted, even for a moment).
+        case blocksLoaded([BlockedPerson])
         /// Every stored record, read once at launch.
         case recordsLoaded([StoredRecord])
         /// The mesh's connection state changed (sent by the app's runtime).
@@ -144,6 +154,7 @@ public struct AppFeature {
         case groups(GroupsFeature.Action)
         case meProfile(ProfileFeature.Action)
         case relays(RelaySettingsFeature.Action)
+        case blocked(BlockedFeature.Action)
         case push(PushRouting.Action)
         case profile(PresentationAction<ProfileFeature.Action>)
         case profilePath(StackActionOf<ProfileFeature>)
@@ -155,6 +166,8 @@ public struct AppFeature {
     @Dependency(\.date.now) var now
     @Dependency(\.groupAcceptances) var groupAcceptances
     @Dependency(\.notifySnapshotWriter) var notifySnapshotWriter
+    @Dependency(\.blockStore) var blockStore
+    @Dependency(\.blockedPeople) var blockedPeople
 
     public init() {}
 
@@ -165,6 +178,7 @@ public struct AppFeature {
         ComposableArchitecture.Scope(state: \.groups, action: \.groups) { GroupsFeature() }
         ComposableArchitecture.Scope(state: \.meProfile, action: \.meProfile) { ProfileFeature() }
         ComposableArchitecture.Scope(state: \.relays, action: \.relays) { RelaySettingsFeature() }
+        ComposableArchitecture.Scope(state: \.blocked, action: \.blocked) { BlockedFeature() }
         Reduce { state, action in
             let effect = reduceRoot(&state, action)
             guard Self.mayChangeSnapshot(action) else { return effect }
@@ -218,6 +232,10 @@ public struct AppFeature {
 
         case .onboarding:
             return .none
+
+        case let .blocksLoaded(rows):
+            state.blocked.rows = rows
+            return applyBlocked(&state)
 
         case let .recordsLoaded(stored):
             let envelopes = stored.map(\.envelope)
@@ -334,6 +352,12 @@ public struct AppFeature {
             refreshProfiles(&state)
             return pullsForProfile(of: person, &state)
 
+        case let .friends(.path(.element(id: _, action: .delegate(.block(person))))):
+            return block(person, &state)
+
+        case let .friends(.path(.element(id: _, action: .delegate(.unblock(person))))):
+            return unblock(person, &state)
+
         case .friends:
             return .none
 
@@ -386,9 +410,54 @@ public struct AppFeature {
         case .relays:
             return .none
 
+        case let .blocked(.delegate(.unblock(person))):
+            return unblock(person, &state)
+
+        case .blocked:
+            return .none
+
         case .push:
             return .none
         }
+    }
+
+    // MARK: - Blocking
+
+    /// Blocks `person`: a friend is unfriended first (the unfriend and my new Friends roster still
+    /// reach them; see `MeshClient.blocking`), then the block is applied everywhere at once and
+    /// stored. Never me; a second block changes nothing.
+    private func block(_ person: IdentityHash, _ state: inout State) -> Effect<Action> {
+        guard person != state.me, !state.blocked.contains(person) else { return .none }
+        var effects: [Effect<Action>] = []
+        if state.friends.book.status(of: person) == .friends {
+            effects.append(run(FriendsFeature(), &state.friends, .unfriend(person), Action.friends))
+        }
+        let at = UInt64(max(0, now.timeIntervalSince1970 * 1000))
+        state.blocked.rows.insert(BlockedPerson(person: person, blockedAt: at), at: 0)
+        effects.append(applyBlocked(&state))
+        effects.append(.run { [blockStore] _ in try await blockStore.block(person, at) })
+        return .merge(effects)
+    }
+
+    /// Unblocks `person`: what was hidden shows again. Friendship is not restored.
+    private func unblock(_ person: IdentityHash, _ state: inout State) -> Effect<Action> {
+        guard state.blocked.contains(person) else { return .none }
+        state.blocked.rows.removeAll { $0.person == person }
+        return .merge(
+            applyBlocked(&state),
+            .run { [blockStore] _ in try await blockStore.unblock(person) })
+    }
+
+    /// Hands the current block list to the mesh decorator (synchronously, so the next packet sees
+    /// it) and to every feature that hides or refuses, then refreshes the open profiles.
+    private func applyBlocked(_ state: inout State) -> Effect<Action> {
+        let people = state.blocked.people
+        blockedPeople.set(people)
+        let friends = run(FriendsFeature(), &state.friends, .blockedChanged(people), Action.friends)
+        let feed = run(FeedFeature(), &state.feed, .blockedChanged(people), Action.feed)
+        let groups = run(GroupsFeature(), &state.groups, .blockedChanged(people), Action.groups)
+        refreshProfiles(&state)
+        return .merge(friends, feed, groups)
     }
 
     // MARK: - Routing helpers
@@ -405,7 +474,11 @@ public struct AppFeature {
     private func launch(_ state: inout State) -> Effect<Action> {
         guard !state.isLaunched else { return .none }
         state.isLaunched = true
-        return .run { [recordStore] send in
+        return .run { [recordStore, blockStore] send in
+            // Blocks first: sync starts after the records load, and must start already blocking.
+            // An unreadable block list loads as empty (nothing blocked) rather than stopping launch.
+            let blocks = (try? await blockStore.all()) ?? []
+            await send(.blocksLoaded(blocks))
             let stored = (try? await recordStore.allReceived(RecordKind.allCases)) ?? []
             await send(.recordsLoaded(stored))
         }
@@ -447,6 +520,10 @@ public struct AppFeature {
             return effect
         case let .openProfile(person):
             return present(person, &state)
+        case let .block(person):
+            return block(person, &state)
+        case let .unblock(person):
+            return unblock(person, &state)
         }
     }
 
@@ -460,7 +537,7 @@ public struct AppFeature {
             return .none
         }
         var profile = state.friends.profileState(of: person)
-        profile.timeline = timeline(of: person, state)
+        profile.timeline = profile.isBlocked ? [] : timeline(of: person, state)
         if state.profile == nil {
             state.profile = profile
         } else {
@@ -470,8 +547,9 @@ public struct AppFeature {
     }
 
     /// Opening a profile fetches that person's public log, and their Friends circle if I am in it.
+    /// Nothing for someone I blocked: the screen shows none of it, and no one else is asked for it.
     private func pullsForProfile(of person: IdentityHash, _ state: inout State) -> Effect<Action> {
-        guard person != state.me else { return .none }
+        guard person != state.me, !state.blocked.contains(person) else { return .none }
         var effects = [run(SyncFeature(), &state.sync, .pullScope(.publicLog(person), from: person), Action.sync)]
         let circle = FriendsCircle.id(of: person)
         if state.sync.book.circles[circle]?.members.contains(state.me) == true {
@@ -490,9 +568,11 @@ public struct AppFeature {
         func refreshed(_ profile: inout ProfileFeature.State, _ state: State) {
             let fresh = state.friends.profileState(of: profile.person)
             profile.refresh(profile: fresh.profile, profileIssuedAt: fresh.profileIssuedAt,
-                            status: fresh.status, friends: fresh.friends, people: fresh.people)
-            profile.timeline = timeline(of: profile.person, state)
+                            status: fresh.status, friends: fresh.friends, people: fresh.people,
+                            isBlocked: fresh.isBlocked)
+            profile.timeline = profile.isBlocked ? [] : timeline(of: profile.person, state)
         }
+        state.blocked.names = state.friends.people
         var mine = state.meProfile
         refreshed(&mine, state)
         state.meProfile = mine
@@ -507,7 +587,7 @@ public struct AppFeature {
         }
         for id in state.friends.path.ids {
             guard let person = state.friends.path[id: id]?.person else { continue }
-            let items = timeline(of: person, state)
+            let items = state.blocked.contains(person) ? [] : timeline(of: person, state)
             state.friends.path[id: id]?.timeline = items
         }
     }
@@ -535,7 +615,8 @@ public struct AppFeature {
         case .recordsLoaded, .sync(.bookLoaded), .sync(.delegate(.stored)),
              .feed(.delegate(.publish)), .friends(.delegate), .groups(.delegate),
              .groups(.acceptTapped), .groups(.declineTapped),
-             .meProfile(.delegate), .profile(.presented(.delegate)), .profilePath(.element(id: _, action: .delegate)):
+             .meProfile(.delegate), .profile(.presented(.delegate)), .profilePath(.element(id: _, action: .delegate)),
+             .blocksLoaded, .blocked(.delegate), .friends(.path(.element(id: _, action: .delegate))):
             return true
         default:
             return false

@@ -8,7 +8,9 @@ import SocialKernel
 /// Friendship actions are not performed here: they go to the parent as delegates
 /// (`sendRequest`, `accept`, `unfriend`) so the one owner of the friend book applies its refusals
 /// and republishes the Friends roster. The parent keeps `status`, `profile` and `friends` current
-/// with `refresh`. A profile edit is signed here and handed up with `delegate(.publish)`.
+/// with `refresh`. A profile edit is signed here and handed up with `delegate(.publish)`. Block
+/// (after a confirmation) and Unblock go up as `delegate(.block)` / `delegate(.unblock)`; a blocked
+/// profile (`isBlocked`) shows only the name, "You blocked this person" and Unblock.
 @Reducer
 public struct ProfileFeature {
     @ObservableState
@@ -30,6 +32,8 @@ public struct ProfileFeature {
         public var editError: String?
         /// Their posts I may see, newest first (`FeedFold.timeline`). Kept current by the app root.
         public var timeline: [FeedItem] = []
+        /// I blocked them: the screen shows only their name, "You blocked this person" and Unblock.
+        public var isBlocked = false
         @Presents public var confirmation: ConfirmationDialogState<Action.Confirmation>?
 
         public var id: IdentityHash { person }
@@ -66,6 +70,7 @@ public struct ProfileFeature {
 
         public var primaryButton: PrimaryButton {
             if isMe { return .editProfile }
+            if isBlocked { return .unblock }
             switch status {
             case .none: return .addFriend
             case .requestedByMe: return .requested
@@ -74,19 +79,31 @@ public struct ProfileFeature {
             }
         }
 
+        /// What the profile's menu offers: nothing on my own profile.
+        public var blockMenu: BlockMenu {
+            if isMe { return .none }
+            return isBlocked ? .unblock : .block
+        }
+
         /// Replaces what the parent knows about this person. Drafts are left alone.
         public mutating func refresh(
             profile: ProfileBody?,
             profileIssuedAt: UInt64?,
             status: FriendBook.Status,
             friends: [IdentityHash]?,
-            people: People
+            people: People,
+            isBlocked: Bool = false
         ) {
             self.profile = profile
             self.profileIssuedAt = profileIssuedAt
             self.status = status
-            self.friends = friends
+            self.friends = isBlocked ? nil : friends
             self.people = people
+            self.isBlocked = isBlocked && !isMe
+            if self.isBlocked {
+                timeline = []
+                confirmation = nil
+            }
         }
     }
 
@@ -102,6 +119,13 @@ public struct ProfileFeature {
         case accept
         /// "Friends", offering Unfriend behind a confirmation.
         case friends
+        /// "Unblock": I blocked them.
+        case unblock
+    }
+
+    /// The profile's menu offers Block (behind a confirmation) or Unblock; never on my own.
+    public enum BlockMenu: Equatable, Sendable {
+        case none, block, unblock
     }
 
     public enum Action: BindableAction {
@@ -114,10 +138,15 @@ public struct ProfileFeature {
         case editCancelled
         case saveTapped
         case friendTapped(IdentityHash)
+        /// The menu's Block: asks first.
+        case blockTapped
+        /// The menu's (or the blocked screen's) Unblock.
+        case unblockTapped
         case delegate(Delegate)
 
         public enum Confirmation: Equatable, Sendable {
             case unfriend
+            case block
         }
 
         @CasePathable
@@ -129,8 +158,25 @@ public struct ProfileFeature {
             case unfriend(IdentityHash)
             /// Open this person's profile.
             case openProfile(IdentityHash)
+            /// Block this person (confirmed).
+            case block(IdentityHash)
+            case unblock(IdentityHash)
         }
     }
+
+    public static func blockConfirmation(name: String) -> ConfirmationDialogState<Action.Confirmation> {
+        ConfirmationDialogState {
+            TextState("Block \(name)?")
+        } actions: {
+            ButtonState(role: .destructive, action: .block) { TextState("Block") }
+            ButtonState(role: .cancel) { TextState("Cancel") }
+        } message: {
+            TextState(blockMessage)
+        }
+    }
+
+    public static let blockMessage = "They won't be told. You'll stop seeing each other's posts here."
+    public static let blockedLine = "You blocked this person"
 
     public static let invalidNameMessage = "Enter a name of 1 to 40 characters."
     public static let signingFailedMessage = "The profile could not be signed."
@@ -176,6 +222,10 @@ public struct ProfileFeature {
                 guard state.primaryButton == .friends else { return .none }
                 return .send(.delegate(.unfriend(state.person)))
 
+            case .confirmation(.presented(.block)):
+                guard state.blockMenu == .block else { return .none }
+                return .send(.delegate(.block(state.person)))
+
             case .confirmation:
                 return .none
 
@@ -217,7 +267,17 @@ public struct ProfileFeature {
                 return .send(.delegate(.publish(envelope)))
 
             case let .friendTapped(person):
+                guard !state.isBlocked else { return .none }
                 return .send(.delegate(.openProfile(person)))
+
+            case .blockTapped:
+                guard state.blockMenu == .block else { return .none }
+                state.confirmation = Self.blockConfirmation(name: state.displayName)
+                return .none
+
+            case .unblockTapped:
+                guard state.blockMenu == .unblock else { return .none }
+                return .send(.delegate(.unblock(state.person)))
 
             case .delegate:
                 return .none

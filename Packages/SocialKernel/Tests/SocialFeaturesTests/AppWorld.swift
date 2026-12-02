@@ -20,9 +20,10 @@ import SocialPush
 /// person sees (the feed's items, the Friends tab's lists, a profile).
 ///
 /// Not modelled (a pass says nothing about these): the live mesh (paths, announces, encryption, wire
-/// sizes beyond the inline check, Link timing), the push hub and APNs, a durable outbox (the fabric
-/// queues for offline phones both ways; the live client does not survive a relaunch), clock skew
-/// between phones, relaunch, and the SwiftUI views.
+/// sizes beyond the inline check, Link timing), the push hub and APNs, clock skew between phones,
+/// and the SwiftUI views. Each phone has a real durable outbox and block list, kept across
+/// `relaunch()`; by default the fabric queues for offline phones both ways, and
+/// `offlinePackets = .lostUnlessResent` models the live client's short in-memory path wait.
 @MainActor
 final class AppWorld {
     let fabric = InMemoryFabric()
@@ -91,6 +92,22 @@ final class AppWorld {
     var totalDeliveries: Int { phones.reduce(0) { $0 + fabric.deliveries(to: $1.me) } }
     var totalPulls: Int { phones.reduce(0) { $0 + fabric.pulls(by: $1.me) } }
 
+    /// Each phone's durable outbox (a real in-memory SQLite `OutboxStore`), by identity: one per
+    /// device, kept across `relaunch` like its record store.
+    private var outboxes: [IdentityHash: OutboxStore] = [:]
+
+    func outbox(of id: IdentityHash) -> OutboxStore {
+        if let outbox = outboxes[id] { return outbox }
+        let outbox = try! OutboxStore.inMemory()
+        outboxes[id] = outbox
+        return outbox
+    }
+
+    /// Moves the wall clock alone (no timers fire): days passing between scenes.
+    func jumpWallClock(by seconds: TimeInterval) {
+        wallClock.withValue { $0 = $0.addingTimeInterval(seconds) }
+    }
+
     /// Makes `a` and `b` friends the way people do: `a` scans `b`'s code, `b` taps Accept.
     func befriend(_ a: AppPhone, _ b: AppPhone) async {
         a.scanCode(of: b)
@@ -122,6 +139,8 @@ final class AppPhone {
     let acceptances = GroupAcceptances.inMemory()
     /// Every notification snapshot the app wrote, oldest first.
     let snapshots = LockIsolated<[NotifySnapshot]>([])
+    /// This device's block list (a real in-memory SQLite `BlockStore`, kept across `relaunch`).
+    let blockStore = try! BlockStore.inMemory()
     private(set) var store: StoreOf<AppFeature>
     private unowned let world: AppWorld
 
@@ -131,19 +150,27 @@ final class AppPhone {
         let recordStore = try! RecordStore.inMemory()
         self.recordStore = recordStore
         store = Self.makeStore(signer: signer, recordStore: recordStore, acceptances: acceptances,
-                               snapshots: snapshots, world: world)
+                               snapshots: snapshots, blockStore: blockStore, world: world)
     }
 
     private static func makeStore(signer: Signer, recordStore: RecordStore, acceptances: GroupAcceptances,
-                                  snapshots: LockIsolated<[NotifySnapshot]>, world: AppWorld) -> StoreOf<AppFeature> {
+                                  snapshots: LockIsolated<[NotifySnapshot]>, blockStore: BlockStore,
+                                  world: AppWorld) -> StoreOf<AppFeature> {
         let mesh = world.fabric.register(signer.identity)
+        let outboxStore = world.outbox(of: signer.identity)
         let wallClock = world.wallClock
+        // As `AppRuntime`: one blocked set per launch, read by the mesh decorator, filled by the app
+        // from the block store (a fresh one on relaunch, so a kept block must be reloaded).
+        let blockedPeople = BlockedPeople()
         return Store(initialState: AppFeature.State(me: signer.identity, myPublicKey: signer.publicKey)) {
             AppFeature()
         } withDependencies: { [clock = world.clock] in
             $0.signer = signer
-            $0.meshClient = mesh
+            $0.meshClient = mesh.blocking(blockedPeople)
+            $0.blockStore = blockStore
+            $0.blockedPeople = blockedPeople
             $0.recordStore = recordStore
+            $0.outboxStore = outboxStore
             $0.continuousClock = clock
             $0.date = DateGenerator { wallClock.value }
             $0.groupAcceptances = acceptances
@@ -162,7 +189,7 @@ final class AppPhone {
     /// identity and local settings, re-registered on the fabric (the old store hears nothing more).
     func relaunch() async {
         store = Self.makeStore(signer: signer, recordStore: recordStore, acceptances: acceptances,
-                               snapshots: snapshots, world: world)
+                               snapshots: snapshots, blockStore: blockStore, world: world)
         store.send(.task)
         _ = await poll { await MainActor.run { self.store.withState { $0.isLaunched } } }
     }

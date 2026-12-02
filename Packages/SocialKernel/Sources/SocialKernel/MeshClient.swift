@@ -40,6 +40,16 @@ public enum MeshEvent: Equatable, Sendable {
     case peerLost(IdentityHash)
     /// The transport came (back) online: anything sent meanwhile may have been missed; catch up.
     case transportOnline
+    /// The recipient's device proved it received the packet carrying `record` (a ReTiCA
+    /// single-packet proof). Only for packets sent live: a packet the push hub held and delivered
+    /// later is proved too late for the sender to be waiting, so it never produces this.
+    case delivered(record: RecordID, to: IdentityHash)
+}
+
+extension MeshClient {
+    /// Packets the live client keeps per pathless recipient while it waits for a path (newest
+    /// kept). The durable outbox above it assumes no more than this many survive the wait.
+    public static let pathlessQueueDepth = 4
 }
 
 /// The only thing features know about the network. The live client (SocialMesh) bridges ReTiCA;
@@ -48,8 +58,9 @@ public enum MeshEvent: Equatable, Sendable {
 @DependencyClient
 public struct MeshClient: Sendable {
     /// Send `record` to each of `to`: one packet per recipient, holding the whole record when it
-    /// fits (`SyncPacket.inline`), otherwise a nudge. Recipients with no known path are queued and
-    /// receive it once a path appears.
+    /// fits (`SyncPacket.inline`), otherwise a nudge. Recipients with no known path are queued (in
+    /// memory, at most `pathlessQueueDepth` each) and receive it once a path appears. Each packet
+    /// asks for a delivery proof, which comes back as `MeshEvent.delivered`.
     public var deliver: @Sendable (_ record: RecordEnvelope, _ to: [IdentityHash]) async -> Void
     /// Pull from one peer over an identified Link. Throws when the peer cannot be reached.
     public var pull: @Sendable (_ request: SyncRequest, _ from: IdentityHash) async throws -> SyncReply

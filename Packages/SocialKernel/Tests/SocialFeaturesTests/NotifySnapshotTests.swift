@@ -101,7 +101,7 @@ import SocialNotify
         book.apply(try ada.sign(RosterBody(circle: dead, kind: .group, name: "d", members: [], revision: 1, nonce: deadNonce),
                                 kind: .roster, scope: .circle(dead), issuedAt: 1))
         let snapshot = NotifySnapshotBuilder.build(
-            me: me.identity, friends: [], requesters: [], people: People(), book: book,
+            me: me.identity, friends: [], blocked: [], requesters: [], people: People(), book: book,
             hidden: [ids[0], ids[1]], myPosts: [], keys: [ada.identity: ada.publicKey])
         #expect(Set(snapshot.circles.keys) == [ids[2].hex])
         #expect(snapshot.keys == [ada.identity.hex: ada.publicKey])
@@ -111,7 +111,7 @@ import SocialNotify
     @Test func myPostsAreTheNewestTwoHundred() {
         let posts = (0..<250).map { RecordID(unchecked: Data(repeating: UInt8($0 % 256), count: 31) + [UInt8($0 / 256)]) }
         let snapshot = NotifySnapshotBuilder.build(
-            me: IdentityHash(unchecked: Data(count: 16)), friends: [], requesters: [], people: People(),
+            me: IdentityHash(unchecked: Data(count: 16)), friends: [], blocked: [], requesters: [], people: People(),
             book: CircleBook(), hidden: [], myPosts: posts, keys: [:])
         #expect(snapshot.myPosts == posts.prefix(200).map(\.bytes))
     }
@@ -130,7 +130,7 @@ import SocialNotify
                                               revision: 1, nonce: nonce),
                                    kind: .roster, scope: .circle(id), issuedAt: 1))
         let snapshot = NotifySnapshotBuilder.build(
-            me: me.identity, friends: [friend.identity], requesters: [requester.identity], people: people, book: book,
+            me: me.identity, friends: [friend.identity], blocked: [], requesters: [requester.identity], people: people, book: book,
             hidden: [], myPosts: [], keys: [:])
         #expect(snapshot.names == [friend.identity.hex: "Fay", member.identity.hex: "Mo", requester.identity.hex: "Rae"])
     }
@@ -140,9 +140,34 @@ import SocialNotify
         let friend = IdentityHash(unchecked: Data(repeating: 2, count: 16))
         let stranger = IdentityHash(unchecked: Data(repeating: 3, count: 16))
         let snapshot = NotifySnapshotBuilder.build(
-            me: me, friends: [friend], requesters: [stranger], people: People(), book: CircleBook(), hidden: [],
+            me: me, friends: [friend], blocked: [], requesters: [stranger], people: People(), book: CircleBook(), hidden: [],
             myPosts: [], keys: [friend: Data([1]), stranger: Data([2]), me: Data([3])])
         #expect(snapshot.keys == [friend.hex: Data([1])])
+    }
+
+    /// Blocking lane: a blocked person is listed in `blocked` and gets no name and no key, whether
+    /// they are a friend, a co-member or a requester; everyone else keeps theirs.
+    @Test func blockedPeopleAreListedWithNoNameAndNoKey() throws {
+        let me = Signer.ephemeral(), friend = Signer.ephemeral(), member = Signer.ephemeral()
+        let requester = Signer.ephemeral(), other = Signer.ephemeral()
+        var people = People()
+        for (signer, name) in [(friend, "Fay"), (member, "Mo"), (requester, "Rae"), (other, "Oz")] {
+            people.add([try #require(RecordEnvelope(try signer.sign(ProfileBody(displayName: name), kind: .profile,
+                                                                    scope: .publicLog(signer.identity), issuedAt: 1)))])
+        }
+        let (id, nonce) = CircleID.mint(owner: other.identity)
+        var book = CircleBook()
+        book.apply(try other.sign(RosterBody(circle: id, kind: .group, name: "g",
+                                             members: [other.identity, me.identity, member.identity], revision: 1,
+                                             nonce: nonce),
+                                  kind: .roster, scope: .circle(id), issuedAt: 1))
+        let keys = [friend.identity: friend.publicKey, member.identity: member.publicKey, other.identity: other.publicKey]
+        let snapshot = NotifySnapshotBuilder.build(
+            me: me.identity, friends: [friend.identity], blocked: [friend.identity, member.identity, requester.identity],
+            requesters: [requester.identity], people: people, book: book, hidden: [], myPosts: [], keys: keys)
+        #expect(Set(snapshot.blocked) == Set([friend, member, requester].map(\.identity.bytes)))
+        #expect(snapshot.names == [other.identity.hex: "Oz"])
+        #expect(snapshot.keys == [other.identity.hex: other.publicKey])
     }
 
     // MARK: - Real records judged by NotifyJudge (the push lane's cross-module check)
@@ -192,7 +217,7 @@ let notifyJudgeCases: [NotifyJudgeCase] = [
                                            members: [bob.identity, me.identity], revision: 1, nonce: nonce),
                                 kind: .roster, scope: .circle(pending), issuedAt: 1))
         let snapshot = NotifySnapshotBuilder.build(
-            me: me.identity, friends: [bob.identity], requesters: [], people: People(), book: book,
+            me: me.identity, friends: [bob.identity], blocked: [], requesters: [], people: People(), book: book,
             hidden: [pending], myPosts: [], keys: [:])
         #expect(snapshot.circles[pending.hex] == nil)
         let post = try #require(RecordEnvelope(try bob.sign(PostBody(text: "Hi"), kind: .post, scope: .circle(pending),
@@ -232,7 +257,7 @@ func judge(_ row: NotifyJudgeCase) throws {
         let myFriendsPost = try sign(me, PostBody(text: "Mine"), .post, .circle(FriendsCircle.id(of: me.identity)))
         let myGroupPost = try sign(me, PostBody(text: "Mine in the group"), .post, .circle(group))
         let snapshot = NotifySnapshotBuilder.build(
-            me: me.identity, friends: [bob.identity], requesters: [dan.identity], people: people, book: book,
+            me: me.identity, friends: [bob.identity], blocked: [], requesters: [dan.identity], people: people, book: book,
             hidden: [pending], myPosts: [myGroupPost.id, myFriendsPost.id],
             keys: [bob.identity: bob.publicKey, cal.identity: cal.publicKey])
 

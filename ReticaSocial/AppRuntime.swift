@@ -51,17 +51,24 @@ enum AppRuntime {
                 initial.push = .social(me: signer.identity, storage: pushStorage())
             }
             #endif
+            // Blocking: the rows live in the database; the one set the mesh decorator reads is
+            // filled by AppFeature at launch, before sync starts, and on every block and unblock.
+            let blockStore = BlockStore.live(db: db)
+            let blockedPeople = BlockedPeople()
             let store = Store(initialState: initial) {
                 AppFeature()
             } withDependencies: {
                 $0.signer = signer
                 $0.recordStore = recordStore
+                $0.outboxStore = OutboxStore.live(db: db)
+                $0.blockStore = blockStore
+                $0.blockedPeople = blockedPeople
                 #if os(iOS)
                 $0.pushPlatform = .uiKit
                 $0.notifySnapshotWriter = isTestHost ? .noop : .appGroup
                 #endif
                 if let mesh {
-                    $0.meshClient = mesh.client
+                    $0.meshClient = mesh.client.blocking(blockedPeople)
                     $0.peerKeys = mesh.peerKeys
                 } else {
                     $0.meshClient = .silent

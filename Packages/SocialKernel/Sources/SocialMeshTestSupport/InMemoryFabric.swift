@@ -12,11 +12,39 @@ import SocialNotify
 /// `.peerReachable` for it and it gets `.transportOnline`; `pull` calls the target's `serve`
 /// responder with the caller's identity as `requester`, and throws when either end is offline.
 ///
+/// Delivery proofs (`proofs`, on by default): every packet put on an online recipient's stream
+/// yields `.delivered(record:to:)` on the sender's, when the sender is online then. A packet held
+/// for an offline recipient and handed over when it comes back (the `heldForRecipient` mode, which
+/// stands for the push hub holding it) yields no proof, as ReTiCA gives none in time for a pushed
+/// packet.
+///
+/// `offlinePackets = .lostUnlessResent` models the live client instead of a hub: a packet to (or
+/// from) a node that is offline waits in the SENDER's memory, at most
+/// `MeshClient.pathlessQueueDepth` per recipient (newest kept, one per record), and goes when both
+/// ends are online; the sender re-registering (a relaunch) loses it. `dropNextPackets(to:)` loses
+/// packets in flight (no event, no proof).
+///
 /// What it does not model: real packet encryption and wire sizes beyond the inline check, path
-/// discovery (an online, registered node always has a path), Link timing, the hub, APNs.
+/// discovery (an online, registered node always has a path), Link timing, the hub, APNs, a proof
+/// lost on its way back while the packet arrived.
 public final class InMemoryFabric: @unchecked Sendable {
     public struct Unreachable: Error, Equatable, Sendable {
         public let peer: IdentityHash
+    }
+
+    /// What happens to a packet whose recipient (or sender) is offline.
+    public enum OfflinePackets: Sendable {
+        /// Held for the recipient and handed over when it comes online, with no proof (a push
+        /// hub's behaviour; the default, as the fabric always did).
+        case heldForRecipient
+        /// Held in the sender's memory only, as the live client's path wait: lost if the sender
+        /// relaunches first.
+        case lostUnlessResent
+    }
+
+    private struct PairKey: Hashable {
+        var record: RecordID
+        var recipient: IdentityHash
     }
 
     private struct Node {
@@ -37,10 +65,50 @@ public final class InMemoryFabric: @unchecked Sendable {
     /// Deliveries addressed to identities not registered yet.
     private var unregistered: [IdentityHash: [MeshEvent]] = [:]
     private let inlineLimit: Int
+    private var offlineMode: OfflinePackets = .heldForRecipient
+    private var proofsOn = true
+    /// `lostUnlessResent`: packets waiting in each sender's memory, per recipient, oldest first.
+    private var pathWait: [IdentityHash: [IdentityHash: [RecordEnvelope]]] = [:]
+    /// Packets still to be lost in flight, per recipient.
+    private var toDrop: [IdentityHash: Int] = [:]
+    /// Packets put on the air (handed over or lost in flight), per (record, recipient).
+    private var aired: [PairKey: Int] = [:]
+    private var proofsSent = 0
 
     public init(inlineLimit: Int = SyncPacket.maxPlaintext) {
         self.inlineLimit = inlineLimit
     }
+
+    /// What happens to packets for (or from) an offline node; see `OfflinePackets`.
+    public var offlinePackets: OfflinePackets {
+        get { locked { offlineMode } }
+        set { locked { offlineMode = newValue } }
+    }
+
+    /// Whether senders get `.delivered` for packets handed over live.
+    public var proofs: Bool {
+        get { locked { proofsOn } }
+        set { locked { proofsOn = newValue } }
+    }
+
+    /// The next `count` packets addressed to `recipient` are lost in flight: no event, no proof.
+    public func dropNextPackets(to recipient: IdentityHash, count: Int = 1) {
+        locked { toDrop[recipient, default: 0] += count }
+    }
+
+    /// Packets carrying `record` put on the air to `recipient` (handed over or lost in flight).
+    /// A packet waiting for a path is not on the air yet.
+    public func packets(of record: RecordID, to recipient: IdentityHash) -> Int {
+        locked { aired[PairKey(record: record, recipient: recipient)] ?? 0 }
+    }
+
+    /// Packets for `recipient` waiting in `sender`'s memory (`lostUnlessResent`).
+    public func waiting(from sender: IdentityHash, to recipient: IdentityHash) -> Int {
+        locked { pathWait[sender]?[recipient]?.count ?? 0 }
+    }
+
+    /// Proofs yielded to senders so far.
+    public var proofCount: Int { locked { proofsSent } }
 
     private func locked<T>(_ body: () -> T) -> T {
         lock.lock()
@@ -58,6 +126,8 @@ public final class InMemoryFabric: @unchecked Sendable {
                 node.delivered += 1
             }
             nodes[id] = node
+            // A new registration is a new process: what the old one held in memory is gone.
+            pathWait[id] = nil
         }
         return MeshClient(
             deliver: { [weak self] record, recipients in
@@ -79,7 +149,14 @@ public final class InMemoryFabric: @unchecked Sendable {
             },
             incoming: { stream },
             isOnline: { [weak self] in self?.locked { self?.nodes[id]?.online } ?? false },
-            hasPath: { [weak self] peer in self?.locked { self?.nodes[peer]?.online } ?? false },
+            hasPath: { [weak self] peer in
+                self?.locked {
+                    guard let self else { return false }
+                    // Live, an offline sender has no usable path to anyone.
+                    if self.offlineMode == .lostUnlessResent, self.nodes[id]?.online != true { return false }
+                    return self.nodes[peer]?.online ?? false
+                } ?? false
+            },
             requestPath: { _ in },
             announce: { _ in },
             injectPushed: { _ in },
@@ -106,6 +183,20 @@ public final class InMemoryFabric: @unchecked Sendable {
                 node.outbox = []
             }
             nodes[id] = node
+            if online {
+                // The path wait: what this node held for online peers, and what online peers held
+                // for it, goes now (before anyone hears it is reachable, as a path comes first).
+                for (recipient, records) in (pathWait[id] ?? [:]).sorted(by: { $0.key < $1.key })
+                    where nodes[recipient]?.online == true {
+                    pathWait[id]?[recipient] = nil
+                    for record in records { air(record, from: id, to: recipient) }
+                }
+                for sender in pathWait.keys.sorted() where sender != id && nodes[sender]?.online == true {
+                    guard let records = pathWait[sender]?[id] else { continue }
+                    pathWait[sender]?[id] = nil
+                    for record in records { air(record, from: sender, to: id) }
+                }
+            }
             for (peer, other) in nodes where peer != id && other.online {
                 other.continuation.yield(online ? .peerReachable(id) : .peerLost(id))
             }
@@ -140,28 +231,55 @@ public final class InMemoryFabric: @unchecked Sendable {
         return packet.count <= inlineLimit
     }
 
-    private func deliver(_ record: RecordEnvelope, from sender: IdentityHash, to recipients: [IdentityHash]) {
-        let event: MeshEvent = travelsInline(record)
+    private func event(for record: RecordEnvelope, from sender: IdentityHash) -> MeshEvent {
+        travelsInline(record)
             ? .recordReceived(record.bytes, from: sender)
             : .nudged(scope: record.scope, record: record.id, kind: record.kind, from: sender)
+    }
+
+    private func deliver(_ record: RecordEnvelope, from sender: IdentityHash, to recipients: [IdentityHash]) {
+        let event = event(for: record, from: sender)
         locked {
-            guard nodes[sender]?.online != false else {
+            let senderOnline = nodes[sender]?.online != false
+            if offlineMode == .heldForRecipient, !senderOnline {
                 nodes[sender]?.outbox.append((record, recipients))
                 return
             }
             for recipient in recipients where recipient != sender {
-                guard var node = nodes[recipient] else {
+                guard let node = nodes[recipient] else {
                     unregistered[recipient, default: []].append(event)
                     continue
                 }
-                if node.online {
-                    node.continuation.yield(event)
-                    node.delivered += 1
+                if node.online, senderOnline {
+                    air(record, from: sender, to: recipient)
+                } else if offlineMode == .lostUnlessResent {
+                    var queue = pathWait[sender]?[recipient] ?? []
+                    queue.removeAll { $0.id == record.id }
+                    queue.append(record)
+                    pathWait[sender, default: [:]][recipient] = Array(queue.suffix(MeshClient.pathlessQueueDepth))
                 } else {
-                    node.inbox.append(event)
+                    nodes[recipient]?.inbox.append(event)
                 }
-                nodes[recipient] = node
             }
+        }
+    }
+
+    /// One packet on the air from `sender` to the online `recipient` (call with the lock held):
+    /// lost in flight if a drop is pending, otherwise handed over and, when proofs are on and the
+    /// sender is online, proved.
+    private func air(_ record: RecordEnvelope, from sender: IdentityHash, to recipient: IdentityHash) {
+        aired[PairKey(record: record.id, recipient: recipient), default: 0] += 1
+        if let pending = toDrop[recipient], pending > 0 {
+            toDrop[recipient] = pending - 1
+            return
+        }
+        guard var node = nodes[recipient] else { return }
+        node.continuation.yield(event(for: record, from: sender))
+        node.delivered += 1
+        nodes[recipient] = node
+        if proofsOn, let origin = nodes[sender], origin.online {
+            origin.continuation.yield(.delivered(record: record.id, to: recipient))
+            proofsSent += 1
         }
     }
 }

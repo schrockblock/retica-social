@@ -6,7 +6,9 @@ import SocialNotify
 /// field's rule is testable on its own; `AppFeature` calls it after launch and after every change
 /// to friends, circles, names, known keys or my posts, and writes the result when it differs.
 ///
-/// - `me`, `friends`: my identity and my mutual friends. `blocked`: empty (no blocking yet).
+/// - `me`, `friends`: my identity and my mutual friends. `blocked`: the people I blocked;
+///   `NotifyJudge` silences every packet from them, and they get no name and no key here, even
+///   when they are a co-member or a requester.
 /// - `circles`: the newest roster of every circle I hold that is not dissolved (my own Friends
 ///   circle, my friends' Friends circles, my groups), except `hidden` ones: groups pending my
 ///   Accept, and groups I left. Their posts must not produce banners.
@@ -21,6 +23,7 @@ public enum NotifySnapshotBuilder {
     public static func build(
         me: IdentityHash,
         friends: Set<IdentityHash>,
+        blocked: Set<IdentityHash>,
         requesters: [IdentityHash],
         people: People,
         book: CircleBook,
@@ -40,21 +43,21 @@ public enum NotifySnapshotBuilder {
         }
 
         var names: [String: String] = [:]
-        for person in friends.union(members).union(requesters) where person != me {
+        for person in friends.union(members).union(requesters) where person != me && !blocked.contains(person) {
             if let name = people.profile(of: person).flatMap({ ProfileBody.validDisplayName($0.displayName) }) {
                 names[person.hex] = name
             }
         }
 
         var snapshotKeys: [String: Data] = [:]
-        for person in friends.union(coMembers) where person != me {
+        for person in friends.union(coMembers) where person != me && !blocked.contains(person) {
             if let key = keys[person] { snapshotKeys[person.hex] = key }
         }
 
         return NotifySnapshot(
             me: me.bytes,
             friends: friends.sorted().map(\.bytes),
-            blocked: [],
+            blocked: blocked.subtracting([me]).sorted().map(\.bytes),
             names: names,
             circles: circles,
             myPosts: myPosts.prefix(myPostsLimit).map(\.bytes),

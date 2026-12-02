@@ -3,8 +3,8 @@ import ComposableArchitecture
 import SocialFeatures
 import SocialKernel
 
-/// The Me tab: my profile (Edit, my friends, my posts) with the connection status, my code and the
-/// relay settings under the Edit button.
+/// The Me tab: my profile (Edit, my friends, my posts) with the connection status, my code, the
+/// relay settings and Blocked people under the Edit button.
 struct MeView: View {
     @Bindable var store: StoreOf<AppFeature>
 
@@ -41,6 +41,21 @@ struct MeView: View {
                         .contentShape(Rectangle())
                     }
                     .accessibilityIdentifier("me.relays")
+                    NavigationLink {
+                        BlockedView(store: store.scope(state: \.blocked, action: \.blocked))
+                    } label: {
+                        HStack {
+                            Label("Blocked people", systemImage: "hand.raised")
+                            Spacer()
+                            if !store.blocked.isEmpty {
+                                Text("\(store.blocked.rows.count)")
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .accessibilityIdentifier("me.blocked")
                 }
             }
         }

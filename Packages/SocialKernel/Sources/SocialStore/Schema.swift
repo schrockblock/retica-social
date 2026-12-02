@@ -40,5 +40,24 @@ var socialMigrator: DatabaseMigrator {
         try #sql("CREATE INDEX records_by_scope ON records(scope, issuedAt)").execute(db)
         try #sql("CREATE INDEX records_by_kind ON records(kind)").execute(db)
     }
+    migrator.registerMigration("2026-12-02 blocks") { db in
+        try #sql("""
+            CREATE TABLE blocks(
+              person BLOB PRIMARY KEY NOT NULL,
+              blockedAt INTEGER NOT NULL)
+            """).execute(db)
+    }
+    migrator.registerMigration("2026-12-02 outbox") { db in
+        try #sql("""
+            CREATE TABLE outbox(
+              record BLOB NOT NULL,
+              recipient BLOB NOT NULL,
+              createdAt INTEGER NOT NULL,
+              attempts INTEGER NOT NULL DEFAULT 0,
+              lastTriedAt INTEGER NOT NULL DEFAULT 0,
+              PRIMARY KEY(record, recipient))
+            """).execute(db)
+        try #sql("CREATE INDEX outbox_by_recipient ON outbox(recipient)").execute(db)
+    }
     return migrator
 }
