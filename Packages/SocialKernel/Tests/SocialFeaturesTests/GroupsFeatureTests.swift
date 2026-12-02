@@ -100,13 +100,15 @@ let groupCreateRefusals: [GroupCreateRefusal] = [
         return (circle, nonce, state)
     }
 
-    /// Ada's group "Book club" with me and Bea, revision 1.
-    func adasGroup() throws -> (Circle, CircleNonce, GroupsFeature.State) {
+    /// Ada's group "Book club" with me and Bea, revision 1, which I accepted (unless `accepted` is
+    /// false: then it is pending).
+    func adasGroup(accepted: Bool = true) throws -> (Circle, CircleNonce, GroupsFeature.State) {
         let (id, nonce) = CircleID.mint(owner: ada.identity)
         let book = GroupsTestKit.book([try GroupsTestKit.roster(
             ada, id, nonce: nonce, name: "Book club", members: [ada.identity, me.identity, bea.identity], revision: 1)])
         let circle = try #require(book.circles[id])
-        let state = GroupsFeature.State(me: me.identity, friends: [ada.identity], book: book)
+        let state = GroupsFeature.State(me: me.identity, friends: [ada.identity], book: book,
+                                        accepted: accepted ? [id] : [])
         return (circle, nonce, state)
     }
 
@@ -120,6 +122,7 @@ let groupCreateRefusals: [GroupCreateRefusal] = [
                               nonce: GroupsTestKit.firstNonce)
         await store.send(.create(name: "  Hill Street ", members: [ada.identity, bea.identity])) {
             $0.book = CircleBook(circles: [id: expected])
+            $0.memberSince = [id: Dictionary(uniqueKeysWithValues: expected.members.map { ($0, GroupsTestKit.nowMillis) })]
             $0.groups = [expected]
         }
         let envelope = try #require(await receivePublish(store))
@@ -187,6 +190,7 @@ let groupCreateRefusals: [GroupCreateRefusal] = [
         await store.receive(\.newGroup.delegate.create) {
             $0.newGroup = nil
             $0.book = CircleBook(circles: [id: expected])
+            $0.memberSince = [id: [me.identity: GroupsTestKit.nowMillis, ada.identity: GroupsTestKit.nowMillis]]
             $0.groups = [expected]
         }
         _ = await receivePublish(store)
@@ -239,6 +243,7 @@ let groupCreateRefusals: [GroupCreateRefusal] = [
         added.revision = 2
         await store.send(.add(circle.id, [bea.identity])) {
             $0.book = CircleBook(circles: [circle.id: added])
+            $0.memberSince = [circle.id: [bea.identity: GroupsTestKit.nowMillis]]
             $0.groups = [added]
         }
         let envelope = try #require(await receivePublish(store))
@@ -339,6 +344,7 @@ let groupCreateRefusals: [GroupCreateRefusal] = [
         #expect(store.state.groups.ids == [circle.id])
         await store.send(.leave(circle.id)) {
             $0.left = [circle.id]
+            $0.accepted = []
             $0.groups = []
         }
         let envelope = try #require(await receivePublish(store))
@@ -398,7 +404,7 @@ let groupCreateRefusals: [GroupCreateRefusal] = [
 
     // MARK: - Incoming rosters
 
-    @Test func aRosterAddingMeMakesTheGroupAppear() async throws {
+    @Test func aRosterAddingMeMakesTheGroupPendingNotMine() async throws {
         let store = makeStore(GroupsFeature.State(me: me.identity))
         let (id, nonce) = CircleID.mint(owner: ada.identity)
         let roster = try GroupsTestKit.roster(ada, id, nonce: nonce, name: "Book club",
@@ -407,10 +413,82 @@ let groupCreateRefusals: [GroupCreateRefusal] = [
         let circle = try #require(book.circles[id])
         await store.send(.recordsStored([try GroupsTestKit.received(roster)])) {
             $0.book = book
+            $0.memberSince = [id: [ada.identity: roster.issuedAt, me.identity: roster.issuedAt]]
+            $0.pending = [circle]
+        }
+        // Not one of my groups yet: nothing handed up, so no feed scope and no audience.
+        #expect(store.state.groups.isEmpty)
+        #expect(store.state.pendingLine(for: circle) == "\(People.shortID(ada.identity)) added you to Book club")
+        #expect(store.state.addedByLine(for: circle) == "You were added by \(People.shortID(ada.identity))")
+    }
+
+    // MARK: - Accept and decline (local, persisted)
+
+    @Test func acceptMakesAPendingGroupMineAndRemembersIt() async throws {
+        let (circle, _, state) = try adasGroup(accepted: false)
+        let saved = GroupAcceptances.inMemory()
+        let store = TestStore(initialState: state) {
+            GroupsFeature()
+        } withDependencies: { [me] in
+            $0.signer = me
+            $0.date.now = GroupsTestKit.now
+            $0.groupAcceptances = saved
+        }
+        #expect(store.state.pending.ids == [circle.id])
+        #expect(store.state.groups.isEmpty)
+        await store.send(.acceptTapped(circle.id)) {
+            $0.accepted = [circle.id]
+            $0.pending = []
             $0.groups = [circle]
         }
         await store.receive(\.delegate.groupsChanged, [circle])
-        #expect(store.state.addedByLine(for: circle) == "You were added by \(People.shortID(ada.identity))")
+        #expect(saved.load() == [circle.id])
+        // A relaunch loads it back: still mine, not pending.
+        let relaunched = GroupsFeature.State(me: me.identity, friends: [ada.identity], book: state.book,
+                                             accepted: saved.load())
+        #expect(relaunched.groups.ids == [circle.id])
+        #expect(relaunched.pending.isEmpty)
+    }
+
+    @Test func declinePublishesALeaveAndForgetsThePendingGroup() async throws {
+        let (circle, _, state) = try adasGroup(accepted: false)
+        let store = makeStore(state)
+        await store.send(.declineTapped(circle.id)) {
+            $0.left = [circle.id]
+            $0.pending = []
+        }
+        let envelope = try #require(await receivePublish(store))
+        #expect(envelope.kind == .leave)
+        #expect(envelope.scope == .circle(circle.id))
+        #expect(store.state.groups.isEmpty)
+    }
+
+    @Test func acceptOrDeclineOfAGroupThatIsNotPendingDoesNothing() async throws {
+        let (circle, _, state) = try adasGroup(accepted: true)
+        let store = makeStore(state)
+        await store.send(.acceptTapped(circle.id))
+        await store.send(.declineTapped(circle.id))
+        let (mine, _, myState) = try myGroup()
+        let mineStore = makeStore(myState)
+        await mineStore.send(.acceptTapped(mine.id))
+        await mineStore.send(.declineTapped(mine.id))
+    }
+
+    @Test func leavingAnAcceptedGroupForgetsTheAcceptance() async throws {
+        let (circle, _, state) = try adasGroup(accepted: true)
+        let saved = GroupAcceptances.inMemory([circle.id])
+        let store = TestStore(initialState: state) {
+            GroupsFeature()
+        } withDependencies: { [me] in
+            $0.signer = me
+            $0.date.now = GroupsTestKit.now
+            $0.groupAcceptances = saved
+        }
+        store.exhaustivity = .off
+        await store.send(.leave(circle.id))
+        await store.skipReceivedActions(strict: false)
+        #expect(store.state.accepted.isEmpty)
+        #expect(saved.load().isEmpty)
     }
 
     @Test func aRosterRemovingMeMakesTheGroupDisappear() async throws {
@@ -423,6 +501,8 @@ let groupCreateRefusals: [GroupCreateRefusal] = [
         after.revision = 2
         await store.send(.recordsStored([try GroupsTestKit.received(roster)])) {
             $0.book = CircleBook(circles: [circle.id: after])
+            // Dropped: my acceptance goes, so being added again asks again.
+            $0.accepted = []
             $0.groups = []
         }
         await store.receive(\.delegate.groupsChanged, [])
@@ -451,8 +531,68 @@ let groupCreateRefusals: [GroupCreateRefusal] = [
         let again = try GroupsTestKit.roster(ada, circle.id, nonce: nonce, name: "Book club",
                                              members: [ada.identity, bea.identity, me.identity], revision: 3)
         await store.send(.recordsStored([try GroupsTestKit.received(again)]))
-        #expect(store.state.groups.ids == [circle.id])
         #expect(store.state.left.isEmpty)
+        // Added again: asked again (pending), not silently back.
+        #expect(store.state.pending.ids == [circle.id])
+        #expect(store.state.groups.isEmpty)
+    }
+
+    /// The known gap the groups lane recorded: a `leave` replayed (a relaunch replays every stored
+    /// record in `issuedAt` order) after its author was re-added must not remove them again.
+    @Test func aLeaveOlderThanTheRosterThatReAddedItsAuthorIsIgnoredByTheOwner() async throws {
+        let (id, nonce) = CircleID.mint(owner: me.identity)
+        let first = try GroupsTestKit.roster(me, id, nonce: nonce, members: [me.identity, ada.identity, bea.identity],
+                                             revision: 1, issuedAt: 1_764_000_000_000)
+        let leave = try ada.sign(LeaveBody(circle: id), kind: .leave, scope: .circle(id), issuedAt: 1_764_000_001_000)
+        let without = try GroupsTestKit.roster(me, id, nonce: nonce, members: [me.identity, bea.identity],
+                                               revision: 2, issuedAt: 1_764_000_002_000)
+        let again = try GroupsTestKit.roster(me, id, nonce: nonce, members: [me.identity, ada.identity, bea.identity],
+                                             revision: 3, issuedAt: 1_764_000_003_000)
+        let replay = try [first, without, again].map(GroupsTestKit.received) + [GroupsTestKit.received(leave)]
+
+        // All at once, as a launch replays them: Ada stays in.
+        let launch = makeStore(GroupsFeature.State(me: me.identity, friends: [ada.identity, bea.identity]))
+        launch.exhaustivity = .off
+        await launch.send(.recordsStored(replay))
+        await launch.skipReceivedActions(strict: false)
+        #expect(launch.state.book.circles[id]?.revision == 3)
+        #expect(launch.state.book.circles[id]?.members.contains(ada.identity) == true)
+
+        // The old leave arriving on its own after the re-add: also ignored.
+        let late = makeStore(GroupsFeature.State(me: me.identity, friends: [ada.identity, bea.identity]))
+        late.exhaustivity = .off
+        await late.send(.recordsStored(try [first, without, again].map(GroupsTestKit.received)))
+        await late.skipReceivedActions(strict: false)
+        await late.send(.recordsStored([try GroupsTestKit.received(leave)]))
+        await late.skipReceivedActions(strict: false)
+        #expect(late.state.book.circles[id]?.revision == 3)
+        #expect(late.state.book.circles[id]?.members.contains(ada.identity) == true)
+
+        // A leave issued after the re-add still counts.
+        let fresh = try ada.sign(LeaveBody(circle: id), kind: .leave, scope: .circle(id), issuedAt: 1_764_000_004_000)
+        await late.send(.recordsStored([try GroupsTestKit.received(fresh)]))
+        await late.skipReceivedActions(strict: false)
+        #expect(late.state.book.circles[id]?.revision == 4)
+        #expect(late.state.book.circles[id]?.members.contains(ada.identity) == false)
+    }
+
+    /// The same for my own leave: replayed after I was re-added, it does not hide the group again.
+    @Test func myOwnOldLeaveDoesNotHideAGroupThatAddedMeAgain() async throws {
+        let (id, nonce) = CircleID.mint(owner: ada.identity)
+        let first = try GroupsTestKit.roster(ada, id, nonce: nonce, members: [ada.identity, me.identity],
+                                             revision: 1, issuedAt: 1_764_000_000_000)
+        let mine = try me.sign(LeaveBody(circle: id), kind: .leave, scope: .circle(id), issuedAt: 1_764_000_001_000)
+        let without = try GroupsTestKit.roster(ada, id, nonce: nonce, members: [ada.identity],
+                                               revision: 2, issuedAt: 1_764_000_002_000)
+        let again = try GroupsTestKit.roster(ada, id, nonce: nonce, members: [ada.identity, me.identity],
+                                             revision: 3, issuedAt: 1_764_000_003_000)
+        let store = makeStore(GroupsFeature.State(me: me.identity, friends: [ada.identity]))
+        store.exhaustivity = .off
+        await store.send(.recordsStored(try [first, without, again].map(GroupsTestKit.received)))
+        await store.send(.recordsStored([try GroupsTestKit.received(mine)]))
+        await store.skipReceivedActions(strict: false)
+        #expect(store.state.left.isEmpty)
+        #expect(store.state.pending.ids == [id])
     }
 
     // MARK: - Group page wiring
@@ -467,7 +607,7 @@ let groupCreateRefusals: [GroupCreateRefusal] = [
         await store.receive(\.remove)
         let envelope = try #require(await receivePublish(store))
         #expect(envelope.decode(RosterBody.self)?.body.members.contains(bea.identity) == false)
-        await store.skipReceivedActions()
+        await store.skipReceivedActions(strict: false)
         #expect(store.state.detail?.circle.members == [me.identity, ada.identity])
         #expect(store.state.detail?.members?.circle.members == [me.identity, ada.identity])
         #expect(store.state.detail?.composer.choices.last?.label == "Hill Street")

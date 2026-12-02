@@ -9,8 +9,9 @@ must keep.
 > A post reaches the people in its audience, and nobody else, even when the person serving it is
 > not the author.
 
-In code: a record is served only to a reader allowed by `Authorization.mayRead`, and accepted only if
-`Authorization.mayWrite` holds.
+In code: a record is served only to a reader allowed by `Authorization.mayRead` (with one exception,
+`Authorization.mayReadRemoval`: the roster that dropped a person, to that person), and accepted
+only if `Authorization.mayWrite` holds.
 
 ## The harness
 
@@ -110,12 +111,20 @@ guards it, and the second run failed every row.
 
 ## Known issues
 
-None found by these scenarios so far. Recorded behaviour worth knowing:
+None found by these scenarios so far.
 
-- A roster too large for one packet reaches a member it removes only as a nudge, and their pull is
-  refused (they are no longer a member). So a removed member often never learns of the removal and
-  keeps the circle in their book until something else tells them. They still cannot read anything
-  new: every other member refuses them.
+### Closed: a removed member never learned of a removal sent as a nudge (2026-12-01)
+
+A roster too large for one packet (most group rosters) reached a member it removes only as a nudge,
+and their pull was refused, so the circle stayed in their book and on their screens. The rule now
+has one exception, `Authorization.mayReadRemoval`: a person listed by an earlier roster of a circle
+and not by its newest is served that newest roster, and nothing else of the circle
+(`SyncFeature.respond`). It was addressed to them anyway (`Recipients.of`). Covered by
+`GroupScenarios.aRemovedMemberSeesNothingFurtherAndIsRefusedByEveryMember`; the "does not see (pull
+refused)" cells above still hold, since only the roster is served. Two related sync changes:
+`nudgeIsPlausible` accepts a `roster` nudge from the owner of a circle that dropped me (it may add
+me again), and a failed pull of an unknown circle is retried when its sender is reachable
+(`SyncFeature.State.awaitingRoster`). See `group-scenarios.md`.
 
 ## Closed: forged first roster (2026-12-01)
 

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Add once Apple grants it (docs/push-setup.md), together with `filteringEntitlementGranted = true`
+	     in NotificationService.swift; until then empty content still shows a banner:
+	<key>com.apple.developer.usernotifications.filtering</key>
+	<true/>
+	-->
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>group.co.lithobyte.ReticaSocial</string>
+	</array>
+	<key>keychain-access-groups</key>
+	<array>
+		<string>$(AppIdentifierPrefix)co.lithobyte.reticulum.identity</string>
+	</array>
+</dict>
+</plist>

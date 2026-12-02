@@ -1,8 +1,11 @@
 import Foundation
+import Testing
 import ComposableArchitecture
 import SocialKernel
 import SocialStore
 import SocialMeshTestSupport
+import SocialNotify
+import SocialPush
 @testable import SocialFeatures
 
 /// Several phones running the whole app on one in-memory network, for the friend and post
@@ -77,6 +80,9 @@ final class AppWorld {
             out.append(await phone.storedCount())
             out.append(phone.store.withState { $0.sync.held.count + $0.sync.pendingNudges.count })
             out.append(phone.store.withState { $0.feed.items.count + $0.friends.friendshipRecords.all.count })
+            out.append(phone.store.withState {
+                $0.groups.groups.count + $0.groups.pending.count + $0.groups.book.circles.count + $0.groups.records.count
+            })
         }
         return out
     }
@@ -92,6 +98,17 @@ final class AppWorld {
         b.acceptRequest(from: a)
         await settle()
     }
+
+    /// `owner` befriends each member, creates the group "Hill Street" with them, and each member
+    /// taps Accept on the pending line. Returns the group's id.
+    func group(_ name: String = "Hill Street", owner: AppPhone, members: [AppPhone]) async -> CircleID {
+        for member in members { await befriend(owner, member) }
+        let id = owner.createGroup(name, with: members)
+        await settle()
+        for member in members { member.acceptGroup(id) }
+        await settle()
+        return id
+    }
 }
 
 /// One person's phone running the whole app.
@@ -101,7 +118,11 @@ final class AppPhone {
     let signer = Signer.ephemeral()
     var me: IdentityHash { signer.identity }
     let recordStore: RecordStore
-    let store: StoreOf<AppFeature>
+    /// This device's local group acceptances (kept across `relaunch`).
+    let acceptances = GroupAcceptances.inMemory()
+    /// Every notification snapshot the app wrote, oldest first.
+    let snapshots = LockIsolated<[NotifySnapshot]>([])
+    private(set) var store: StoreOf<AppFeature>
     private unowned let world: AppWorld
 
     init(name: String, world: AppWorld) {
@@ -109,17 +130,41 @@ final class AppPhone {
         self.world = world
         let recordStore = try! RecordStore.inMemory()
         self.recordStore = recordStore
+        store = Self.makeStore(signer: signer, recordStore: recordStore, acceptances: acceptances,
+                               snapshots: snapshots, world: world)
+    }
+
+    private static func makeStore(signer: Signer, recordStore: RecordStore, acceptances: GroupAcceptances,
+                                  snapshots: LockIsolated<[NotifySnapshot]>, world: AppWorld) -> StoreOf<AppFeature> {
         let mesh = world.fabric.register(signer.identity)
         let wallClock = world.wallClock
-        store = Store(initialState: AppFeature.State(me: signer.identity, myPublicKey: signer.publicKey)) {
+        return Store(initialState: AppFeature.State(me: signer.identity, myPublicKey: signer.publicKey)) {
             AppFeature()
-        } withDependencies: { [signer, clock = world.clock] in
+        } withDependencies: { [clock = world.clock] in
             $0.signer = signer
             $0.meshClient = mesh
             $0.recordStore = recordStore
             $0.continuousClock = clock
             $0.date = DateGenerator { wallClock.value }
+            $0.groupAcceptances = acceptances
+            // A group's id nonce: random, as on a phone, so every phone's groups differ.
+            $0.uuid = UUIDGenerator { UUID() }
+            $0.notifySnapshotWriter = NotifySnapshotWriter { snapshot in
+                snapshots.withValue { $0.append(snapshot) }
+            }
         }
+    }
+
+    /// The notification snapshot as last written.
+    var snapshot: NotifySnapshot? { snapshots.value.last }
+
+    /// Quit and open the app again: a new `AppFeature` store over the same record store, keychain
+    /// identity and local settings, re-registered on the fabric (the old store hears nothing more).
+    func relaunch() async {
+        store = Self.makeStore(signer: signer, recordStore: recordStore, acceptances: acceptances,
+                               snapshots: snapshots, world: world)
+        store.send(.task)
+        _ = await poll { await MainActor.run { self.store.withState { $0.isLaunched } } }
     }
 
     // MARK: - What a person does (each is what a screen sends)
@@ -183,17 +228,126 @@ final class AppPhone {
         store.send(.friends(.path(.popFrom(id: first))))
     }
 
-    enum Audience { case friends, everyone }
+    enum Audience: Equatable { case friends, everyone, group(CircleID) }
 
     /// The composer: pick the audience, type, Post. Returns the new post's id.
     @discardableResult
     func post(_ text: String, to audience: Audience = .friends) -> RecordID {
-        let scope: SocialKernel.Scope = audience == .friends ? .circle(FriendsCircle.id(of: me)) : .publicLog(me)
+        let scope: SocialKernel.Scope = switch audience {
+        case .friends: .circle(FriendsCircle.id(of: me))
+        case .everyone: .publicLog(me)
+        case let .group(id): .circle(id)
+        }
         store.send(.feed(.composer(.audienceSelected(scope))))
         store.send(.feed(.composer(.binding(.set(\.text, text)))))
         store.send(.feed(.composer(.postTapped)))
+        return myNewestPost(text, in: scope)
+    }
+
+    /// The id of the post I just made with `text`, from what the feed took in (shown or not, so a
+    /// scenario whose post is hidden fails on its assertions instead of crashing here).
+    private func myNewestPost(_ text: String, in scope: SocialKernel.Scope) -> RecordID {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return store.withState { $0.feed.items.first { $0.author == me && $0.text == trimmed }!.id }
+        let mine = store.withState { state in
+            state.feed.records.values.map(\.envelope)
+                .filter { $0.author == me && $0.kind == .post && $0.decode(PostBody.self)?.body.text == trimmed }
+                .max { ($0.issuedAt, $0.id) < ($1.issuedAt, $1.id) }
+        }
+        guard let mine else {
+            Issue.record("\(name) has no post \"\(trimmed.prefix(30))\"")
+            return RecordID(unchecked: Data(count: RecordID.length))
+        }
+        if mine.scope != scope { Issue.record("\(name)'s post went to \(mine.scope.wire), not \(scope.wire)") }
+        return mine.id
+    }
+
+    /// The feed composer's audience menu, in order.
+    var audienceChoices: [String] { store.withState { $0.feed.composer.choices.map(\.label) } }
+
+    /// The badge on a post card in the feed.
+    func badge(_ id: RecordID) -> String? {
+        store.withState { state in state.feed.items[id: id].map { state.feed.audienceLabel(for: $0) } }
+    }
+
+    // MARK: - Groups tab
+
+    /// Groups tab > New group: a name, the friends ticked, Create. Returns the new group's id.
+    @discardableResult
+    func createGroup(_ name: String, with members: [AppPhone]) -> CircleID {
+        store.send(.groups(.newGroupTapped))
+        store.send(.groups(.newGroup(.presented(.binding(.set(\.name, name))))))
+        for member in members {
+            store.send(.groups(.newGroup(.presented(.friendToggled(member.me)))))
+        }
+        store.send(.groups(.newGroup(.presented(.createTapped))))
+        guard let id = store.withState({ $0.groups.book.circles.values.first { $0.name == name && $0.owner == me }?.id }) else {
+            Issue.record("\(name) was not created")
+            return CircleID(unchecked: Data(count: CircleID.length))
+        }
+        return id
+    }
+
+    /// The Groups tab's list (accepted and my own), and the pending lines at its top.
+    var groupIDs: [CircleID] { store.withState { Array($0.groups.groups.ids) } }
+    var pendingGroupIDs: [CircleID] { store.withState { Array($0.groups.pending.ids) } }
+    var pendingLines: [String] {
+        store.withState { state in state.groups.pending.map { state.groups.pendingLine(for: $0) } }
+    }
+    func group(_ id: CircleID) -> SocialKernel.Circle? { store.withState { $0.groups.groups[id: id] } }
+
+    func acceptGroup(_ id: CircleID) { store.send(.groups(.acceptTapped(id))) }
+    func declineGroup(_ id: CircleID) { store.send(.groups(.declineTapped(id))) }
+
+    /// Groups tab > the group: its page.
+    func openGroup(_ id: CircleID) {
+        if store.withState({ $0.groups.detail?.circle.id }) != id {
+            store.send(.groups(.groupTapped(id)))
+        }
+    }
+
+    /// The open group page's posts, top first.
+    func groupPageTexts(_ id: CircleID) -> [String] {
+        openGroup(id)
+        return store.withState { $0.groups.detail?.items.map(\.text) ?? [] }
+    }
+
+    /// The group page > Members, then `action` there.
+    func inMemberList(of id: CircleID, _ action: GroupMembersFeature.Action) {
+        openGroup(id)
+        if store.withState({ $0.groups.detail?.members == nil }) {
+            store.send(.groups(.detail(.presented(.membersTapped))))
+        }
+        store.send(.groups(.detail(.presented(.members(.presented(action))))))
+    }
+
+    func addToGroup(_ id: CircleID, _ people: [AppPhone]) { inMemberList(of: id, .addTapped(Set(people.map(\.me)))) }
+    func removeFromGroup(_ id: CircleID, _ person: AppPhone) { inMemberList(of: id, .removeTapped(person.me)) }
+    func renameGroup(_ id: CircleID, to name: String) { inMemberList(of: id, .renameTapped(name)) }
+    func deleteGroup(_ id: CircleID) { inMemberList(of: id, .deleteTapped) }
+    func leaveGroup(_ id: CircleID) { inMemberList(of: id, .leaveTapped) }
+
+    /// The member list's names, as the open group's members.
+    func members(of id: CircleID) -> Set<IdentityHash>? { group(id)?.members }
+
+    /// A row in the member list: that person's profile is presented.
+    func tapMember(_ person: AppPhone, in id: CircleID) { inMemberList(of: id, .memberTapped(person.me)) }
+
+    /// The profile presented over the tabs (from a feed, a post or a member list).
+    var presentedProfile: ProfileFeature.State? { store.withState { $0.profile } }
+    func tapAddFriendInPresentedProfile() { store.send(.profile(.presented(.addFriendTapped))) }
+
+    /// The open group page's composer: type, Post. Returns the new post's id.
+    @discardableResult
+    func postOnGroupPage(_ id: CircleID, _ text: String) -> RecordID {
+        openGroup(id)
+        store.send(.groups(.detail(.presented(.composer(.binding(.set(\.text, text)))))))
+        store.send(.groups(.detail(.presented(.composer(.postTapped)))))
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let item = store.withState({ $0.groups.detail?.items.first { $0.author == me && $0.text == trimmed } }) else {
+            Issue.record("\(name) has no post \"\(trimmed.prefix(30))\" on the group page")
+            return RecordID(unchecked: Data(count: RecordID.length))
+        }
+        return item.id
     }
 
     /// Tap a card in the feed (opens the post).

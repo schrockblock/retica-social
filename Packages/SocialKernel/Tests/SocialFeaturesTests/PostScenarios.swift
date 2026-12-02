@@ -69,11 +69,9 @@ import SocialKernel
         await world.settle()
 
         #expect(bob.feedItem(post)?.comments.map(\.text) == ["Me!"])
-        withKnownIssue("A friend's comment in my Friends circle is refused: Authorization.mayWrite lets only the owner write to a .friends circle (Authorization.swift, case .friends), so SyncFeature.publish drops it and every receiver would refuse it") {
-            #expect(ada.feedItem(post)?.comments.map(\.text) == ["Me!"])
-            #expect(cal.feedItem(post)?.comments.map(\.text) == ["Me!"])
-            #expect(cal.feedItem(post)?.comments.first?.author == bob.me)
-        }
+        #expect(ada.feedItem(post)?.comments.map(\.text) == ["Me!"])
+        #expect(cal.feedItem(post)?.comments.map(\.text) == ["Me!"])
+        #expect(cal.feedItem(post)?.comments.first?.author == bob.me)
         #expect(!dan.sees(post))
         #expect(dan.store.withState { !$0.feed.records.values.contains { $0.envelope.kind == .comment } })
     }
@@ -96,10 +94,8 @@ import SocialKernel
 
         #expect(ada.feedItem(post)?.myReaction == "❤️")
         #expect(cal.feedItem(post)?.reactions["❤️"] == 1)
-        withKnownIssue("A friend's reaction in my Friends circle is refused: Authorization.mayWrite lets only the owner write to a .friends circle (Authorization.swift, case .friends)") {
-            #expect(ada.feedItem(post)?.reactions["👍"] == 1)
-            #expect(cal.feedItem(post)?.reactions["👍"] == 1)
-        }
+        #expect(ada.feedItem(post)?.reactions["👍"] == 1)
+        #expect(cal.feedItem(post)?.reactions["👍"] == 1)
         #expect(!dan.sees(post))
     }
 

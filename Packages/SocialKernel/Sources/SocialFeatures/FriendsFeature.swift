@@ -86,12 +86,14 @@ public struct FriendsFeature {
         }
 
         /// `person`'s friends list when I can read it: mine from my book; anyone else's from the
-        /// newest roster I hold of their Friends circle, without them.
+        /// newest roster I hold of their Friends circle, without them, and only while that roster
+        /// lists me. A roster that removes me still reaches me (so I learn of the removal); it must
+        /// not show me the list I just lost.
         public func friendsList(of person: IdentityHash) -> [IdentityHash]? {
             if person == me { return sortedFriends }
             let id = FriendsCircle.id(of: person)
             guard let circle = circles.circles[id], circle.owner == person, circle.kind == .friends,
-                  !circle.dissolved
+                  !circle.dissolved, circle.members.contains(me)
             else { return nil }
             return sortedByName(circle.members.subtracting([person]))
         }
@@ -184,6 +186,12 @@ public struct FriendsFeature {
     public static let ownCodeMessage = "That's your own code."
     public static let selfRequestMessage = "You can't send a friend request to yourself."
     public static let signingFailedMessage = "The record could not be signed."
+
+    /// The most friends I can have: my Friends roster holds at most `CircleBook.maxMembers` people,
+    /// me included.
+    public static let maxFriends = CircleBook.maxMembers - 1
+    public static let friendsLimitMessage =
+        "You already have \(maxFriends) friends, the most a Friends circle holds. Unfriend someone to add another."
 
     public static func alreadyFriendsMessage(_ name: String) -> String {
         "You're already friends with \(name)."
@@ -312,6 +320,10 @@ public struct FriendsFeature {
             // They asked first: answering is accepting.
             return learned(target).concatenate(with: accept(other, &state))
         case .none:
+            guard state.book.friends.count < Self.maxFriends else {
+                state.refusal = Self.friendsLimitMessage
+                return .none
+            }
             state.ignored.remove(other)
             return learned(target).concatenate(
                 with: write(FriendRequestBody(to: other), kind: .friendRequest, with: other, &state))
@@ -325,6 +337,10 @@ public struct FriendsFeature {
 
     private func accept(_ other: IdentityHash, _ state: inout State) -> Effect<Action> {
         guard state.book.status(of: other) == .requestedByThem else { return .none }
+        guard state.book.friends.count < Self.maxFriends else {
+            state.refusal = Self.friendsLimitMessage
+            return .none
+        }
         state.ignored.remove(other)
         return write(FriendAcceptBody(to: other), kind: .friendAccept, with: other, &state)
     }
@@ -363,6 +379,12 @@ public struct FriendsFeature {
         let reported = Effect<Action>.send(.delegate(.friendsChanged(friends)))
         let members = friends.union([state.me])
         guard state.myFriendsCircle?.members != members else { return reported }
+        // Over the cap (an answer to a request I sent before reaching it): a roster that large would
+        // be refused by every reader, so publish none and say so.
+        guard members.count <= CircleBook.maxMembers else {
+            state.refusal = Self.friendsLimitMessage
+            return reported
+        }
         let roster = RosterBody(
             circle: state.friendsCircleID,
             kind: .friends,

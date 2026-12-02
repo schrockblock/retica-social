@@ -126,10 +126,10 @@ import SocialKernel
         #expect(bob.friends.isEmpty)
 
         // Neither sees the other's friends list any more.
-        withKnownIssue("A removed friend still receives the owner's new Friends roster (Recipients.of sends a roster to the members it removes) and FriendsFeature.State.friendsList(of:) shows any roster held, without checking that I am in it (FriendsFeature.swift friendsList)") {
-            #expect(bob.friendsListOnProfile(of: ada) == nil)
-            #expect(ada.friendsListOnProfile(of: bob) == nil)
-        }
+        #expect(bob.friendsListOnProfile(of: ada) == nil)
+        #expect(ada.friendsListOnProfile(of: bob) == nil)
+        // Cal, still Ada's friend, still sees her list (now without Bob).
+        #expect(cal.friendsListOnProfile(of: ada) == [cal.me])
 
         // Ada posts to Friends something only a pull can carry; Bob asks Ada for her Friends
         // circle and gets nothing.

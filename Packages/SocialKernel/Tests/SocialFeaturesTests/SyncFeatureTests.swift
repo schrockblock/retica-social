@@ -121,6 +121,18 @@ private func rosterRecord(_ owner: Signer, _ circle: CircleID, _ members: [Signe
         #expect(Recipients.of(unknown, me: me, book: book, friends: friends).isEmpty)
     }
 
+    /// A friend's comment on the owner's Friends post goes to the whole roster but the commenter:
+    /// the owner and the owner's other friends.
+    @Test func aMembersCommentInAFriendsCircleGoesToEveryoneElseIncludingTheOwner() throws {
+        let friendsCircle = FriendsCircle.id(of: owner.identity)
+        var book = CircleBook()
+        book.apply(try rosterRecord(owner, friendsCircle, [owner, ada, bea], kind: .friends, nonce: nil).0)
+        let comment = try envelope(SyncTestBody(text: "me too"), by: ada, kind: .comment, scope: .circle(friendsCircle))
+        #expect(Authorization.mayWrite(comment, book: book))
+        #expect(Recipients.of(comment, me: ada.identity, book: book, friends: [owner.identity])
+                == [owner.identity, bea.identity].sorted())
+    }
+
     // MARK: - Receive
 
     @Test func inlineRecordFromANonMemberIsDroppedAndNotStored() async throws {

@@ -23,9 +23,12 @@ public struct AppView: View {
                 .badge(store.friends.visibleIncoming.count)
                 .tag(AppFeature.Tab.friends)
 
-            placeholder("Groups", message: "Groups you belong to will appear here.")
-                .tabItem { Label("Groups", systemImage: "person.3") }
-                .tag(AppFeature.Tab.groups)
+            NavigationStack {
+                GroupsView(store: store.scope(state: \.groups, action: \.groups))
+            }
+            .tabItem { Label("Groups", systemImage: "person.3") }
+            .badge(store.groups.pending.count)
+            .tag(AppFeature.Tab.groups)
 
             MeView(store: store)
                 .tabItem { Label("Me", systemImage: "person.crop.circle") }
@@ -42,12 +45,6 @@ public struct AppView: View {
         }
     }
 
-    private func placeholder(_ title: String, message: String) -> some View {
-        NavigationStack {
-            ContentUnavailableView(title, systemImage: "tray", description: Text(message))
-                .navigationTitle(title)
-        }
-    }
 }
 
 /// A profile opened from the feed, a post or the Me tab, in its own stack so a person tapped in

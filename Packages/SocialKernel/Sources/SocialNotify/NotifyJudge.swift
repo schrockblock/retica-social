@@ -19,7 +19,7 @@ public enum NotifyDecision: Equatable, Sendable {
 /// - post in the sender's Friends circle or the sender's public log, from a friend: "<Name> posted";
 /// - post in a group circle both of us are members of: "<Name> posted in <Circle>";
 /// - post in a personal circle I am in, from a friend or a co-member: "<Name> posted";
-/// - post in a circle the snapshot does not know yet, from a friend: "<Name> posted";
+/// - post in a circle the snapshot does not list (pending, left or unknown), from anyone: silent;
 /// - comment on one of my posts, from a friend or a co-member: "<Name> commented on your post";
 /// - friend request to me from anyone not blocked: "<Name> sent you a friend request";
 /// - friend accept to me from anyone not blocked: "<Name> accepted your friend request".
@@ -68,10 +68,9 @@ public enum NotifyJudge {
                     guard isFriend else { return .silent }
                     return .banner(title: "\(name) posted", body: body)
                 }
-                guard let circle else {
-                    guard isFriend else { return .silent }
-                    return .banner(title: "\(name) posted", body: body)
-                }
+                // The snapshot lists every circle I have accepted. One it does not list is a
+                // group I have not accepted yet, have left, or never knew: no banner.
+                guard let circle else { return .silent }
                 guard circle.members.contains(me) else { return .silent }
                 switch circle.kind {
                 case .group:

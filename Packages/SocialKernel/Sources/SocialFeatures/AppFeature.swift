@@ -2,6 +2,8 @@ import Foundation
 import ComposableArchitecture
 import SocialKernel
 import SocialStore
+import SocialNotify
+import SocialPush
 
 /// Public keys of people the app knows (record authors, scanned codes), handed to the live mesh so
 /// it can check a sender's nudges before that sender has announced. The app target installs the
@@ -37,10 +39,15 @@ extension DependencyValues {
 ///   Feed with its receipt time, then `SyncFeature.start`.
 /// - Every child's `publish` goes to `SyncFeature.publish`; `SyncFeature`'s `stored` goes to
 ///   Friends and Feed (received now).
-/// - Friends' `friendsChanged` goes to Sync, and sets the feed's readable scopes: my Friends circle
-///   and each friend's.
-/// - Opening a profile presents it (Friends opens its own on its tab) and pulls that person's
-///   public log, and their Friends circle when I am in it.
+/// - Friends' `friendsChanged` goes to Sync and Groups, and sets the feed's readable scopes: my
+///   Friends circle, each friend's, and each of my (accepted) groups.
+/// - Groups: stored records, friends and names go in; its `publish` goes to Sync like the others;
+///   its `groupsChanged` resets the readable scopes and the composer's audience menu and badges.
+/// - Opening a profile (from the feed, a post, a group's member list) presents it (Friends opens
+///   its own on its tab) and pulls that person's public log, and their Friends circle when I am in it.
+/// - After launch and after anything that can change friends, circles, names, known keys or my
+///   posts, the notification snapshot is rebuilt (`NotifySnapshotBuilder`) and written when it
+///   differs from the last one written.
 @Reducer
 public struct AppFeature {
     public enum Tab: String, CaseIterable, Equatable, Sendable {
@@ -60,9 +67,16 @@ public struct AppFeature {
         public var sync: SyncFeature.State
         public var feed: FeedFeature.State
         public var friends: FriendsFeature.State
+        public var groups: GroupsFeature.State
+        /// Public keys of record authors and scanned contacts, for the notification snapshot.
+        public var knownKeys: [IdentityHash: Data] = [:]
+        /// The snapshot last handed to the writer; nil before the first.
+        public var lastSnapshot: NotifySnapshot?
         /// The Me tab: my own profile.
         public var meProfile: ProfileFeature.State
         public var relays: RelaySettingsFeature.State
+        /// Push registration and the inbox drain (`PushRouting`); nil unless the app installs it.
+        public var push: PushRouting.State? = nil
         @Presents public var onboarding: OnboardingFeature.State?
         /// A profile opened from the feed, a post, a comment or the Me tab, presented over the tabs.
         @Presents public var profile: ProfileFeature.State?
@@ -78,15 +92,37 @@ public struct AppFeature {
             sync = SyncFeature.State(me: me)
             feed = FeedFeature.State(me: me)
             friends = FriendsFeature.State(me: me, myPublicKey: myPublicKey)
+            groups = GroupsFeature.State(me: me)
             meProfile = ProfileFeature.State(person: me, me: me, friends: [])
             relays = RelaySettingsFeature.State()
             profile = nil
             profilePath = StackState()
         }
 
-        /// The circle scopes whose posts the feed shows: my Friends circle and each friend's.
-        public static func readableScopes(me: IdentityHash, friends: Set<IdentityHash>) -> Set<SocialKernel.Scope> {
+        /// The circle scopes whose posts the feed shows: my Friends circle, each friend's, and each
+        /// group I am in and have accepted (a pending group's posts are stored but not shown).
+        public static func readableScopes(me: IdentityHash, friends: Set<IdentityHash>,
+                                          groups: [Circle] = []) -> Set<SocialKernel.Scope> {
             Set(friends.union([me]).map { .circle(FriendsCircle.id(of: $0)) })
+                .union(groups.map { .circle($0.id) })
+        }
+
+        /// The readable scopes for the current friends and groups.
+        var readableScopes: Set<SocialKernel.Scope> {
+            Self.readableScopes(me: me, friends: friends.book.friends, groups: Array(groups.groups))
+        }
+
+        /// What the notification extension needs, from what this state holds now.
+        public var notifySnapshot: NotifySnapshot {
+            NotifySnapshotBuilder.build(
+                me: me,
+                friends: friends.book.friends,
+                requesters: friends.book.incoming,
+                people: friends.people,
+                book: sync.book,
+                hidden: Set(groups.pending.ids).union(groups.left),
+                myPosts: feed.items.filter { $0.author == me }.map(\.id),
+                keys: knownKeys)
         }
     }
 
@@ -105,8 +141,10 @@ public struct AppFeature {
         case sync(SyncFeature.Action)
         case feed(FeedFeature.Action)
         case friends(FriendsFeature.Action)
+        case groups(GroupsFeature.Action)
         case meProfile(ProfileFeature.Action)
         case relays(RelaySettingsFeature.Action)
+        case push(PushRouting.Action)
         case profile(PresentationAction<ProfileFeature.Action>)
         case profilePath(StackActionOf<ProfileFeature>)
     }
@@ -115,6 +153,8 @@ public struct AppFeature {
     @Dependency(\.meshClient) var mesh
     @Dependency(\.peerKeys) var peerKeys
     @Dependency(\.date.now) var now
+    @Dependency(\.groupAcceptances) var groupAcceptances
+    @Dependency(\.notifySnapshotWriter) var notifySnapshotWriter
 
     public init() {}
 
@@ -122,10 +162,13 @@ public struct AppFeature {
         ComposableArchitecture.Scope(state: \.sync, action: \.sync) { SyncFeature() }
         ComposableArchitecture.Scope(state: \.feed, action: \.feed) { FeedFeature() }
         ComposableArchitecture.Scope(state: \.friends, action: \.friends) { FriendsFeature() }
+        ComposableArchitecture.Scope(state: \.groups, action: \.groups) { GroupsFeature() }
         ComposableArchitecture.Scope(state: \.meProfile, action: \.meProfile) { ProfileFeature() }
         ComposableArchitecture.Scope(state: \.relays, action: \.relays) { RelaySettingsFeature() }
         Reduce { state, action in
-            reduceRoot(&state, action)
+            let effect = reduceRoot(&state, action)
+            guard Self.mayChangeSnapshot(action) else { return effect }
+            return .merge(effect, writeSnapshot(&state))
         }
         .ifLet(\.$onboarding, action: \.onboarding) {
             OnboardingFeature()
@@ -135,6 +178,12 @@ public struct AppFeature {
         }
         .forEach(\.profilePath, action: \.profilePath) {
             ProfileFeature()
+        }
+        Reduce { state, action in
+            pushForwarding(&state, action)
+        }
+        .ifLet(\.push, action: \.push) {
+            PushRouting()
         }
     }
 
@@ -172,19 +221,24 @@ public struct AppFeature {
 
         case let .recordsLoaded(stored):
             let envelopes = stored.map(\.envelope)
-            let keys = learnKeys(envelopes)
+            let received = stored.map { ReceivedRecord($0.envelope, receivedAt: $0.receivedAt) }
+            let keys = learnKeys(envelopes, &state)
             let friendsEffect = run(FriendsFeature(), &state.friends, .recordsStored(envelopes), Action.friends)
-            let feedEffect = run(FeedFeature(), &state.feed,
-                                 .recordsStored(stored.map { ReceivedRecord($0.envelope, receivedAt: $0.receivedAt) }),
-                                 Action.feed)
-            // The feed reads my friends' circles from the start, whether or not the fold reports a change.
-            let readable = run(FeedFeature(), &state.feed,
-                               .readableChanged(State.readableScopes(me: state.me, friends: state.friends.book.friends)),
-                               Action.feed)
+            let feedEffect = run(FeedFeature(), &state.feed, .recordsStored(received), Action.feed)
+            // Groups: what I accepted on this device, then my friends, names and every group record.
+            state.groups.accepted = groupAcceptances.load()
+            let groupsFriends = run(GroupsFeature(), &state.groups, .friendsChanged(state.friends.book.friends), Action.groups)
+            let groupsPeople = run(GroupsFeature(), &state.groups, .peopleChanged(state.friends.people), Action.groups)
+            let groupsEffect = run(GroupsFeature(), &state.groups, .recordsStored(received), Action.groups)
+            // The feed reads my friends' circles and my groups from the start, whether or not a fold
+            // reports a change.
+            let readable = run(FeedFeature(), &state.feed, .readableChanged(state.readableScopes), Action.feed)
+            let names = run(FeedFeature(), &state.feed, .groupsChanged(Array(state.groups.groups)), Action.feed)
             let friendsToSync = run(SyncFeature(), &state.sync, .friendsChanged(state.friends.book.friends), Action.sync)
             refreshProfiles(&state)
             return .merge(
-                keys, friendsEffect, feedEffect, readable, friendsToSync,
+                keys, friendsEffect, feedEffect, groupsFriends, groupsPeople, groupsEffect, readable, names,
+                friendsToSync,
                 run(SyncFeature(), &state.sync, .start, Action.sync),
                 announce(state.displayName)
             )
@@ -208,11 +262,15 @@ public struct AppFeature {
 
         case let .sync(.delegate(.stored(records))):
             let receivedAt = UInt64(max(0, now.timeIntervalSince1970 * 1000))
-            let keys = learnKeys(records)
+            let received = records.map { ReceivedRecord($0, receivedAt: receivedAt) }
+            let keys = learnKeys(records, &state)
             let friendsEffect = run(FriendsFeature(), &state.friends, .recordsStored(records), Action.friends)
-            let feedEffect = run(FeedFeature(), &state.feed,
-                                 .recordsStored(records.map { ReceivedRecord($0, receivedAt: receivedAt) }),
-                                 Action.feed)
+            let feedEffect = run(FeedFeature(), &state.feed, .recordsStored(received), Action.feed)
+            var groupsPeople = Effect<Action>.none
+            if state.groups.people != state.friends.people {
+                groupsPeople = run(GroupsFeature(), &state.groups, .peopleChanged(state.friends.people), Action.groups)
+            }
+            let groupsEffect = run(GroupsFeature(), &state.groups, .recordsStored(received), Action.groups)
             let name = state.friends.people.profile(of: state.me)?.displayName
             var nameEffect = Effect<Action>.none
             if let name, name != state.displayName {
@@ -220,7 +278,7 @@ public struct AppFeature {
                 nameEffect = announce(name)
             }
             refreshProfiles(&state)
-            return .merge(keys, friendsEffect, feedEffect, nameEffect)
+            return .merge(keys, friendsEffect, feedEffect, groupsPeople, groupsEffect, nameEffect)
 
         case .sync:
             return .none
@@ -251,16 +309,19 @@ public struct AppFeature {
             case let .friendsChanged(friends):
                 let added = friends.subtracting(state.sync.friends)
                 let toSync = run(SyncFeature(), &state.sync, .friendsChanged(friends), Action.sync)
+                let toGroups = run(GroupsFeature(), &state.groups, .friendsChanged(friends), Action.groups)
                 let readable = run(FeedFeature(), &state.feed,
-                                   .readableChanged(State.readableScopes(me: state.me, friends: friends)),
+                                   .readableChanged(State.readableScopes(me: state.me, friends: friends,
+                                                                         groups: Array(state.groups.groups))),
                                    Action.feed)
                 refreshProfiles(&state)
                 // A new friend: fetch what they already posted in public.
                 let pulls: [Effect<Action>] = added.sorted().map {
                     run(SyncFeature(), &state.sync, .pullScope(.publicLog($0), from: $0), Action.sync)
                 }
-                return .merge([toSync, readable] + pulls)
+                return .merge([toSync, toGroups, readable] + pulls)
             case let .contactLearned(contact):
+                state.knownKeys[contact.identity] = contact.publicKey
                 return .run { [mesh, peerKeys] _ in
                     peerKeys.learn([contact.identity: contact.publicKey])
                     await mesh.requestPath(contact.identity)
@@ -274,6 +335,28 @@ public struct AppFeature {
             return pullsForProfile(of: person, &state)
 
         case .friends:
+            return .none
+
+        // MARK: Groups
+
+        case let .groups(.delegate(delegate)):
+            switch delegate {
+            case let .publish(envelope):
+                return publish(envelope, &state)
+            case let .groupsChanged(groups):
+                // My groups (accepted, not left) are what the feed reads and the composer offers.
+                let readable = run(FeedFeature(), &state.feed,
+                                   .readableChanged(State.readableScopes(me: state.me, friends: state.friends.book.friends,
+                                                                         groups: groups)),
+                                   Action.feed)
+                let names = run(FeedFeature(), &state.feed, .groupsChanged(groups), Action.feed)
+                refreshProfiles(&state)
+                return .merge(readable, names)
+            case let .openProfile(person):
+                return present(person, &state)
+            }
+
+        case .groups:
             return .none
 
         // MARK: Profiles
@@ -301,6 +384,9 @@ public struct AppFeature {
             return .none
 
         case .relays:
+            return .none
+
+        case .push:
             return .none
         }
     }
@@ -344,8 +430,9 @@ public struct AppFeature {
                 state.displayName = name
             }
             let feed = run(FeedFeature(), &state.feed, .peopleChanged(state.friends.people), Action.feed)
+            let groups = run(GroupsFeature(), &state.groups, .peopleChanged(state.friends.people), Action.groups)
             refreshProfiles(&state)
-            return .merge(friends, feed, publish(envelope, &state), announce(state.displayName))
+            return .merge(friends, feed, groups, publish(envelope, &state), announce(state.displayName))
         case let .sendRequest(person):
             let effect = run(FriendsFeature(), &state.friends, .sendRequest(.identity(person)), Action.friends)
             refreshProfiles(&state)
@@ -425,17 +512,43 @@ public struct AppFeature {
         }
     }
 
-    /// Hands the mesh the public key of every author not seen before.
-    private func learnKeys(_ records: [RecordEnvelope]) -> Effect<Action> {
+    /// Hands the mesh the public key of every author not seen before, and keeps them for the
+    /// notification snapshot.
+    private func learnKeys(_ records: [RecordEnvelope], _ state: inout State) -> Effect<Action> {
         var keys: [IdentityHash: Data] = [:]
         let decoder = JSONDecoder()
-        for record in records where keys[record.author] == nil {
+        for record in records where keys[record.author] == nil && state.knownKeys[record.author] == nil {
             if let header = try? decoder.decode(SignedRecord<JSONValue>.self, from: record.bytes) {
                 keys[record.author] = header.authorPublicKey
             }
         }
         guard !keys.isEmpty else { return .none }
+        state.knownKeys.merge(keys) { _, new in new }
         return .run { [peerKeys, keys] _ in peerKeys.learn(keys) }
+    }
+
+    // MARK: - Notification snapshot
+
+    /// Actions after which friends, circles, names, known keys or my posts may have changed.
+    static func mayChangeSnapshot(_ action: Action) -> Bool {
+        switch action {
+        case .recordsLoaded, .sync(.bookLoaded), .sync(.delegate(.stored)),
+             .feed(.delegate(.publish)), .friends(.delegate), .groups(.delegate),
+             .groups(.acceptTapped), .groups(.declineTapped),
+             .meProfile(.delegate), .profile(.presented(.delegate)), .profilePath(.element(id: _, action: .delegate)):
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Writes the snapshot if launched and it differs from the last one written.
+    private func writeSnapshot(_ state: inout State) -> Effect<Action> {
+        guard state.isLaunched else { return .none }
+        let snapshot = state.notifySnapshot
+        guard snapshot != state.lastSnapshot else { return .none }
+        state.lastSnapshot = snapshot
+        return .run { [notifySnapshotWriter] _ in await notifySnapshotWriter.write(snapshot) }
     }
 
     /// My newest verified `profile` record in my public log, by `issuedAt`.

@@ -32,24 +32,53 @@ import ReTiCAPushCore
 
     func handler(snapshot: NotifySnapshot? = F.snapshot) throws -> (SocialPushHandler, PushInbox) {
         let storage = storage()
-        let handler = try #require(SocialPushHandler.make(keychain: try keychain(holding: F.me), storage: storage,
-                                                          snapshots: try snapshots(snapshot)))
+        let handler = SocialPushHandler.make(keychain: try keychain(holding: F.me), storage: storage,
+                                             snapshots: try snapshots(snapshot))
         return (handler, storage.inbox)
-    }
-
-    @Test func noIdentityInTheKeychainGivesNoHandler() throws {
-        #expect(SocialPushHandler.make(keychain: try keychain(holding: nil), storage: storage(),
-                                       snapshots: try snapshots(F.snapshot)) == nil)
     }
 
     @Test func identityIsLoadedFromTheSharedKeychainItemWithoutMinting() throws {
         let memory = InMemoryKeychain([Self.location: try #require(F.me.privateKey)])
-        let handler = try #require(SocialPushHandler.make(keychain: memory.ops, storage: storage(),
-                                                          snapshots: try snapshots(nil)))
-        #expect(handler.identity.hash == F.me.hash)
+        let handler = SocialPushHandler.make(keychain: memory.ops, storage: storage(), snapshots: try snapshots(nil))
+        #expect(handler.loadIdentity()?.hash == F.me.hash)
         let empty = InMemoryKeychain()
-        #expect(SocialPushHandler.make(keychain: empty.ops, storage: storage(), snapshots: try snapshots(nil)) == nil)
+        let none = SocialPushHandler.make(keychain: empty.ops, storage: storage(), snapshots: try snapshots(nil))
+        #expect(none.loadIdentity() == nil)
         #expect(empty.item(at: Self.location) == nil)    // nothing minted
+    }
+
+    /// Before first unlock the keychain refuses every read (errSecInteractionNotAllowed). The push's
+    /// packets must still reach the inbox, stashed BEFORE the identity is read, and the banner is the
+    /// content-free fallback.
+    @Test func lockedKeychainStillStashesFirstAndShowsNewActivity() throws {
+        let memory = InMemoryKeychain([Self.location: try #require(F.me.privateKey)])
+        memory.failRead(at: Self.location, status: -25308)
+        let storage = storage()
+        let inbox = storage.inbox
+        let stashedAtRead = LockIsolatedCount()
+        memory.onBeforeRead { _ in stashedAtRead.set((try? inbox.count()) ?? -1) }
+        let handler = SocialPushHandler.make(keychain: memory.ops, storage: storage, snapshots: try snapshots(F.snapshot))
+        let packets = [
+            try Variant.groupPost.pushed(by: F.ada, nudge: false),
+            try Variant.friendRequest.pushed(by: F.bo, nudge: false),
+        ]
+        #expect(handler.plan(userInfo: userInfo(packets)) == .init(decision: .banner(title: "New activity", body: ""),
+                                                                   stashed: 2))
+        #expect(stashedAtRead.value == 2)
+        #expect(try inbox.drain() == packets)
+    }
+
+    /// No identity in the keychain at all: the same, stashed and "New activity".
+    @Test func missingIdentityStillStashesAndShowsNewActivity() throws {
+        let storage = storage()
+        let handler = SocialPushHandler.make(keychain: try keychain(holding: nil), storage: storage,
+                                             snapshots: try snapshots(F.snapshot))
+        let packets = [try Variant.reaction.pushed(by: F.ada, nudge: false)]
+        #expect(handler.plan(userInfo: userInfo(packets)) == .init(decision: .banner(title: "New activity", body: ""),
+                                                                   stashed: 1))
+        #expect(try storage.inbox.drain() == packets)
+        // A push with nothing to stash stays silent, identity or not.
+        #expect(handler.plan(userInfo: userInfo([])) == .init(decision: .silent, stashed: 0))
     }
 
     /// Every raw packet is stashed (mine, someone else's, garbage); the plan shows the first banner.
@@ -87,6 +116,15 @@ import ReTiCAPushCore
         #expect(try inbox.count() == 1)
     }
 
+    /// Without the filtering entitlement nothing is ever shown blank: silent becomes "New activity".
+    @Test func silentIsShownAsNewActivityUntilFilteringIsGranted() {
+        let banner = NotifyDecision.banner(title: "Ada posted", body: "hi")
+        #expect(SocialPushHandler.shown(.silent, filteringGranted: false) == .banner(title: "New activity", body: ""))
+        #expect(SocialPushHandler.shown(.silent, filteringGranted: true) == .silent)
+        #expect(SocialPushHandler.shown(banner, filteringGranted: false) == banner)
+        #expect(SocialPushHandler.shown(banner, filteringGranted: true) == banner)
+    }
+
     @Test func undecodableUserInfoStashesNothing() throws {
         let (handler, inbox) = try handler()
         #expect(handler.plan(userInfo: [:]) == .init(decision: .silent, stashed: 0))
@@ -94,4 +132,12 @@ import ReTiCAPushCore
         #expect(handler.plan(userInfo: ["rns": ["v": 2, "packets": []]]) == .init(decision: .silent, stashed: 0))
         #expect(try inbox.count() == 0)
     }
+}
+
+/// The inbox count seen by the keychain read hook.
+private final class LockIsolatedCount: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Int?
+    func set(_ value: Int) { lock.withLock { stored = value } }
+    var value: Int? { lock.withLock { stored } }
 }

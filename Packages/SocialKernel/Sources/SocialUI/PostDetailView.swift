@@ -128,7 +128,9 @@ public struct PostDetailView: View {
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 HStack(spacing: 8) {
-                    Text(PostCardView.date(comment.time), format: .relative(presentation: .named))
+                    TimelineView(.periodic(from: .now, by: 30)) { context in
+                        Text(PostCardView.relativeTime(PostCardView.date(comment.time), now: context.date))
+                    }
                     if comment.author == store.me {
                         Button("Delete") {
                             store.send(.deleteTapped(comment.id))

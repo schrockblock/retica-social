@@ -90,18 +90,30 @@ before and after.
 
 ## Known issues
 
-Wrapped with `withKnownIssue` in the tests, so each is counted in every run and the test reports it
-when it stops failing.
+None open.
 
-1. **After an unfriend, each still sees the other's friends list.**
-   `unfriendEndsItForBothAndTheRemovedPersonIsRefused`: Bob, unfriended by Ada, still sees Ada's
-   friends list on her profile (now without him), and Ada still sees Bob's. Mechanism: the owner's
-   new Friends roster is sent to the members it removes (`Recipients.of` in `SyncFeature.swift`,
-   by design, so they learn of the removal), and `FriendsFeature.State.friendsList(of:)` shows the
-   newest roster held without checking that I am in it. Expected: no list ("visible once you're
-   friends"). Checked against the real system: the live client delivers the same roster
-   (`MeshRuntime.deliver` sends to every recipient `Recipients.of` names), so this affects real
-   phones. Owner: `FriendsFeature.swift` (likely fix: return nil unless the roster lists me).
+### Closed: after an unfriend, each still saw the other's friends list (2026-12-01)
+
+`unfriendEndsItForBothAndTheRemovedPersonIsRefused`: the owner's new Friends roster reaches the
+members it removes (by design, so they learn of it), and `FriendsFeature.State.friendsList(of:)`
+showed the newest roster held without checking that I am in it. It now shows a list only while the
+newest roster I hold lists me. That is the only place another person's roster is shown as a list
+(profiles take it from there; a group's member list shows only groups I am in,
+`GroupsFeature.State.visibleGroups`). The scenario asserts plainly, and also that Cal, still Ada's
+friend, keeps seeing her list. Unit test: `FriendsFeatureTests.
+aFriendsRosterThatNoLongerListsMeHidesTheirFriendsList`. Mutation (2026-12-01, groupwire batch):
+dropping the check failed both.
+
+## The Friends cap
+
+A Friends roster holds at most 64 people, me included (`CircleBook.maxMembers`), so I can have 63
+friends. Sending a request or accepting one at 63 is refused with
+`FriendsFeature.friendsLimitMessage`, and nothing is published. An accept arriving for a request I
+sent before reaching the cap makes a 64th friend in the friend book but publishes no roster (every
+reader would refuse one of 65) and shows the same message. Tests (both sides of the limit, 62 and
+63 friends): `FriendsFeatureTests.sendingARequestStopsAtTheCap`, `acceptingStopsAtTheCap`,
+`anAcceptArrivingOverTheCapPublishesNoRoster`. Not a scenario: 63 friendships through the fabric
+would take minutes; the rule is local to the reducer.
 
 ## Gaps
 
@@ -113,4 +125,6 @@ when it stops failing.
   running until a path appears, or the recipient later pulls the direct scope (which they do only
   once they are friends). Accepted for now; a later plan.
 - Ignore is in memory only: after a relaunch an ignored request shows again.
-- Relaunch is not exercised.
+- Relaunch is exercised only by the group scenarios (`AppPhone.relaunch`), not here.
+- A person over the Friends cap (an accept arriving at 63) is a friend whose roster entry is missing,
+  so they cannot read my Friends posts; there is no way to cancel a sent request to prevent it.

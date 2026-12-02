@@ -33,7 +33,7 @@ A pass says nothing about these.
 
 ## The matrix
 
-Dimensions: audience (Friends, Public; groups are plan 6 and not wired yet); reader (the author's
+Dimensions: audience (Friends, Public; groups have their own file, `group-scenarios.md`); reader (the author's
 friend, a friend of a friend, a stranger, a former friend); delivery (inline, too long so nudge and
 pull, reader offline, author offline); what is done (post, comment, reaction, delete).
 
@@ -57,7 +57,7 @@ pull, reader offline, author offline); what is done (post, comment, reaction, de
 | reaction on my Friends post | my friend B | my other friend C, and me | B's friend D | `aReactionIsSeenByTheSameAudience` |
 | comment or reaction arriving before its post | | | | none here: `FeedFoldTests` covers the fold; the fabric delivers in order |
 | delete (retract) my post | me | removed for every friend who had it, and for me | n/a | `aRetractRemovesThePostForEveryoneWhoHadIt` |
-| retract by someone else | | | | none here: `FeedFoldTests` covers it (the fold ignores it) |
+| retract by someone else | | | | none here: `Authorization.mayWrite` lets a member write a `retract` in my Friends circle (to take back their own comment or reaction); whether it removes anything is the feed fold's rule, own records only, covered by `FeedFoldTests` |
 
 ### Cost
 
@@ -75,30 +75,30 @@ before and after.
 | Batch: Friends' `publish` not forwarded to Sync, readable scopes never shrink, comments routed nowhere, `friendsChanged` not sent to Sync | all 11 (the comment and reaction tests by their non-wrapped expectations) |
 | Readable scopes never shrink, alone | `afterUnfriendingTheirFriendsPostsLeaveMyFeedAndNewOnesNeverArrive` |
 | `friendsChanged` not sent to Sync, alone | `aPublicPostIsSeenByAFriendAtOnceAndByAStrangerAfterOpeningTheProfile` |
-| Comments routed nowhere, alone | **none**: while known issue 1 stands, a friend's comment never leaves their phone anyway, so no scenario can tell a dropped route from a refused record. Once issue 1 is fixed, the wrapped expectations in `aFriendsCommentIsSeenByMyOtherFriendsOnly` cover this route. |
+| Comments routed nowhere, alone | **none** before known issue 1 was fixed (a friend's comment never left their phone anyway). |
+| 2026-12-01, groupwire batch: comments from the open post routed nowhere (`FeedFeature`), the member-answer rule reverted (`Authorization`), with four unrelated mutations | `aFriendsCommentIsSeenByMyOtherFriendsOnly`, `aReactionIsSeenByTheSameAudience` (plainly asserted now), and the `mayWrite` member rows in `AuthorizationTests` |
 
 ## Known issues
 
-Wrapped with `withKnownIssue` in the tests, so each is counted in every run and the test reports it
-when it stops failing.
+None open.
 
-1. **A friend's comment or reaction on my Friends post reaches no one.**
-   `aFriendsCommentIsSeenByMyOtherFriendsOnly`, `aReactionIsSeenByTheSameAudience`: Bob comments
-   on (or reacts to) Ada's Friends post; Bob sees his own comment, but Ada and Ada's other friends
-   never do. Mechanism: comments and reactions are written in the post's scope (Ada's Friends
-   circle), and `Authorization.mayWrite` allows only the owner to write to a `.friends` circle
-   (`Authorization.swift`, `case .friends, .personal: return record.author == circle.owner`).
-   `SyncFeature.publish` drops the record before storing or sending it, and every receiver would
-   refuse it too. The author's own reactions and comments work. Checked against the real system:
-   the live app runs the same `SyncFeature.publish` guard, so this affects real phones. Spec: "A
-   comment or reaction is published in its post's scope, to that scope's recipients" and the
-   Friends circle is "owner-only posting", so the rule needs a carve-out (for example: in a
-   `.friends` or `.personal` circle, members may write `comment`, `reaction` and their own
-   `retract`). Owner: `Authorization.swift`, currently being edited by the groups lane.
+### Closed: a friend's comment or reaction on my Friends post reached no one (2026-12-01)
+
+`aFriendsCommentIsSeenByMyOtherFriendsOnly`, `aReactionIsSeenByTheSameAudience`: Bob's comment and
+reaction on Ada's Friends post were refused by `Authorization.mayWrite`, which let only the owner
+write to a `.friends` or `.personal` circle, so `SyncFeature.publish` dropped them. The rule now is:
+in a `friends` or `personal` circle the owner writes any kind; any current member writes `comment`,
+`reaction` and `retract` (`Authorization.memberAnswerKinds`); `post` and `roster` stay owner-only;
+`leave` as before. Whether a retract removes its target (its author's own records, same scope) stays
+the feed fold's rule. `Recipients.of` sends a member's comment to the whole roster but the commenter,
+the owner included (`SyncFeatureTests.aMembersCommentInAFriendsCircleGoesToEveryoneElseIncludingTheOwner`).
+The `withKnownIssue` wrappers are gone; `AuthorizationTests` has member comment, reaction and
+retract (accepted), member post and roster (refused) and non-member comment and reaction (refused)
+rows for both friends and personal circles.
 
 ## Gaps
 
-- Groups (plan 6) are not wired into `AppFeature` yet; no group row is run here.
+- Group posts are in `group-scenarios.md`.
 - A stranger's Public posts, once pulled by opening their profile, also show in my feed
   (`FeedFeature.canRead` accepts every public log). The spec's feed lists only public logs of people
   I follow or am friends with. Recorded, not asserted either way.

@@ -4,7 +4,10 @@ import ComposableArchitecture
 import SocialFeatures
 import SocialKernel
 import SocialMesh
+import SocialNotify
+import SocialPush
 import SocialStore
+import os
 
 /// The live composition: resolves the shared identity, opens the database, builds the mesh and the
 /// store. A store is built only for a ready identity; every other outcome is a plain explanatory
@@ -40,11 +43,23 @@ enum AppRuntime {
         case let .ready(signer):
             let recordStore = RecordStore.live(db: db)
             let mesh = isTestHost ? nil : MeshHost(signer: signer)
-            let store = Store(initialState: AppFeature.State(me: signer.identity, myPublicKey: signer.publicKey)) {
+            var initial = AppFeature.State(me: signer.identity, myPublicKey: signer.publicKey)
+            #if os(iOS)
+            // Push (iOS only; see docs/push-setup.md): registration with the hub and the inbox the
+            // notification service extension fills. Never under the test host.
+            if !isTestHost {
+                initial.push = .social(me: signer.identity, storage: pushStorage())
+            }
+            #endif
+            let store = Store(initialState: initial) {
                 AppFeature()
             } withDependencies: {
                 $0.signer = signer
                 $0.recordStore = recordStore
+                #if os(iOS)
+                $0.pushPlatform = .uiKit
+                $0.notifySnapshotWriter = isTestHost ? .noop : .appGroup
+                #endif
                 if let mesh {
                     $0.meshClient = mesh.client
                     $0.peerKeys = mesh.peerKeys
@@ -71,6 +86,17 @@ enum AppRuntime {
         }
     }
 
+    static let pushLog = Logger(subsystem: SocialConfig.bundleID, category: "push")
+
+    /// The app group's push inbox and settings, shared with the notification service extension. A
+    /// process without the app group (a mis-signed build) falls back to temporary storage and says
+    /// so: the app and the extension would then use different inboxes. Copied from Nbhd.
+    static func pushStorage() -> PushStorage {
+        if let storage = PushStorage.appGroup(SocialConfig.appGroupID) { return storage }
+        pushLog.error("push storage: app group \(SocialConfig.appGroupID, privacy: .public) unavailable; using temporary storage")
+        return .temporary()
+    }
+
     /// `Application Support/ReticaSocial/social.sqlite`, creating the folder if needed.
     static func databasePath() throws -> String {
         let base = try FileManager.default.url(
@@ -79,6 +105,21 @@ enum AppRuntime {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         return directory.appendingPathComponent("social.sqlite").path
     }
+}
+
+extension AppRuntime.Launch {
+    /// The live mesh, when the launch is ready and not under the test host.
+    var mesh: MeshHost? {
+        guard case let .ready(_, mesh) = self else { return nil }
+        return mesh
+    }
+}
+
+/// The one launch of this process, built on first use: by the SwiftUI app, or by the app delegate
+/// when a push launches the app in the background before any scene exists.
+@MainActor
+enum AppLaunch {
+    static let shared = AppRuntime.build()
 }
 
 extension MeshClient {
@@ -159,11 +200,48 @@ final class MeshHost {
         }
     }
 
-    /// Foreground: start (dial, register, announce). Background: stop (close the sockets).
+    /// Foreground: start (dial, register, announce) and drain what pushes stashed. Background: stop
+    /// (close the sockets, so the hub goes dormant and pushes) and say so at once, so nothing is
+    /// injected into a stopped runtime on the strength of a stale "online".
     func setActive(_ active: Bool) {
         guard active != isActive else { return }
         isActive = active
-        if active { runtime.start() } else { runtime.stop() }
+        if active {
+            runtime.start()
+            sendPush(.wake)
+        } else {
+            runtime.stop()
+            store?.send(.connectionChanged(false))
+        }
+    }
+
+    /// How long a push wake keeps a backgrounded app's mesh running.
+    static let wakeHold: Duration = .seconds(20)
+    /// Push wakes whose hold is still running.
+    private var wakeHolds = 0
+
+    /// A push woke the app (or a banner was tapped): start the mesh if the app is in the background,
+    /// let it reconnect and drain the inbox (`PushRouting` drains on `transportOnline`), and after
+    /// `hold`, if the app is still in the background and no other wake is holding, stop it again so
+    /// the hub goes dormant and pushes. A wake during another's hold extends it. Copied from
+    /// ReTiCAMsgr's `AppRuntime.pushWake(hold:)`.
+    func pushWake(hold: Duration = MeshHost.wakeHold) async {
+        if !isActive { runtime.start() }
+        sendPush(.wake)
+        guard hold > .zero else { return }
+        wakeHolds += 1
+        try? await Task.sleep(for: hold)
+        wakeHolds -= 1
+        if wakeHolds == 0, !isActive {
+            runtime.stop()
+            store?.send(.connectionChanged(false))
+        }
+    }
+
+    /// Sends `action` to the push child, if the app has one (iOS, not under the test host).
+    func sendPush(_ action: PushRouting.Action) {
+        guard let store, store.withState({ $0.push != nil }) else { return }
+        store.send(.push(action))
     }
 
     private func makeRuntime() -> MeshRuntime {

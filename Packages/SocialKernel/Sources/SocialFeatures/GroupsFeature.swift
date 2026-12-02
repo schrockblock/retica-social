@@ -20,14 +20,24 @@ public struct GroupsFeature {
     @ObservableState
     public struct State: Equatable {
         public var me: IdentityHash
-        /// Groups (kind `.group`, not dissolved) that list me and that I have not left, by name.
+        /// Groups (kind `.group`, not dissolved) that list me, that I have not left, and that are
+        /// mine or accepted, by name. Only these are readable in the feed and offered as audiences.
         public var groups: IdentifiedArrayOf<Circle>
+        /// Groups someone else added me to that I have not accepted or declined yet, by name. Their
+        /// posts are stored (the sync layer reads every circle I am in) but shown nowhere.
+        public var pending: IdentifiedArrayOf<Circle>
+        /// Groups I accepted. Local (`GroupAcceptances` keeps it across launches); cleared when I
+        /// leave or a roster drops me, so being added again asks again.
+        public var accepted: Set<CircleID>
         /// Groups I left. Hidden at once, before the owner's answering roster arrives.
         public var left: Set<CircleID>
         public var friends: Set<IdentityHash>
         public var people: People
         /// Every group roster folded so far, including groups I am no longer in.
         public var book: CircleBook
+        /// For each group, when each current member was (last) added: the `issuedAt` of the roster
+        /// that added them. A `leave` issued before it is an old one and counts for nothing.
+        public var memberSince: [CircleID: [IdentityHash: UInt64]]
         /// Post, comment, reaction and retract records in group scopes, for the group pages.
         public var records: [RecordID: ReceivedRecord]
         /// Why the last change was refused; shown until the next change or a dismissal.
@@ -36,30 +46,75 @@ public struct GroupsFeature {
         @Presents public var detail: GroupDetailFeature.State?
 
         public init(me: IdentityHash, friends: Set<IdentityHash> = [], people: People = People(),
-                    book: CircleBook = CircleBook(), left: Set<CircleID> = []) {
+                    book: CircleBook = CircleBook(), left: Set<CircleID> = [], accepted: Set<CircleID> = []) {
             self.me = me
             self.friends = friends
             self.people = people
             self.book = book
             self.left = left
+            self.accepted = accepted
+            memberSince = [:]
             records = [:]
             refusal = nil
             newGroup = nil
             detail = nil
             groups = []
+            pending = []
             groups = visibleGroups()
+            pending = pendingGroups()
+        }
+
+        private func mine(_ circle: Circle) -> Bool {
+            circle.kind == .group && !circle.dissolved && circle.members.contains(me) && !left.contains(circle.id)
+        }
+
+        private func isPending(_ circle: Circle) -> Bool {
+            circle.owner != me && !accepted.contains(circle.id)
+        }
+
+        private static func byName(_ circles: [Circle]) -> IdentifiedArrayOf<Circle> {
+            IdentifiedArray(uniqueElements: circles
+                .sorted { $0.name != $1.name ? $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+                                             : $0.id < $1.id })
         }
 
         func visibleGroups() -> IdentifiedArrayOf<Circle> {
-            IdentifiedArray(uniqueElements: book.circles.values
-                .filter { $0.kind == .group && !$0.dissolved && $0.members.contains(me) && !left.contains($0.id) }
-                .sorted { $0.name != $1.name ? $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
-                                             : $0.id < $1.id })
+            Self.byName(book.circles.values.filter { mine($0) && !isPending($0) })
+        }
+
+        func pendingGroups() -> IdentifiedArrayOf<Circle> {
+            Self.byName(book.circles.values.filter { mine($0) && isPending($0) })
         }
 
         /// "You were added by <owner>" for a group I did not create; nil for my own.
         public func addedByLine(for group: Circle) -> String? {
             group.owner == me ? nil : "You were added by \(people.name(of: group.owner))"
+        }
+
+        /// "<Owner> added you to <Group>", for a pending group.
+        public func pendingLine(for group: Circle) -> String {
+            "\(people.name(of: group.owner)) added you to \(group.name)"
+        }
+
+        /// Applies `roster`; when it applies, notes when each newly listed member joined and forgets
+        /// my acceptance if it drops me. Returns whether it applied.
+        mutating func apply(_ roster: SignedRecord<RosterBody>) -> Bool {
+            let id = roster.body.circle
+            let before = book.circles[id]?.members ?? []
+            guard book.apply(roster) else { return false }
+            let after = book.circles[id]?.members ?? []
+            var since = memberSince[id] ?? [:]
+            for person in after.subtracting(before) { since[person] = roster.issuedAt }
+            for person in before.subtracting(after) { since[person] = nil }
+            memberSince[id] = since.isEmpty ? nil : since
+            if before.contains(me), !after.contains(me) { accepted.remove(id) }
+            return true
+        }
+
+        /// Whether `leave` was issued after its author was last added (an older one is replayed
+        /// history and counts for nothing).
+        func leaveCounts(_ leave: RecordEnvelope, in id: CircleID) -> Bool {
+            leave.issuedAt > (memberSince[id]?[leave.author] ?? 0)
         }
     }
 
@@ -73,6 +128,10 @@ public struct GroupsFeature {
         case delete(CircleID)
         /// A member (not the owner) leaves: a `leave` record, and the group is hidden at once.
         case leave(CircleID)
+        /// Accept on a pending group: it joins my groups (local only).
+        case acceptTapped(CircleID)
+        /// Decline on a pending group: the same `leave` record as Leave.
+        case declineTapped(CircleID)
         /// Records the store took in, with when they were received.
         case recordsStored([ReceivedRecord])
         case friendsChanged(Set<IdentityHash>)
@@ -119,6 +178,7 @@ public struct GroupsFeature {
     @Dependency(\.signer) var signer
     @Dependency(\.date.now) var now
     @Dependency(\.uuid) var uuid
+    @Dependency(\.groupAcceptances) var groupAcceptances
 
     public init() {}
 
@@ -158,6 +218,17 @@ public struct GroupsFeature {
                 }
 
             case let .leave(id):
+                return leave(&state, id)
+
+            case let .acceptTapped(id):
+                guard state.pending[id: id] != nil else { return .none }
+                let before = state.groups
+                state.refusal = nil
+                state.accepted.insert(id)
+                return .concatenate(saveAccepted(state.accepted), refresh(&state, before: before))
+
+            case let .declineTapped(id):
+                guard state.pending[id: id] != nil else { return .none }
                 return leave(&state, id)
 
             case let .recordsStored(records):
@@ -297,12 +368,15 @@ public struct GroupsFeature {
         guard let record = try? signer.sign(body, kind: .roster, scope: .circle(circle.id), issuedAt: nowMillis),
               let envelope = RecordEnvelope(record)
         else { return refuse(&state, Self.signingFailedMessage) }
-        state.book.apply(record)
+        _ = state.apply(record)
         return .send(.delegate(.publish(envelope)))
     }
 
+    /// Leave (a group I am in) or Decline (a pending one): a `leave` record, hidden at once.
     private func leave(_ state: inout State, _ id: CircleID) -> Effect<Action> {
-        guard let circle = state.groups[id: id] else { return refuse(&state, Self.unknownGroupMessage) }
+        guard let circle = state.groups[id: id] ?? state.pending[id: id] else {
+            return refuse(&state, Self.unknownGroupMessage)
+        }
         guard circle.owner != state.me else { return refuse(&state, Self.ownerCannotLeaveMessage) }
         guard let record = try? signer.sign(LeaveBody(circle: id), kind: .leave, scope: .circle(id), issuedAt: nowMillis),
               let envelope = RecordEnvelope(record)
@@ -310,13 +384,20 @@ public struct GroupsFeature {
         state.refusal = nil
         let before = state.groups
         state.left.insert(id)
-        return .send(.delegate(.publish(envelope))).concatenate(with: refresh(&state, before: before))
+        var save = Effect<Action>.none
+        if state.accepted.remove(id) != nil { save = saveAccepted(state.accepted) }
+        return .concatenate(.send(.delegate(.publish(envelope))), save, refresh(&state, before: before))
     }
 
-    /// Recomputes `groups`; closes a group page whose group is gone and updates an open one; hands
-    /// the list up if it changed.
+    private func saveAccepted(_ accepted: Set<CircleID>) -> Effect<Action> {
+        .run { [groupAcceptances] _ in groupAcceptances.save(accepted) }
+    }
+
+    /// Recomputes `groups` and `pending`; closes a group page whose group is gone and updates an
+    /// open one; hands the list up if it changed.
     private func refresh(_ state: inout State, before: IdentifiedArrayOf<Circle>) -> Effect<Action> {
         state.groups = state.visibleGroups()
+        state.pending = state.pendingGroups()
         var effects: [Effect<Action>] = []
         if let open = state.detail?.circle.id {
             if let circle = state.groups[id: open] {
@@ -343,14 +424,16 @@ public struct GroupsFeature {
         let ordered = records.map(\.envelope)
             .filter { $0.kind == .roster || $0.kind == .leave }
             .sorted { ($0.issuedAt, $0.id) < ($1.issuedAt, $1.id) }
-        var leavers: [CircleID: Set<IdentityHash>] = [:]
+        // Leaves this owner must answer: leaver to the leave's `issuedAt`, per group.
+        var leavers: [CircleID: [IdentityHash: UInt64]] = [:]
+        let acceptedBefore = state.accepted
         for envelope in ordered {
             guard case let .circle(id) = envelope.scope else { continue }
             switch envelope.kind {
             case .roster:
                 guard let roster = envelope.decode(RosterBody.self), roster.body.kind == .group else { continue }
                 let wasMember = state.book.circles[id]?.members.contains(state.me) ?? false
-                guard state.book.apply(roster) else { continue }
+                guard state.apply(roster) else { continue }
                 // Listed again after a roster that had dropped me: re-added, so no longer left.
                 if !wasMember, state.book.circles[id]?.members.contains(state.me) == true {
                     state.left.remove(id)
@@ -358,12 +441,14 @@ public struct GroupsFeature {
             case .leave:
                 guard let leave = envelope.decode(LeaveBody.self), leave.body.circle == id,
                       let circle = state.book.circles[id], circle.kind == .group, !circle.dissolved,
-                      circle.members.contains(envelope.author)
+                      circle.members.contains(envelope.author),
+                      state.leaveCounts(envelope, in: id)
                 else { continue }
                 if envelope.author == state.me {
                     state.left.insert(id)
+                    state.accepted.remove(id)
                 } else if circle.owner == state.me {
-                    leavers[id, default: []].insert(envelope.author)
+                    leavers[id, default: [:]][envelope.author] = envelope.issuedAt
                 }
             default:
                 continue
@@ -372,14 +457,19 @@ public struct GroupsFeature {
 
         mergeGroupRecords(&state, records)
         var effects: [Effect<Action>] = []
+        if state.accepted != acceptedBefore { effects.append(saveAccepted(state.accepted)) }
         if let open = state.detail?.circle.id {
             let forOpen = records.filter { $0.envelope.scope == .circle(open) }
             if !forOpen.isEmpty { effects.append(.send(.detail(.presented(.recordsStored(forOpen))))) }
         }
         // As owner, answer each group's leaves with one roster without the leavers (revision + 1).
+        // A leaver re-added by a roster issued after their leave (later in this same batch, as a
+        // launch replays everything) stays.
         for id in leavers.keys.sorted() {
             guard let circle = state.book.circles[id], !circle.dissolved, circle.owner == state.me else { continue }
-            let remaining = circle.members.subtracting(leavers[id] ?? [])
+            let since = state.memberSince[id] ?? [:]
+            let gone = Set((leavers[id] ?? [:]).filter { $0.value > (since[$0.key] ?? 0) }.keys)
+            let remaining = circle.members.subtracting(gone)
             guard remaining != circle.members else { continue }
             effects.append(signAndFold(&state, circle: circle, name: circle.name, members: remaining))
         }

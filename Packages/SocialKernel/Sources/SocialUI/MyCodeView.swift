@@ -49,11 +49,22 @@ public struct MyCodeView: View {
                         .accessibilityIdentifier("myCode.qr")
                 }
 
-                Text(uri)
-                    .font(.system(.footnote, design: .monospaced))
-                    .textSelection(.enabled)
-                    .multilineTextAlignment(.center)
-                    .padding()
+                // A code has no words, and SwiftUI's line breaker hyphenates long runs (a hyphen
+                // read or retyped from the screen breaks the code). So it is laid out as fixed
+                // lines of `lineLength` characters, each kept on one line; Copy and Share carry
+                // the whole code.
+                VStack(spacing: 2) {
+                    ForEach(Array(Self.lines(of: uri).enumerated()), id: \.offset) { _, line in
+                        Text(verbatim: line)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .minimumScaleFactor(0.5)
+                    }
+                }
+                .font(.system(.footnote, design: .monospaced))
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(uri)
+                .padding()
                     .frame(maxWidth: .infinity)
                     .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
                     .padding(.horizontal)
@@ -79,6 +90,21 @@ public struct MyCodeView: View {
             .frame(maxWidth: .infinity)
         }
         .navigationTitle("My code")
+    }
+
+    /// Characters per line of the code as text.
+    static let lineLength = 32
+
+    /// `text` cut into lines of `lineLength` characters (the last may be shorter). Joined, they
+    /// are `text` exactly: nothing added, nothing dropped.
+    static func lines(of text: String) -> [String] {
+        var lines: [String] = []
+        var rest = Substring(text)
+        while !rest.isEmpty {
+            lines.append(String(rest.prefix(lineLength)))
+            rest = rest.dropFirst(lineLength)
+        }
+        return lines
     }
 }
 

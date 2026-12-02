@@ -3,6 +3,9 @@ import Foundation
 /// The one rule that must hold: a record is served only to a reader allowed by `mayRead`, and
 /// accepted only if `mayWrite` holds. Both are pure over the circles I hold.
 public enum Authorization {
+    /// What a member who is not the owner may write in a `friends` or `personal` circle.
+    public static let memberAnswerKinds: Set<RecordKind> = [.comment, .reaction, .retract]
+
     /// Whether `reader` may be served records in `scope`.
     ///
     /// - `publicLog`: anyone, including an unidentified (`nil`) reader.
@@ -22,6 +25,22 @@ public enum Authorization {
         }
     }
 
+    /// The one exception to `mayRead`: someone the newest roster of a circle dropped (removed, left,
+    /// or the circle dissolved) may be served that roster and nothing else of the circle. It was
+    /// addressed to them anyway (`Recipients.of` sends a roster to the members it removes); this
+    /// lets it reach them when it is too large for one packet and arrives as a nudge they pull.
+    ///
+    /// `formerMembers`: everyone listed by any roster of the circle the server holds from its owner.
+    public static func mayReadRemoval(_ roster: RecordEnvelope, reader: IdentityHash?, book: CircleBook,
+                                      formerMembers: Set<IdentityHash>) -> Bool {
+        guard let reader, roster.kind == .roster, case let .circle(id) = roster.scope,
+              let circle = book.circles[id], roster.author == circle.owner,
+              let body = roster.decode(RosterBody.self)?.body, body.circle == id,
+              body.revision == circle.revision
+        else { return false }
+        return !circle.members.contains(reader) && formerMembers.contains(reader)
+    }
+
     /// Whether `record`'s author may write to its scope. The envelope was verified when it was made.
     ///
     /// - `publicLog(a)`: only `a`.
@@ -31,7 +50,12 @@ public enum Authorization {
     ///   stored even for a circle I have not seen yet. For a known circle the author must also be
     ///   its owner and it must not be dissolved (the roster fold then requires a higher revision).
     /// - `circle`, kind `leave`: a current member.
-    /// - `circle`, any other kind: the owner for `friends` and `personal`; any member for `group`.
+    /// - `circle` of kind `friends` or `personal`: the owner writes any kind; any other current
+    ///   member writes only `comment`, `reaction` and `retract` (so a friend can answer my Friends
+    ///   post); `post` and `roster` stay owner-only. Whether a retract may remove its target (only
+    ///   its own author's records, in the same scope) is the feed fold's rule (`FeedFold`), not
+    ///   this one.
+    /// - `circle` of kind `group`, any other kind: any current member.
     ///   Unknown or dissolved circle: refused (the caller may hold the record until a roster arrives).
     public static func mayWrite(_ record: RecordEnvelope, book: CircleBook) -> Bool {
         switch record.scope {
@@ -54,7 +78,8 @@ public enum Authorization {
             if record.kind == .leave { return circle.members.contains(record.author) }
             switch circle.kind {
             case .friends, .personal:
-                return record.author == circle.owner
+                if record.author == circle.owner { return true }
+                return circle.members.contains(record.author) && memberAnswerKinds.contains(record.kind)
             case .group:
                 return circle.members.contains(record.author)
             }

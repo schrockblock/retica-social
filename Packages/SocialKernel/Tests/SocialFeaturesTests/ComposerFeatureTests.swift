@@ -83,6 +83,21 @@ enum FeedUITestKit {
         #expect(envelope.issuedAt == FeedUITestKit.nowMillis)
     }
 
+    /// Deliberate: the audience I picked stays for my next post in this session; a launch (a fresh
+    /// app state) starts at Friends again.
+    @Test func theChosenAudienceStaysAfterPostingAndALaunchStartsAtFriends() async throws {
+        let store = makeStore(ComposerFeature.State(me: me))
+        await store.send(.audienceSelected(.publicLog(me))) { $0.audience = .publicLog(me) }
+        for text in ["first", "second"] {
+            await store.send(.binding(.set(\.text, text))) { $0.text = text }
+            await store.send(.postTapped) { $0.text = "" }
+            let envelope = try #require(await receivePublish(store))
+            #expect(envelope.scope == .publicLog(me))
+            #expect(store.state.audienceLabel == "Public")
+        }
+        #expect(AppFeature.State(me: me).feed.composer.audience == FeedUITestKit.friends(me))
+    }
+
     @Test func postingWithTheDefaultAudienceGoesToMyFriends() async throws {
         let store = makeStore(ComposerFeature.State(me: me))
         await store.send(.binding(.set(\.text, "hi"))) { $0.text = "hi" }

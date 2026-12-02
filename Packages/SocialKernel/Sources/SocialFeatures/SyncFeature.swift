@@ -44,6 +44,8 @@ public struct SyncFeature {
     public static let haveWindowMilliseconds: UInt64 = 30 * 24 * 60 * 60 * 1000
     /// Records waiting for their roster, at most; the oldest is dropped first.
     public static let maxHeld = 500
+    /// Unanswered nudges about unknown circles kept for a retry, at most.
+    public static let maxAwaitingRoster = 64
 
     @ObservableState
     public struct State: Equatable {
@@ -55,6 +57,10 @@ public struct SyncFeature {
         public var held: [RecordEnvelope]
         /// (scope, sender) pairs whose nudge coalescing window is open.
         public var pendingNudges: Set<NudgeKey> = []
+        /// Nudges about a circle I do not know yet (it may be the roster that adds me) whose pull
+        /// failed: the sender is the only one I know serves it, so it is asked again when it is
+        /// next reachable. Bounded at `maxAwaitingRoster`, oldest dropped.
+        public var awaitingRoster: [NudgeKey] = []
 
         public init(me: IdentityHash, book: CircleBook = CircleBook(), friends: Set<IdentityHash> = [],
                     held: [RecordEnvelope] = []) {
@@ -88,6 +94,8 @@ public struct SyncFeature {
         case nudgeWindowClosed(NudgeKey, record: RecordID)
         /// A pull answered: the server's reply for `scope`.
         case pulled(SyncReply, scope: SocialKernel.Scope, from: IdentityHash)
+        /// A pull of `scope` reached nobody (the server, its retries, and one other member).
+        case pullFailed(SocialKernel.Scope, from: IdentityHash)
 
         @CasePathable
         public enum Delegate: Equatable, Sendable {
@@ -151,10 +159,10 @@ public struct SyncFeature {
                 guard let record = RecordEnvelope(verifying: bytes) else { return .none }
                 return accept([record], &state)
 
-            case let .mesh(.nudged(scope, id, _, sender)):
+            case let .mesh(.nudged(scope, id, kind, sender)):
                 guard sender != state.me,
                       !state.held.contains(where: { $0.id == id }),
-                      Self.nudgeIsPlausible(scope: scope, sender: sender, me: state.me, book: state.book)
+                      Self.nudgeIsPlausible(scope: scope, kind: kind, sender: sender, me: state.me, book: state.book)
                 else { return .none }
                 let key = NudgeKey(scope: scope, sender: sender)
                 guard state.pendingNudges.insert(key).inserted else { return .none }
@@ -172,7 +180,11 @@ public struct SyncFeature {
                 }
 
             case let .mesh(.peerReachable(peer)):
-                let scopes = Self.sharedScopes(with: peer, state: state)
+                var scopes = Self.sharedScopes(with: peer, state: state)
+                // A circle they nudged me about while unreachable: ask again now.
+                for key in state.awaitingRoster where key.sender == peer && !scopes.contains(key.scope) {
+                    scopes.append(key.scope)
+                }
                 return .merge(scopes.map { .send(.pullScope($0, from: peer)) })
 
             case .mesh(.peerLost):
@@ -184,7 +196,7 @@ public struct SyncFeature {
             case .catchUp:
                 let targets = Self.readableScopes(state).map { scope in
                     (scope, Self.servers(of: scope, state: state))
-                }
+                } + state.awaitingRoster.map { ($0.scope, [$0.sender]) }
                 return .run { [mesh] send in
                     for (scope, servers) in targets {
                         for server in servers where await mesh.hasPath(server) {
@@ -213,16 +225,30 @@ public struct SyncFeature {
                     for other in others where await mesh.hasPath(other) {
                         if let reply = try? await mesh.pull(request, other) {
                             await send(.pulled(reply, scope: scope, from: other))
+                            return
                         }
-                        return
+                        break
                     }
+                    await send(.pullFailed(scope, from: server))
                 }
 
             case let .pulled(reply, scope, _):
                 let records = reply.records
                     .compactMap(RecordEnvelope.init(verifying:))
                     .filter { $0.scope == scope }
+                // Answered: whatever it held is in; nothing more to wait for from anyone.
+                state.awaitingRoster.removeAll { $0.scope == scope }
                 return accept(records, &state)
+
+            case let .pullFailed(scope, server):
+                guard case let .circle(id) = scope, state.book.circles[id] == nil else { return .none }
+                let key = NudgeKey(scope: scope, sender: server)
+                guard !state.awaitingRoster.contains(key) else { return .none }
+                state.awaitingRoster.append(key)
+                if state.awaitingRoster.count > Self.maxAwaitingRoster {
+                    state.awaitingRoster.removeFirst(state.awaitingRoster.count - Self.maxAwaitingRoster)
+                }
+                return .none
 
             case let .friendsChanged(friends):
                 state.friends = friends
@@ -312,11 +338,22 @@ public struct SyncFeature {
     static func respond(to request: SyncRequest, requester: IdentityHash?, store: RecordStore) async -> SyncReply {
         guard let records = try? await store.records(request.scope) else { return .empty }
         var book = CircleBook()
+        var rosters: [SignedRecord<RosterBody>] = []
         if case .circle = request.scope {
-            book = CircleBook.rebuild(from: records.filter { $0.kind == .roster }.compactMap { $0.decode(RosterBody.self) })
+            rosters = records.filter { $0.kind == .roster }.compactMap { $0.decode(RosterBody.self) }
+            book = CircleBook.rebuild(from: rosters)
         }
-        guard Authorization.mayRead(request.scope, reader: requester, book: book) else { return .empty }
         let have = Set(request.have)
+        guard Authorization.mayRead(request.scope, reader: requester, book: book) else {
+            // Someone the newest roster dropped gets that roster, so they learn of it.
+            guard case let .circle(id) = request.scope, let owner = book.circles[id]?.owner else { return .empty }
+            let former = Set(rosters.filter { $0.author == owner }.flatMap(\.body.members))
+            let removal = records.filter {
+                !have.contains($0.id)
+                    && Authorization.mayReadRemoval($0, reader: requester, book: book, formerMembers: former)
+            }
+            return capSyncReply(SyncReply(records: removal.map(\.bytes)))
+        }
         let missing = records.filter { $0.issuedAt >= request.since && !have.contains($0.id) }
         return capSyncReply(SyncReply(records: missing.map(\.bytes)))
     }
@@ -324,8 +361,10 @@ public struct SyncFeature {
     // MARK: - Scopes
 
     /// Whether a nudge from `sender` about `scope` could name a record I may receive. A circle I do
-    /// not know yet is plausible: the nudge may name the roster that adds me.
-    static func nudgeIsPlausible(scope: SocialKernel.Scope, sender: IdentityHash, me: IdentityHash, book: CircleBook) -> Bool {
+    /// not know yet is plausible: the nudge may name the roster that adds me. So is a roster from
+    /// the owner of a circle that dropped me: it may add me again.
+    static func nudgeIsPlausible(scope: SocialKernel.Scope, kind: RecordKind, sender: IdentityHash, me: IdentityHash,
+                                 book: CircleBook) -> Bool {
         switch scope {
         case let .publicLog(author):
             return sender == author
@@ -333,7 +372,8 @@ public struct SyncFeature {
             return Authorization.mayRead(scope, reader: me, book: book)
                 && Authorization.mayRead(scope, reader: sender, book: book)
         case let .circle(id):
-            guard book.circles[id] != nil else { return true }
+            guard let circle = book.circles[id] else { return true }
+            if kind == .roster, sender == circle.owner, !circle.dissolved { return true }
             return Authorization.mayRead(scope, reader: me, book: book)
                 && Authorization.mayRead(scope, reader: sender, book: book)
         }

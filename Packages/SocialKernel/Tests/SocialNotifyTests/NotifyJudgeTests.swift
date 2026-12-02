@@ -373,11 +373,12 @@ struct Cell: Sendable, CustomTestStringConvertible {
         #expect(F.judge(inBosFriends, snapshot: withBosFriends) == .silent)
     }
 
-    /// A circle the snapshot does not know yet: a friend's post still names them, a stranger's does not.
+    /// A circle the snapshot does not list (a group I have not accepted, left, or never knew):
+    /// no banner, even from a friend. The same friend's post in a listed group does banner.
     @Test func unknownCircle() throws {
         let unknown = F.circle(Data(repeating: 0x99, count: 16))
         let fromFriend = try F.pushed(F.Post(text: "hi"), kind: "post", scope: unknown, by: F.ada)
-        #expect(F.judge(fromFriend) == .banner(title: "Ada posted", body: "hi"))
+        #expect(F.judge(fromFriend) == .silent)
         let fromStranger = try F.pushed(F.Post(text: "hi"), kind: "post", scope: unknown, by: F.cy)
         #expect(F.judge(fromStranger) == .silent)
     }

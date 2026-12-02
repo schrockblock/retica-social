@@ -136,6 +136,20 @@ private func publishes(_ id: RecordID) -> (FriendsFeature.Action) -> Bool {
         #expect(store.state.friendsList(of: me) == [them])
     }
 
+    /// A roster that drops me reaches me so I learn of it; it must hide their list, not show the
+    /// list I just left.
+    @Test func aFriendsRosterThatNoLongerListsMeHidesTheirFriendsList() async throws {
+        let listed = try friendsRoster(themSigner, members: [them, me, third], revision: 4, at: 400_000)
+        let dropped = try friendsRoster(themSigner, members: [them, third], revision: 5, at: 500_000)
+        let store = makeStore(state([listed]))
+        #expect(Set(try #require(store.state.friendsList(of: them))) == [me, third])
+        await store.send(.recordsStored([dropped])) {
+            $0.circles.apply(try #require(dropped.decode(RosterBody.self)))
+        }
+        #expect(store.state.friendsList(of: them) == nil)
+        #expect(store.state.profileState(of: them).friends == nil)
+    }
+
     @Test func profilesGiveNames() async throws {
         let profile = try profileRecord(themSigner, name: "Ada", at: 100)
         let store = makeStore(state())
@@ -392,6 +406,66 @@ private func publishes(_ id: RecordID) -> (FriendsFeature.Action) -> Bool {
         await store.receive(\.path[id: 0].delegate.openProfile, third) {
             $0.path[id: 1] = ProfileFeature.State(person: third, me: me)
         }
+    }
+
+    // MARK: - The Friends cap (64 in the roster, me included: 63 friends)
+
+    /// Friendship records making me friends with `count` new people, and my roster listing them.
+    static func friendships(_ count: Int) throws -> [RecordEnvelope] {
+        var records: [RecordEnvelope] = []
+        var members: [IdentityHash] = [me]
+        for index in 0..<count {
+            let friend = Signer.ephemeral()
+            records.append(try request(meSigner, to: friend.identity, at: 100 + UInt64(index)))
+            records.append(try acceptRecord(friend, to: me, at: 10_000 + UInt64(index)))
+            members.append(friend.identity)
+        }
+        records.append(try friendsRoster(meSigner, members: members, revision: 1, at: 50_000))
+        return records
+    }
+
+    @Test(arguments: [(62, true), (63, false)])
+    func sendingARequestStopsAtTheCap(friends: Int, allowed: Bool) async throws {
+        let store = makeStore(state(try Self.friendships(friends)))
+        store.exhaustivity = .off
+        #expect(store.state.book.friends.count == friends)
+        await store.send(.sendRequest(.identity(them)))
+        await store.finish()
+        #expect(store.state.book.status(of: them) == (allowed ? .requestedByMe : .none))
+        #expect(store.state.refusal == (allowed ? nil : FriendsFeature.friendsLimitMessage))
+    }
+
+    @Test(arguments: [(62, true), (63, false)])
+    func acceptingStopsAtTheCap(friends: Int, allowed: Bool) async throws {
+        let theirs = try request(themSigner, to: me, at: 90_000)
+        let store = makeStore(state(try Self.friendships(friends) + [theirs]))
+        store.exhaustivity = .off
+        await store.send(.accept(them))
+        await store.finish()
+        #expect(store.state.book.status(of: them) == (allowed ? .friends : .requestedByThem))
+        #expect(store.state.refusal == (allowed ? nil : FriendsFeature.friendsLimitMessage))
+        // Either way the roster holds exactly 64, me included; they are in it only when allowed.
+        #expect(store.state.myFriendsCircle?.members.count == 64)
+        #expect(store.state.myFriendsCircle?.members.contains(them) == allowed)
+        // Answering their request with Add Friend is accepting, so it is capped too.
+        if !allowed {
+            await store.send(.sendRequest(.identity(them)))
+            #expect(store.state.book.status(of: them) == .requestedByThem)
+        }
+    }
+
+    /// An accept of a request I sent before reaching the cap: they are my friend, but no roster of
+    /// 65 is published (every reader would refuse it), and I am told why.
+    @Test func anAcceptArrivingOverTheCapPublishesNoRoster() async throws {
+        let mine = try request(meSigner, to: them, at: 90)
+        let store = makeStore(state(try Self.friendships(63) + [mine]))
+        let revision = store.state.friendsRosterRevision
+        store.exhaustivity = .off
+        await store.send(.recordsStored([try acceptRecord(themSigner, to: me, at: 95_000)]))
+        await store.receive(\.delegate.friendsChanged)
+        #expect(store.state.book.friends.count == 64)
+        #expect(store.state.friendsRosterRevision == revision)
+        #expect(store.state.refusal == FriendsFeature.friendsLimitMessage)
     }
 
     static func shortID(_ id: IdentityHash) -> String { String(id.hex.prefix(8)) }

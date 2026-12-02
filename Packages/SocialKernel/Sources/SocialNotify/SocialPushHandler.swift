@@ -7,6 +7,10 @@ import ReTiCAPushCore
 /// `NbhdPushHandler`: read the push's raw packets, stash every one in the app-group inbox (the app
 /// drains it into `MeshClient.injectPushed` on its next run), then decode those addressed to my
 /// `reticasocial.sync` destination and let `NotifyJudge` decide each.
+///
+/// Stash first, judge second: the identity is read only after every packet is in the inbox, and a
+/// missing or unreadable identity (before first unlock the keychain refuses every read) costs the
+/// banner its detail, never the packets. Such a push gets `NotifyJudge.fallback` ("New activity").
 public struct SocialPushHandler: Sendable {
     /// What to do with one push.
     public struct Plan: Equatable, Sendable {
@@ -21,18 +25,21 @@ public struct SocialPushHandler: Sendable {
         }
     }
 
-    public var identity: Identity
     public var inbox: PushInbox
+    /// Called once per push, after the packets are stashed. Nil when there is no identity or the
+    /// keychain cannot be read.
+    public var loadIdentity: @Sendable () -> Identity?
     public var loadSnapshot: @Sendable () -> NotifySnapshot?
 
-    public init(identity: Identity, inbox: PushInbox, loadSnapshot: @escaping @Sendable () -> NotifySnapshot?) {
-        self.identity = identity
+    public init(inbox: PushInbox, loadIdentity: @escaping @Sendable () -> Identity?,
+                loadSnapshot: @escaping @Sendable () -> NotifySnapshot?) {
         self.inbox = inbox
+        self.loadIdentity = loadIdentity
         self.loadSnapshot = loadSnapshot
     }
 
-    /// App-group inbox and snapshot, shared-keychain identity. Nil when the process lacks the app
-    /// group or the identity cannot be read (absent, locked, or any keychain failure).
+    /// App-group inbox and snapshot, shared-keychain identity. Nil only when the process lacks the
+    /// app group (then there is nowhere to stash, and the caller shows the fallback banner).
     public static func live() -> SocialPushHandler? {
         guard let storage = PushStorage.appGroup(SocialConfig.appGroupID),
               let snapshots = NotifySnapshotStore.appGroup()
@@ -44,23 +51,31 @@ public struct SocialPushHandler: Sendable {
     /// (`IdentityKeychain.load`, never `loadOrCreate`, no legacy locations): the extension never
     /// mints or migrates; the app does that on launch.
     public static func make(keychain: KeychainOps, storage: PushStorage,
-                            snapshots: NotifySnapshotStore) -> SocialPushHandler? {
+                            snapshots: NotifySnapshotStore) -> SocialPushHandler {
         let location = IdentityKeychain.Location(service: SocialConfig.keychainService,
                                                  accessGroup: SocialConfig.keychainAccessGroup)
-        guard let identity = IdentityKeychain.load(shared: location, legacy: [], ops: keychain).identity
-        else { return nil }
-        return SocialPushHandler(identity: identity, inbox: storage.inbox, loadSnapshot: { snapshots.load() })
-    }
-
-    /// One decision per packet that decoded (packets that did not decode are left out).
-    public func decisions(userInfo: [AnyHashable: Any]) -> [NotifyDecision] {
-        decide(packets(stashing: userInfo))
+        return SocialPushHandler(
+            inbox: storage.inbox,
+            loadIdentity: { IdentityKeychain.load(shared: location, legacy: [], ops: keychain).identity },
+            loadSnapshot: { snapshots.load() })
     }
 
     public func plan(userInfo: [AnyHashable: Any]) -> Plan {
         let packets = packets(stashing: userInfo)
-        let first = decide(packets).first { $0 != .silent } ?? .silent
+        guard !packets.isEmpty else { return Plan(decision: .silent, stashed: 0) }
+        guard let identity = loadIdentity() else {
+            return Plan(decision: NotifyJudge.fallback, stashed: packets.count)
+        }
+        let first = decide(packets, identity: identity).first { $0 != .silent } ?? .silent
         return Plan(decision: first, stashed: packets.count)
+    }
+
+    /// What the extension shows for `decision`. Empty content hides the notification only when the
+    /// extension holds `com.apple.developer.usernotifications.filtering`; without it iOS shows the
+    /// hub's placeholder instead, so a `.silent` decision becomes `NotifyJudge.fallback`.
+    public static func shown(_ decision: NotifyDecision, filteringGranted: Bool) -> NotifyDecision {
+        guard decision == .silent, !filteringGranted else { return decision }
+        return NotifyJudge.fallback
     }
 
     /// The push's raw packets, each stashed in the inbox first, whatever happens next.
@@ -70,8 +85,8 @@ public struct SocialPushHandler: Sendable {
         return packets
     }
 
-    private func decide(_ packets: [Data]) -> [NotifyDecision] {
-        guard !packets.isEmpty else { return [] }
+    /// One decision per packet that decoded (packets that did not decode are left out).
+    private func decide(_ packets: [Data], identity: Identity) -> [NotifyDecision] {
         let snapshot = loadSnapshot()
         return packets.compactMap { raw in
             PushedPacket.decode(raw: raw, identity: identity, snapshot: snapshot)

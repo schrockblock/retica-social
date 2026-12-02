@@ -20,6 +20,10 @@ public struct AudienceChoice: Equatable, Sendable, Identifiable {
 ///
 /// Posting trims the text, checks it is 1 to 5,000 characters, signs a `post` record in the chosen
 /// audience and hands it up as `delegate(.publish)`. It stores and sends nothing itself.
+///
+/// The audience is deliberately sticky: after posting it stays what I last picked, for the rest of
+/// the session (posting clears only the text). A launch starts at Friends (`init`), and losing the
+/// picked group (left, deleted) falls back to Friends.
 @Reducer
 public struct ComposerFeature {
     @ObservableState

@@ -15,10 +15,14 @@ private struct World {
     let group: CircleID
     let groupNonce: CircleNonce
     let friends: CircleID
+    /// The owner's personal circle of the owner and `member`.
+    let personal: CircleID
+    let personalNonce: CircleNonce
     var book = CircleBook()
 
     init() throws {
         (group, groupNonce) = CircleID.mint(owner: owner.identity)
+        (personal, personalNonce) = CircleID.mint(owner: owner.identity)
         friends = FriendsCircle.id(of: owner.identity)
         func roster(_ circle: CircleID, _ kind: CircleKind, _ members: [Signer], _ revision: UInt64,
                     _ nonce: CircleNonce?) throws -> SignedRecord<RosterBody> {
@@ -29,6 +33,7 @@ private struct World {
         do { let changed = book.apply(try roster(group, .group, [owner, member, removed], 1, groupNonce)); #expect(changed) }
         do { let changed = book.apply(try roster(group, .group, [owner, member, added], 2, groupNonce)); #expect(changed) }
         do { let changed = book.apply(try roster(friends, .friends, [owner, member], 1, nil)); #expect(changed) }
+        do { let changed = book.apply(try roster(personal, .personal, [owner, member], 1, personalNonce)); #expect(changed) }
     }
 
     /// A record of `kind` in `scope`. A `roster` is a real roster body of `kind` for the circle,
@@ -107,6 +112,22 @@ let writeTable: [WriteRow] = [
     WriteRow(writer: .nonMember, target: "ownNewCircle", kind: .roster, allowed: true),
     WriteRow(writer: .owner, target: "friends", kind: .roster, allowed: true),
     WriteRow(writer: .member, target: "friends", kind: .roster, allowed: false),
+    // Friends and personal circles: the owner posts; a member answers (comment, reaction, and
+    // retracting their own answer; the feed fold checks a retract's target); nobody else writes.
+    WriteRow(writer: .member, target: "friends", kind: .comment, allowed: true),
+    WriteRow(writer: .member, target: "friends", kind: .reaction, allowed: true),
+    WriteRow(writer: .member, target: "friends", kind: .retract, allowed: true),
+    WriteRow(writer: .nonMember, target: "friends", kind: .comment, allowed: false),
+    WriteRow(writer: .nonMember, target: "friends", kind: .reaction, allowed: false),
+    WriteRow(writer: .owner, target: "friends", kind: .comment, allowed: true),
+    WriteRow(writer: .owner, target: "personal", kind: .post, allowed: true),
+    WriteRow(writer: .member, target: "personal", kind: .post, allowed: false),
+    WriteRow(writer: .member, target: "personal", kind: .comment, allowed: true),
+    WriteRow(writer: .member, target: "personal", kind: .reaction, allowed: true),
+    WriteRow(writer: .member, target: "personal", kind: .retract, allowed: true),
+    WriteRow(writer: .nonMember, target: "personal", kind: .comment, allowed: false),
+    WriteRow(writer: .nonMember, target: "personal", kind: .reaction, allowed: false),
+    WriteRow(writer: .member, target: "personal", kind: .roster, allowed: false),
 ]
 
 @Suite struct AuthorizationTests {
@@ -141,6 +162,7 @@ let writeTable: [WriteRow] = [
         let own = CircleID.mint(owner: writer.identity)
         let (scope, circleKind, nonce): (Scope, CircleKind, CircleNonce?) = switch row.target {
         case "friends": (.circle(world.friends), .friends, nil)
+        case "personal": (.circle(world.personal), .personal, world.personalNonce)
         case "group": (.circle(world.group), .group, world.groupNonce)
         case "direct": (.direct(world.owner.identity, world.member.identity), .group, nil)
         case "publicLog": (.publicLog(world.owner.identity), .group, nil)
@@ -174,6 +196,31 @@ let writeTable: [WriteRow] = [
         let body = RosterBody(circle: own.id, kind: .group, name: "c", members: [], revision: 1, nonce: own.nonce)
         let record = try #require(RecordEnvelope(try world.nonMember.sign(body, kind: .roster, scope: .circle(other.id), issuedAt: 5)))
         #expect(!Authorization.mayWrite(record, book: world.book))
+    }
+
+    /// The one exception to `mayRead`: the newest roster, to someone an earlier roster listed and
+    /// it does not.
+    @Test func theRosterThatDroppedSomeoneIsServedToThemAndNothingElse() throws {
+        let owner = Signer.ephemeral(), stays = Signer.ephemeral(), dropped = Signer.ephemeral(), never = Signer.ephemeral()
+        let (id, nonce) = CircleID.mint(owner: owner.identity)
+        func roster(_ members: [Signer], _ revision: UInt64) throws -> RecordEnvelope {
+            try #require(RecordEnvelope(try owner.sign(
+                RosterBody(circle: id, kind: .group, name: "c", members: members.map(\.identity), revision: revision,
+                           nonce: nonce),
+                kind: .roster, scope: .circle(id), issuedAt: revision)))
+        }
+        let first = try roster([owner, stays, dropped], 1)
+        let newest = try roster([owner, stays], 2)
+        let post = try #require(RecordEnvelope(try owner.sign(Text(text: "hi"), kind: .post, scope: .circle(id), issuedAt: 3)))
+        let book = CircleBook.rebuild(from: [first, newest].compactMap { $0.decode(RosterBody.self) })
+        let former: Set = [owner.identity, stays.identity, dropped.identity]
+        #expect(Authorization.mayReadRemoval(newest, reader: dropped.identity, book: book, formerMembers: former))
+        #expect(!Authorization.mayReadRemoval(first, reader: dropped.identity, book: book, formerMembers: former))
+        #expect(!Authorization.mayReadRemoval(post, reader: dropped.identity, book: book, formerMembers: former))
+        #expect(!Authorization.mayReadRemoval(newest, reader: stays.identity, book: book, formerMembers: former))
+        #expect(!Authorization.mayReadRemoval(newest, reader: never.identity, book: book, formerMembers: former))
+        #expect(!Authorization.mayReadRemoval(newest, reader: nil, book: book, formerMembers: former))
+        #expect(!Authorization.mayRead(.circle(id), reader: dropped.identity, book: book))
     }
 
     @Test func dissolvedCircleIsReadableAndWritableByNoOne() throws {

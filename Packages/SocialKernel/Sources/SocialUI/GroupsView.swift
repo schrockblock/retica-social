@@ -18,15 +18,26 @@ public struct GroupsView: View {
 
     public var body: some View {
         Group {
-            if store.groups.isEmpty {
+            if store.groups.isEmpty && store.pending.isEmpty {
                 emptyState
             } else {
                 List {
                     if let refusal = store.refusal {
                         RefusalLine(message: refusal) { store.send(.refusalDismissed) }
                     }
-                    ForEach(store.groups) { group in
-                        row(group)
+                    if !store.pending.isEmpty {
+                        Section {
+                            ForEach(store.pending) { group in
+                                pendingRow(group)
+                            }
+                        }
+                    }
+                    if !store.groups.isEmpty {
+                        Section {
+                            ForEach(store.groups) { group in
+                                row(group)
+                            }
+                        }
                     }
                 }
             }
@@ -83,6 +94,38 @@ public struct GroupsView: View {
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("groups.row")
+    }
+
+    /// "<Owner> added you to <Group>" with Accept and Decline.
+    private func pendingRow(_ group: SocialKernel.Circle) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                Image(systemName: "person.3.fill")
+                    .foregroundStyle(.white)
+                    .frame(width: 40, height: 40)
+                    .background(FeedStyle.accent.opacity(0.6), in: .rect(cornerRadius: 8))
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(store.state.pendingLine(for: group))
+                        .font(.headline)
+                    Text(GroupsFeature.memberCountText(group.members.count))
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            HStack(spacing: 12) {
+                Button("Accept") { store.send(.acceptTapped(group.id)) }
+                    .buttonStyle(.borderedProminent)
+                    .tint(FeedStyle.accent)
+                    .accessibilityIdentifier("groups.pending.accept")
+                Button("Decline") { store.send(.declineTapped(group.id)) }
+                    .buttonStyle(.bordered)
+                    .accessibilityIdentifier("groups.pending.decline")
+            }
+        }
+        .padding(.vertical, 4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityIdentifier("groups.pending")
     }
 
     private var emptyState: some View {

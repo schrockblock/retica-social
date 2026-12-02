@@ -1,0 +1,63 @@
+import Foundation
+import SocialKernel
+import SocialNotify
+
+/// Builds the notification extension's `NotifySnapshot` from what the app holds. Pure, so each
+/// field's rule is testable on its own; `AppFeature` calls it after launch and after every change
+/// to friends, circles, names, known keys or my posts, and writes the result when it differs.
+///
+/// - `me`, `friends`: my identity and my mutual friends. `blocked`: empty (no blocking yet).
+/// - `circles`: the newest roster of every circle I hold that is not dissolved (my own Friends
+///   circle, my friends' Friends circles, my groups), except `hidden` ones: groups pending my
+///   Accept, and groups I left. Their posts must not produce banners.
+/// - `names`: the display name (from the newest profile, when valid) of every friend, every member
+///   of a listed circle, and everyone with a pending request to me.
+/// - `myPosts`: my newest `myPostsLimit` post ids, for "commented on your post".
+/// - `keys`: the public key, when known, of every friend and every co-member of a listed circle I
+///   am in, so the extension can verify their nudges.
+public enum NotifySnapshotBuilder {
+    public static let myPostsLimit = 200
+
+    public static func build(
+        me: IdentityHash,
+        friends: Set<IdentityHash>,
+        requesters: [IdentityHash],
+        people: People,
+        book: CircleBook,
+        hidden: Set<CircleID>,
+        myPosts: [RecordID],
+        keys: [IdentityHash: Data]
+    ) -> NotifySnapshot {
+        var circles: [String: NotifySnapshot.CircleInfo] = [:]
+        var members: Set<IdentityHash> = []
+        var coMembers: Set<IdentityHash> = []
+        for circle in book.circles.values where !circle.dissolved && !hidden.contains(circle.id) {
+            guard let kind = NotifySnapshot.CircleKind(rawValue: circle.kind.rawValue) else { continue }
+            circles[circle.id.hex] = NotifySnapshot.CircleInfo(
+                name: circle.name, kind: kind, members: circle.members.sorted().map(\.bytes))
+            members.formUnion(circle.members)
+            if circle.members.contains(me) { coMembers.formUnion(circle.members) }
+        }
+
+        var names: [String: String] = [:]
+        for person in friends.union(members).union(requesters) where person != me {
+            if let name = people.profile(of: person).flatMap({ ProfileBody.validDisplayName($0.displayName) }) {
+                names[person.hex] = name
+            }
+        }
+
+        var snapshotKeys: [String: Data] = [:]
+        for person in friends.union(coMembers) where person != me {
+            if let key = keys[person] { snapshotKeys[person.hex] = key }
+        }
+
+        return NotifySnapshot(
+            me: me.bytes,
+            friends: friends.sorted().map(\.bytes),
+            blocked: [],
+            names: names,
+            circles: circles,
+            myPosts: myPosts.prefix(myPostsLimit).map(\.bytes),
+            keys: snapshotKeys)
+    }
+}

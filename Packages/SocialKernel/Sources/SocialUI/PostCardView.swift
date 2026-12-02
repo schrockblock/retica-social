@@ -69,7 +69,10 @@ public struct PostCardView: View {
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("post.author")
                 HStack(spacing: 4) {
-                    Text(Self.date(item.sortTime), format: .relative(presentation: .named))
+                    // Re-rendered every 30 s so "now" becomes "1 min. ago" without a new post.
+                    TimelineView(.periodic(from: .now, by: 30)) { context in
+                        Text(Self.relativeTime(Self.date(item.sortTime), now: context.date))
+                    }
                     Text("·")
                     AudienceBadgeView(label: audienceLabel)
                 }
@@ -98,6 +101,14 @@ public struct PostCardView: View {
 
     static func date(_ millis: UInt64) -> Date {
         Date(timeIntervalSince1970: TimeInterval(millis) / 1000)
+    }
+
+    /// "now", "2 min. ago", "yesterday": `date` relative to `now`.
+    static func relativeTime(_ date: Date, now: Date) -> String {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.dateTimeStyle = .named
+        formatter.unitsStyle = .abbreviated
+        return formatter.localizedString(for: min(date, now), relativeTo: now)
     }
 
     /// "👍 2  ❤️ 1", in the order the app offers them.
