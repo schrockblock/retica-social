@@ -95,7 +95,7 @@ A **scope** is one of:
 A **circle** has an id (16 random bytes), an owner, a name, a kind and a revisioned roster of identity hashes. Kinds:
 
 - **Friends**: one per person, created automatically, owned by them, and kept equal to their set of mutual friends. Only the owner posts to it. Its roster is what a friend sees as "my friends list".
-- **Group**: created by someone, who is its admin. Every member may post. The admin invites, removes and renames; anyone may leave. Same authority rule as ReticaMsgr groups: the first roster seen fixes the owner, and a roster applies only if signed by the owner with a strictly higher revision.
+- **Group**: created by someone, who is its admin. Every member may post. The admin invites, removes and renames; anyone may leave. A roster applies only if signed by the owner with a strictly higher revision, as in ReticaMsgr groups. The owner is checkable from the circle's id: a group's id is the first 16 bytes of SHA256("circle" ‖ owner ‖ nonce), with the nonce carried in the roster, and a Friends circle's id is derived from its owner alone. A roster whose id does not match its author is rejected and never stored, so nobody can claim a circle by getting a roster in first.
 - **Personal circle** (later plan): owner-only posting to a hand-picked subset, such as "Family". Mechanically a Friends circle with a different roster.
 
 "Friends" being a circle is the point: posting to friends, posting to a group and posting to family are one mechanism, and the composer's audience picker lists Public, Friends, then each circle.

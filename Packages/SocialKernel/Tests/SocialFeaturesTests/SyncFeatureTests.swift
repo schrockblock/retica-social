@@ -1,0 +1,262 @@
+import Foundation
+import Testing
+import ComposableArchitecture
+import SocialKernel
+import SocialStore
+@testable import SocialFeatures
+
+/// A test-only body. Lane "friends" owns the real `PostBody`; this name never collides with it.
+private struct SyncTestBody: Codable, Equatable, Sendable { var text: String }
+
+/// What the stub mesh saw.
+private final class MeshLog: Sendable {
+    let deliveries = LockIsolated<[(record: RecordID, to: [IdentityHash])]>([])
+    let pulls = LockIsolated<[(scope: SocialKernel.Scope, from: IdentityHash)]>([])
+    let responder = LockIsolated<(@Sendable (SyncRequest, IdentityHash?) async -> SyncReply)?>(nil)
+}
+
+private func envelope<Body: Codable & Equatable & Sendable>(
+    _ body: Body, by signer: Signer, kind: RecordKind = .post, scope: SocialKernel.Scope, at: UInt64 = 1_800_000_000_000
+) throws -> RecordEnvelope {
+    try #require(RecordEnvelope(try signer.sign(body, kind: kind, scope: scope, issuedAt: at)))
+}
+
+private func rosterRecord(_ owner: Signer, _ circle: CircleID, _ members: [Signer], kind: CircleKind = .group,
+                          revision: UInt64 = 1, nonce: CircleNonce?) throws -> (SignedRecord<RosterBody>, RecordEnvelope) {
+    let record = try owner.sign(
+        RosterBody(circle: circle, kind: kind, name: "Hill Street", members: members.map(\.identity), revision: revision,
+                   nonce: nonce),
+        kind: .roster, scope: .circle(circle), issuedAt: 1_700_000_000_000 + revision)
+    return (record, try #require(RecordEnvelope(record)))
+}
+
+@MainActor
+@Suite struct SyncFeatureTests {
+    let owner = Signer.ephemeral()
+    let ada = Signer.ephemeral()
+    let bea = Signer.ephemeral()
+    let stranger = Signer.ephemeral()
+    /// The owner's group, its id derived from the owner and `nonce`.
+    let circle: CircleID
+    let nonce: CircleNonce
+    let recordStore: RecordStore
+    let clock = TestClock()
+    fileprivate let log = MeshLog()
+
+    init() throws {
+        recordStore = try RecordStore.inMemory()
+        (circle, nonce) = CircleID.mint(owner: owner.identity)
+    }
+
+    /// A stub mesh: records deliveries and pulls; `pull` answers with `reply(from)` or throws.
+    fileprivate func mesh(reply: @escaping @Sendable (IdentityHash) throws -> SyncReply = { _ in .empty }) -> MeshClient {
+        var mesh = MeshClient()
+        mesh.deliver = { [log] record, to in log.deliveries.withValue { $0.append((record.id, to)) } }
+        mesh.pull = { [log] request, from in
+            log.pulls.withValue { $0.append((request.scope, from)) }
+            return try reply(from)
+        }
+        mesh.serve = { [log] responder in log.responder.setValue(responder) }
+        mesh.incoming = { AsyncStream { $0.finish() } }
+        mesh.hasPath = { _ in true }
+        return mesh
+    }
+
+    func makeStore(me: Signer, book: CircleBook = CircleBook(), friends: Set<IdentityHash> = [],
+                   mesh: MeshClient) -> TestStoreOf<SyncFeature> {
+        let store = TestStore(initialState: SyncFeature.State(me: me.identity, book: book, friends: friends)) {
+            SyncFeature()
+        } withDependencies: { [recordStore, clock] in
+            $0.meshClient = mesh
+            $0.recordStore = recordStore
+            $0.continuousClock = clock
+            $0.date.now = Date(timeIntervalSince1970: 1_800_000_000)
+        }
+        store.exhaustivity = .off
+        return store
+    }
+
+    func groupBook(_ members: [Signer]) throws -> CircleBook {
+        var book = CircleBook()
+        book.apply(try rosterRecord(owner, circle, members, nonce: nonce).0)
+        return book
+    }
+
+    // MARK: - Publish
+
+    @Test func publishToAThreeMemberCircleDeliversToExactlyTheTwoOthers() async throws {
+        let store = makeStore(me: owner, book: try groupBook([owner, ada, bea]), mesh: mesh())
+        let post = try envelope(SyncTestBody(text: "hi"), by: owner, scope: .circle(circle))
+        await store.send(.publish(post))
+        await store.receive(\.delegate.stored, [post])
+        await store.finish()
+        let deliveries = log.deliveries.value
+        #expect(deliveries.count == 1)
+        #expect(deliveries.first?.record == post.id)
+        #expect(deliveries.first?.to == [ada.identity, bea.identity].sorted())
+        #expect(try await recordStore.record(post.id) == post)
+    }
+
+    @Test func recipientsForEachScope() throws {
+        let book = try groupBook([owner, ada, bea])
+        let friends: Set = [ada.identity, stranger.identity]
+        let me = owner.identity
+
+        let publicPost = try envelope(SyncTestBody(text: "p"), by: owner, scope: .publicLog(me))
+        #expect(Recipients.of(publicPost, me: me, book: book, friends: friends) == friends.sorted())
+
+        let request = try envelope(SyncTestBody(text: "d"), by: owner, kind: .friendRequest, scope: .direct(me, stranger.identity))
+        #expect(Recipients.of(request, me: me, book: book, friends: friends) == [stranger.identity])
+
+        let circlePost = try envelope(SyncTestBody(text: "c"), by: owner, scope: .circle(circle))
+        #expect(Recipients.of(circlePost, me: me, book: book, friends: friends) == [ada.identity, bea.identity].sorted())
+
+        // A roster removing bea and adding the stranger goes to all three, so bea learns of it.
+        let (_, roster2) = try rosterRecord(owner, circle, [owner, ada, stranger], revision: 2, nonce: nonce)
+        #expect(Recipients.of(roster2, me: me, book: book, friends: friends)
+                == [ada.identity, bea.identity, stranger.identity].sorted())
+
+        // An unknown circle has no recipients.
+        let unknown = try envelope(SyncTestBody(text: "u"), by: owner, scope: .circle(CircleID.random()))
+        #expect(Recipients.of(unknown, me: me, book: book, friends: friends).isEmpty)
+    }
+
+    // MARK: - Receive
+
+    @Test func inlineRecordFromANonMemberIsDroppedAndNotStored() async throws {
+        let store = makeStore(me: ada, book: try groupBook([owner, ada, bea]), mesh: mesh())
+        let intruder = try envelope(SyncTestBody(text: "let me in"), by: stranger, scope: .circle(circle))
+        await store.send(.mesh(.recordReceived(intruder.bytes, from: stranger.identity)))
+        await store.finish()
+        #expect(try await recordStore.record(intruder.id) == nil)
+        #expect(store.state.held.isEmpty)
+
+        // Control: a member's post in the same circle is stored.
+        let fromBea = try envelope(SyncTestBody(text: "hello"), by: bea, scope: .circle(circle))
+        await store.send(.mesh(.recordReceived(fromBea.bytes, from: bea.identity)))
+        await store.receive(\.delegate.stored, [fromBea])
+        #expect(try await recordStore.record(fromBea.id) == fromBea)
+    }
+
+    @Test func recordBeforeItsRosterIsHeldThenFiled() async throws {
+        let store = makeStore(me: ada, mesh: mesh())
+        let early = try envelope(SyncTestBody(text: "early"), by: bea, scope: .circle(circle))
+        await store.send(.mesh(.recordReceived(early.bytes, from: bea.identity)))
+        await store.finish()
+        #expect(store.state.held == [early])
+        #expect(try await recordStore.record(early.id) == nil)
+
+        let (_, roster) = try rosterRecord(owner, circle, [owner, ada, bea], nonce: nonce)
+        await store.send(.mesh(.recordReceived(roster.bytes, from: owner.identity)))
+        await store.finish()
+        #expect(store.state.held.isEmpty)
+        #expect(try await recordStore.record(early.id) == early)
+        #expect(try await recordStore.record(roster.id) == roster)
+    }
+
+    @Test func heldRecordFromANonMemberIsDroppedWhenTheRosterArrives() async throws {
+        let store = makeStore(me: ada, mesh: mesh())
+        let early = try envelope(SyncTestBody(text: "early"), by: stranger, scope: .circle(circle))
+        await store.send(.mesh(.recordReceived(early.bytes, from: stranger.identity)))
+        let (_, roster) = try rosterRecord(owner, circle, [owner, ada, bea], nonce: nonce)
+        await store.send(.mesh(.recordReceived(roster.bytes, from: owner.identity)))
+        await store.finish()
+        #expect(store.state.held.isEmpty)
+        #expect(try await recordStore.record(early.id) == nil)
+    }
+
+    @Test func rosterFromANonOwnerChangesNothing() async throws {
+        let store = makeStore(me: ada, book: try groupBook([owner, ada, bea]), mesh: mesh())
+        let before = store.state.book
+        let (_, forged) = try rosterRecord(bea, circle, [bea, stranger], revision: 9, nonce: nonce)
+        await store.send(.mesh(.recordReceived(forged.bytes, from: bea.identity)))
+        await store.finish()
+        #expect(store.state.book == before)
+        #expect(try await recordStore.record(forged.id) == nil)
+    }
+
+    // MARK: - Nudges and pulls
+
+    @Test func twoNudgesForOneScopeWithin300msCauseOnePull() async throws {
+        let store = makeStore(me: ada, book: try groupBook([owner, ada, bea]), mesh: mesh())
+        let first = RecordID(unchecked: Data(repeating: 1, count: 32))
+        let second = RecordID(unchecked: Data(repeating: 2, count: 32))
+        await store.send(.mesh(.nudged(scope: .circle(circle), record: first, kind: .post, from: bea.identity)))
+        await clock.advance(by: .milliseconds(100))
+        await store.send(.mesh(.nudged(scope: .circle(circle), record: second, kind: .post, from: bea.identity)))
+        await clock.advance(by: .milliseconds(200))
+        await store.finish()
+        #expect(log.pulls.value.count == 1)
+        #expect(log.pulls.value.first?.from == bea.identity)
+    }
+
+    @Test func nudgeFromSomeoneOutsideTheCircleCausesNoPull() async throws {
+        let store = makeStore(me: ada, book: try groupBook([owner, ada, bea]), mesh: mesh())
+        await store.send(.mesh(.nudged(scope: .circle(circle), record: RecordID(unchecked: Data(repeating: 1, count: 32)),
+                                       kind: .post, from: stranger.identity)))
+        await clock.advance(by: .seconds(1))
+        await store.finish()
+        #expect(log.pulls.value.isEmpty)
+    }
+
+    @Test func aFailedPullRetriesAt1sAnd3sThenAsksAnotherMember() async throws {
+        struct Down: Error {}
+        let unreachable = bea.identity
+        let store = makeStore(me: ada, book: try groupBook([owner, ada, bea]),
+                              mesh: mesh(reply: { from in if from == unreachable { throw Down() }; return .empty }))
+        await store.send(.pullScope(.circle(circle), from: bea.identity))
+        let firstAttempt = await waitUntil { log.pulls.value.count == 1 }
+        #expect(firstAttempt)
+        await clock.advance(by: .milliseconds(999))
+        #expect(log.pulls.value.count == 1)
+        await clock.advance(by: .milliseconds(1))
+        let secondAttempt = await waitUntil { log.pulls.value.count == 2 }
+        #expect(secondAttempt)
+        await clock.advance(by: .milliseconds(2999))
+        #expect(log.pulls.value.count == 2)
+        await clock.advance(by: .milliseconds(1))
+        await store.finish()
+        #expect(log.pulls.value.map(\.from) == [bea.identity, bea.identity, bea.identity, owner.identity])
+    }
+
+    // MARK: - Serving
+
+    @Test func responderServesOnlyThoseAllowedToRead() async throws {
+        let (_, roster) = try rosterRecord(owner, circle, [owner, ada, bea], nonce: nonce)
+        let circlePost = try envelope(SyncTestBody(text: "members only"), by: bea, scope: .circle(circle))
+        let publicPost = try envelope(SyncTestBody(text: "everyone"), by: ada, scope: .publicLog(ada.identity))
+        for record in [roster, circlePost, publicPost] { _ = try await recordStore.append(record, 1) }
+
+        let store = makeStore(me: ada, mesh: mesh())
+        await store.send(.start)
+        await store.receive(\.bookLoaded)
+        let served = await waitUntil { log.responder.value != nil }
+        #expect(served)
+        let respond = try #require(log.responder.value)
+
+        let circleRequest = SyncRequest(scope: .circle(circle), have: [], since: 0)
+        #expect(await respond(circleRequest, stranger.identity) == .empty)
+        #expect(await respond(circleRequest, nil) == .empty)
+        #expect(Set(await respond(circleRequest, bea.identity).records) == [roster.bytes, circlePost.bytes])
+        // The have-set is honoured.
+        #expect(await respond(SyncRequest(scope: .circle(circle), have: [roster.id], since: 0), bea.identity).records
+                == [circlePost.bytes])
+
+        let publicRequest = SyncRequest(scope: .publicLog(ada.identity), have: [], since: 0)
+        #expect(await respond(publicRequest, nil).records == [publicPost.bytes])
+        await store.finish()
+    }
+}
+
+/// Polls a condition, yielding between checks.
+@MainActor
+func waitUntil(timeout: Duration = .seconds(2), _ condition: () -> Bool) async -> Bool {
+    let clock = ContinuousClock()
+    let deadline = clock.now.advanced(by: timeout)
+    while clock.now < deadline {
+        if condition() { return true }
+        await Task.yield()
+        try? await Task.sleep(for: .milliseconds(2))
+    }
+    return condition()
+}

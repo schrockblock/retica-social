@@ -1,19 +1,25 @@
 import Foundation
+import Combine
 import ComposableArchitecture
 import SocialFeatures
 import SocialKernel
+import SocialMesh
 import SocialStore
 
-/// The live composition: resolves the shared identity, opens the database and builds the store.
-/// A store is built only for a ready identity; every other outcome is a plain explanatory screen.
+/// The live composition: resolves the shared identity, opens the database, builds the mesh and the
+/// store. A store is built only for a ready identity; every other outcome is a plain explanatory
+/// screen.
+@MainActor
 enum AppRuntime {
     enum Launch {
-        case ready(StoreOf<AppFeature>)
+        /// `mesh` is nil under the test host (no network there).
+        case ready(StoreOf<AppFeature>, mesh: MeshHost?)
         case problem(title: String, message: String)
     }
 
     /// Under a test host (`LaunchIdentity.isTestHost`) the keychain, anchor and database are all
-    /// in memory, so tests never read or write the real shared identity.
+    /// in memory and there is no mesh, so tests never read or write the real shared identity or
+    /// touch the network.
     static func build(isTestHost: Bool = LaunchIdentity.isTestHost) -> Launch {
         let opened = Result { try openDatabase(atPath: isTestHost ? "" : databasePath()) }
         guard case let .success(db) = opened else {
@@ -33,13 +39,21 @@ enum AppRuntime {
         switch outcome {
         case let .ready(signer):
             let recordStore = RecordStore.live(db: db)
-            let store = Store(initialState: AppFeature.State(me: signer.identity)) {
+            let mesh = isTestHost ? nil : MeshHost(signer: signer)
+            let store = Store(initialState: AppFeature.State(me: signer.identity, myPublicKey: signer.publicKey)) {
                 AppFeature()
             } withDependencies: {
                 $0.signer = signer
                 $0.recordStore = recordStore
+                if let mesh {
+                    $0.meshClient = mesh.client
+                    $0.peerKeys = mesh.peerKeys
+                } else {
+                    $0.meshClient = .silent
+                }
             }
-            return .ready(store)
+            mesh?.attach(store)
+            return .ready(store, mesh: mesh)
         case .missing:
             return .problem(
                 title: "Your Reticulum identity is missing",
@@ -64,5 +78,203 @@ enum AppRuntime {
         let directory = base.appendingPathComponent("ReticaSocial", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         return directory.appendingPathComponent("social.sqlite").path
+    }
+}
+
+extension MeshClient {
+    /// Does nothing and reaches no one: the test host's client.
+    static let silent = MeshClient(
+        deliver: { _, _ in },
+        pull: { _, _ in throw MeshRuntimeError.stopped },
+        serve: { _ in },
+        incoming: { .finished },
+        isOnline: { false },
+        hasPath: { _ in false },
+        requestPath: { _ in },
+        announce: { _ in },
+        injectPushed: { _ in },
+        hubRequest: { _, _, _ in throw MeshRuntimeError.stopped },
+        shutdown: {}
+    )
+}
+
+/// Owns the live `MeshRuntime` for the app's lifetime and gives the store a `MeshClient` that
+/// survives the runtime being rebuilt (when the relay list changes).
+///
+/// - Scene phase: `setActive(true)` starts the runtime, `setActive(false)` stops it (the hub sees
+///   the socket close and pushes from then on).
+/// - `incoming()` is one stream for the app's lifetime, fed from whichever runtime is current.
+/// - The serve responder and the announced name are re-applied to a rebuilt runtime.
+/// - `keyFor` reads a lock-guarded snapshot of the public keys the app learned (record authors,
+///   scanned codes), so a nudge from someone who has not announced yet still verifies.
+@MainActor
+final class MeshHost {
+    /// The shared identity: signing and transport share one keypair.
+    let signer: Signer
+    private(set) var runtime: MeshRuntime
+    private var isActive = false
+    private var displayName: String?
+    private var responder: MeshRuntime.Responder?
+    private var forwarding: Task<Void, Never>?
+    private var statusPolling: Task<Void, Never>?
+    private var relayWatch: AnyCancellable?
+    private weak var store: StoreOf<AppFeature>?
+    private var relays: [MeshRelay]
+
+    nonisolated let keys = LockIsolated<[IdentityHash: Data]>([:])
+    nonisolated let events = EventBroadcast()
+
+    @Shared(.relays) private var sharedRelays: [MeshRelay]
+
+    init(signer: Signer) {
+        self.signer = signer
+        relays = []
+        runtime = MeshRuntime(identity: signer.wrappedIdentity, relays: [])
+        relays = sharedRelays
+        runtime = makeRuntime()
+        forward(from: runtime)
+        relayWatch = $sharedRelays.publisher
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] relays in
+                MainActor.assumeIsolated { self?.relaysChanged(relays) }
+            }
+    }
+
+    /// The store the connection status line is reported to.
+    func attach(_ store: StoreOf<AppFeature>) {
+        self.store = store
+        statusPolling?.cancel()
+        statusPolling = Task { [weak self] in
+            var last: Bool?
+            while !Task.isCancelled {
+                guard let self else { return }
+                let online = self.runtime.isOnline
+                if online != last {
+                    last = online
+                    self.store?.send(.connectionChanged(online))
+                }
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+    }
+
+    /// Foreground: start (dial, register, announce). Background: stop (close the sockets).
+    func setActive(_ active: Bool) {
+        guard active != isActive else { return }
+        isActive = active
+        if active { runtime.start() } else { runtime.stop() }
+    }
+
+    private func makeRuntime() -> MeshRuntime {
+        let keys = self.keys
+        let runtime = MeshRuntime(
+            identity: signer.wrappedIdentity,
+            relays: relays.filter(\.enabled),
+            displayName: displayName,
+            keyFor: { keys.value[$0] })
+        if let responder { runtime.serve(responder) }
+        return runtime
+    }
+
+    private func forward(from runtime: MeshRuntime) {
+        forwarding?.cancel()
+        let events = self.events
+        let stream = runtime.events()
+        forwarding = Task {
+            for await event in stream {
+                if Task.isCancelled { return }
+                events.emit(event)
+            }
+        }
+    }
+
+    /// A new relay list: stop the old runtime, build one on the enabled relays, and carry over the
+    /// responder, the name and the foreground state.
+    private func relaysChanged(_ new: [MeshRelay]) {
+        guard new != relays else { return }
+        relays = new
+        runtime.stop()
+        runtime = makeRuntime()
+        forward(from: runtime)
+        if isActive { runtime.start() }
+    }
+
+    var peerKeys: PeerKeys {
+        let keys = self.keys
+        return PeerKeys(learn: { learned in
+            keys.withValue { $0.merge(learned) { _, new in new } }
+        })
+    }
+
+    var client: MeshClient {
+        MeshClient(
+            deliver: { [weak self] record, recipients in await self?.runtime.deliver(record, to: recipients) },
+            pull: { [weak self] request, peer in
+                guard let runtime = await self?.runtime else { throw MeshRuntimeError.stopped }
+                return try await runtime.pull(request, from: peer)
+            },
+            serve: { [weak self] responder in
+                await self?.install(responder)
+            },
+            incoming: { [events] in events.subscribe() },
+            isOnline: { [weak self] in await self?.runtime.isOnline ?? false },
+            hasPath: { [weak self] peer in await self?.runtime.hasPath(to: peer) ?? false },
+            requestPath: { [weak self] peer in await self?.runtime.requestPath(to: peer) },
+            announce: { [weak self] name in await self?.announce(name) },
+            injectPushed: { [weak self] packets in await self?.runtime.injectPushed(packets) },
+            hubRequest: { [weak self] destination, path, data in
+                guard let runtime = await self?.runtime else { throw MeshRuntimeError.stopped }
+                return try await runtime.hubRequest(destination: destination, path: path, data: data)
+            },
+            shutdown: { [weak self] in await self?.runtime.shutdown() }
+        )
+    }
+
+    private func install(_ responder: @escaping MeshRuntime.Responder) {
+        self.responder = responder
+        runtime.serve(responder)
+    }
+
+    private func announce(_ name: String?) {
+        displayName = name
+        runtime.announce(name)
+    }
+}
+
+/// One stream of mesh events per subscriber, for the app's lifetime. Events emitted while nobody
+/// listens are kept (bounded) for the first subscriber.
+final class EventBroadcast: Sendable {
+    private struct State {
+        var subscribers: [UUID: AsyncStream<MeshEvent>.Continuation] = [:]
+        var backlog: [MeshEvent] = []
+    }
+    private let state = LockIsolated(State())
+    private static let backlogLimit = 256
+
+    func subscribe() -> AsyncStream<MeshEvent> {
+        let (stream, continuation) = AsyncStream<MeshEvent>.makeStream()
+        let id = UUID()
+        let state = self.state
+        continuation.onTermination = { _ in
+            state.withValue { _ = $0.subscribers.removeValue(forKey: id) }
+        }
+        state.withValue {
+            for event in $0.backlog { continuation.yield(event) }
+            $0.backlog = []
+            $0.subscribers[id] = continuation
+        }
+        return stream
+    }
+
+    func emit(_ event: MeshEvent) {
+        state.withValue {
+            if $0.subscribers.isEmpty {
+                $0.backlog.append(event)
+                if $0.backlog.count > Self.backlogLimit { $0.backlog.removeFirst($0.backlog.count - Self.backlogLimit) }
+            } else {
+                for continuation in $0.subscribers.values { continuation.yield(event) }
+            }
+        }
     }
 }

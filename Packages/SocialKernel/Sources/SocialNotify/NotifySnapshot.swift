@@ -1,0 +1,110 @@
+import Foundation
+
+/// What the notification service extension knows about "me" without opening the app's database:
+/// who I am, my friends, the people I blocked, display names, the circles I hold, my recent posts
+/// and the public keys that verify nudges. The app writes it to the app group whenever any of
+/// these change; the extension only reads it. Adapted from Nbhd's `NotifySnapshot`.
+///
+/// Identities, post ids and circle ids are raw bytes in the arrays (`Data`, base64 in JSON) and
+/// lowercase hex in dictionary keys. JSON keys are FROZEN once shipped; bump `currentVersion` on
+/// any incompatible change (a snapshot of another version loads as nil, which gives "New activity").
+public struct NotifySnapshot: Codable, Equatable, Sendable {
+    public static let currentVersion = 1
+
+    /// Mirrors SocialKernel's `CircleKind` raw values (SocialNotify cannot import SocialKernel).
+    public enum CircleKind: String, Codable, Sendable, CaseIterable {
+        case friends
+        case group
+        case personal
+    }
+
+    /// One circle I hold a roster for.
+    public struct CircleInfo: Codable, Equatable, Sendable {
+        public var name: String
+        public var kind: CircleKind
+        /// 16-byte identity hashes, owner included (the roster's `members`).
+        public var members: [Data]
+
+        public init(name: String, kind: CircleKind, members: [Data]) {
+            self.name = name
+            self.kind = kind
+            self.members = members
+        }
+    }
+
+    public var version: Int
+    /// My 16-byte identity hash.
+    public var me: Data
+    /// Mutual friends' 16-byte identity hashes (`FriendBook.friends`).
+    public var friends: [Data]
+    /// Blocked people's 16-byte identity hashes.
+    public var blocked: [Data]
+    /// Lowercase identity hex to display name (newest profile).
+    public var names: [String: String]
+    /// Lowercase circle hex to the circle (newest roster, dissolved circles left out).
+    public var circles: [String: CircleInfo]
+    /// My recent posts' 32-byte record ids, for "commented on your post".
+    public var myPosts: [Data]
+    /// Lowercase identity hex to the 64-byte public key, so the extension can verify nudges.
+    public var keys: [String: Data]
+
+    public init(me: Data, friends: [Data] = [], blocked: [Data] = [], names: [String: String] = [:],
+                circles: [String: CircleInfo] = [:], myPosts: [Data] = [], keys: [String: Data] = [:]) {
+        self.version = Self.currentVersion
+        self.me = me
+        self.friends = friends
+        self.blocked = blocked
+        self.names = names
+        self.circles = circles
+        self.myPosts = myPosts
+        self.keys = keys
+    }
+}
+
+/// The snapshot file in the app-group container, shared by the app (writer) and the extension
+/// (reader). Copied from Nbhd's `NotifySnapshotStore`, with the directory injectable.
+public struct NotifySnapshotStore: Sendable {
+    public static let fileName = "notify-snapshot.json"
+
+    public let url: URL
+
+    /// `directory/notify-snapshot.json`.
+    public init(directory: URL) {
+        url = directory.appending(path: Self.fileName)
+    }
+
+    /// The store in the `SocialConfig.appGroupID` container; nil when the process lacks the
+    /// app-group entitlement.
+    public static func appGroup() -> NotifySnapshotStore? {
+        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: SocialConfig.appGroupID)
+            .map { NotifySnapshotStore(directory: $0) }
+    }
+
+    /// Nil when the file is missing, unreadable, corrupt, or written by another snapshot version.
+    public func load() -> NotifySnapshot? {
+        guard let data = try? Data(contentsOf: url),
+              let snapshot = try? JSONDecoder().decode(NotifySnapshot.self, from: data),
+              snapshot.version == NotifySnapshot.currentVersion
+        else { return nil }
+        return snapshot
+    }
+
+    /// Writes `snapshot` atomically (a temporary file renamed over the old one, so a reader sees the
+    /// old file or the new one, never a torn one) unless the file already holds exactly these
+    /// bytes. Returns whether it wrote. On iOS the file stays readable after first unlock so the
+    /// extension can judge pushes while the phone is locked.
+    @discardableResult
+    public func save(_ snapshot: NotifySnapshot) throws -> Bool {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = try encoder.encode(snapshot)
+        if let existing = try? Data(contentsOf: url), existing == data { return false }
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        #if os(iOS)
+        try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        #else
+        try data.write(to: url, options: [.atomic])
+        #endif
+        return true
+    }
+}

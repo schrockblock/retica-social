@@ -1,0 +1,192 @@
+import SwiftUI
+import ComposableArchitecture
+import SocialFeatures
+import SocialKernel
+
+/// One person's profile: avatar, name, ID, bio, the friendship button, their friends list when I
+/// can read it, and their posts I may see. Pushed onto (or presented by) the presenter's
+/// navigation stack. `extra` goes under the button (the Me tab puts its settings rows there).
+public struct ProfileView<Extra: View>: View {
+    @Bindable var store: StoreOf<ProfileFeature>
+    let extra: Extra
+
+    public init(store: StoreOf<ProfileFeature>, @ViewBuilder extra: () -> Extra) {
+        self.store = store
+        self.extra = extra()
+    }
+
+    public var body: some View {
+        List {
+            header
+            primaryButton
+            extra
+            if let bio = store.profile?.bio, !bio.isEmpty {
+                Section("About") {
+                    Text(bio)
+                        .accessibilityIdentifier("profile.bio")
+                }
+            }
+            friendsSection
+            timeline
+        }
+        .navigationTitle(store.displayName)
+        .confirmationDialog($store.scope(state: \.confirmation, action: \.confirmation))
+        .sheet(isPresented: $store.isEditing) {
+            NavigationStack {
+                editForm
+            }
+        }
+    }
+
+    private var header: some View {
+        Section {
+            VStack(spacing: 10) {
+                PersonAvatar(name: store.displayName, person: store.person, size: 88)
+                Text(store.displayName)
+                    .font(.title2.weight(.semibold))
+                    .accessibilityIdentifier("profile.name")
+                if store.profile == nil {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text(store.isMe ? "You haven't set a name yet." : "Waiting for their profile…")
+                    }
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("profile.waiting")
+                }
+                Text(store.person.hex)
+                    .font(.system(.caption2, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .multilineTextAlignment(.center)
+                    .accessibilityIdentifier("profile.identity")
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 8)
+        }
+    }
+
+    @ViewBuilder
+    private var primaryButton: some View {
+        Section {
+            switch store.primaryButton {
+            case .editProfile:
+                fullWidthButton("Edit profile", systemImage: "pencil") { store.send(.editTapped) }
+                    .accessibilityIdentifier("profile.edit")
+            case .addFriend:
+                fullWidthButton("Add Friend", systemImage: "person.badge.plus") { store.send(.addFriendTapped) }
+                    .accessibilityIdentifier("profile.addFriend")
+            case .requested:
+                Label("Requested", systemImage: "clock")
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityIdentifier("profile.requested")
+            case .accept:
+                fullWidthButton("Accept friend request", systemImage: "person.badge.plus") {
+                    store.send(.acceptTapped)
+                }
+                .accessibilityIdentifier("profile.accept")
+            case .friends:
+                HStack {
+                    Label("Friends", systemImage: "person.2.fill")
+                    Spacer()
+                    Button("Unfriend", role: .destructive) { store.send(.unfriendTapped) }
+                        .buttonStyle(.borderless)
+                        .accessibilityIdentifier("profile.unfriend")
+                }
+                .accessibilityIdentifier("profile.friends")
+            }
+        }
+    }
+
+    private func fullWidthButton(_ title: String, systemImage: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: systemImage)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+        }
+    }
+
+    @ViewBuilder
+    private var friendsSection: some View {
+        if let friends = store.friends {
+            Section(store.isMe ? "My friends" : "Friends") {
+                if friends.isEmpty {
+                    Text("No friends yet.")
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(friends, id: \.self) { person in
+                        PersonRow(name: store.people.name(of: person), person: person) {
+                            store.send(.friendTapped(person))
+                        }
+                    }
+                }
+            }
+        } else if !store.isMe {
+            Section("Friends") {
+                Text("Their friends list is visible once you're friends.")
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    /// Their posts I may see, newest first, as the feed's cards.
+    private var timeline: some View {
+        Section(store.isMe ? "My posts" : "Posts") {
+            if store.timeline.isEmpty {
+                Text(store.isMe ? "Your posts will appear here." : "No posts you can see yet.")
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("profile.timeline.empty")
+            } else {
+                ForEach(store.timeline) { item in
+                    PostCardView(
+                        item: item,
+                        authorName: store.people.name(of: item.author),
+                        audienceLabel: AudienceBadge.label(for: item.scope, author: item.author, circleNames: [:]),
+                        onAuthorTap: {})
+                    // The card is its own box: no list cell around it.
+                    .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                }
+            }
+        }
+        .accessibilityIdentifier("profile.timeline")
+    }
+
+    private var editForm: some View {
+        Form {
+            Section {
+                TextField("Name", text: $store.draftName)
+                    .accessibilityIdentifier("profile.edit.name")
+            } header: {
+                Text("Name")
+            } footer: {
+                if let error = store.editError {
+                    Text(error).foregroundStyle(.red)
+                }
+            }
+            Section("Bio") {
+                TextField("A few words about you", text: $store.draftBio, axis: .vertical)
+                    .lineLimit(3...8)
+                    .accessibilityIdentifier("profile.edit.bio")
+            }
+        }
+        .navigationTitle("Edit profile")
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                Button("Cancel") { store.send(.editCancelled) }
+            }
+            ToolbarItem(placement: .confirmationAction) {
+                Button("Save") { store.send(.saveTapped) }
+                    .accessibilityIdentifier("profile.edit.save")
+            }
+        }
+    }
+}
+
+extension ProfileView where Extra == EmptyView {
+    public init(store: StoreOf<ProfileFeature>) {
+        self.init(store: store) { EmptyView() }
+    }
+}

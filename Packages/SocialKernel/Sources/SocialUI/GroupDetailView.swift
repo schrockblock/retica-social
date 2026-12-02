@@ -1,0 +1,88 @@
+import SwiftUI
+import ComposableArchitecture
+import SocialKernel
+import SocialFeatures
+
+/// A group's page: a header with the name, member count and a Members button, a composer fixed to
+/// the group, then the group's posts newest first as cards.
+///
+/// Push navigation: shown inside the parent's `NavigationStack`; the open post and the member list
+/// are pushed with `navigationDestination(item:)`.
+public struct GroupDetailView: View {
+    @Bindable var store: StoreOf<GroupDetailFeature>
+
+    public init(store: StoreOf<GroupDetailFeature>) {
+        self.store = store
+    }
+
+    public static let emptyTitle = "No posts yet"
+
+    public var body: some View {
+        ScrollView {
+            LazyVStack(spacing: 10) {
+                header
+                ComposerView(store: store.scope(state: \.composer, action: \.composer),
+                             prompt: store.prompt, myName: store.people.name(of: store.me))
+                if store.items.isEmpty {
+                    VStack(spacing: 6) {
+                        Text(Self.emptyTitle).font(.headline)
+                        Text("Posts here reach everyone in \(store.circle.name), and nobody else.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .multilineTextAlignment(.center)
+                    .padding(.vertical, 32)
+                    .frame(maxWidth: .infinity)
+                    .accessibilityIdentifier("group.empty")
+                } else {
+                    ForEach(store.items) { item in
+                        PostCardView(
+                            item: item,
+                            authorName: store.people.name(of: item.author),
+                            audienceLabel: store.circle.name,
+                            onAuthorTap: { store.send(.authorTapped(item.author)) },
+                            onOpen: { store.send(.postTapped(item.id)) })
+                    }
+                }
+            }
+            .padding(10)
+        }
+        .background(FeedStyle.page)
+        .navigationTitle(store.circle.name)
+        .navigationDestination(item: $store.scope(state: \.post, action: \.post)) { postStore in
+            PostDetailView(store: postStore)
+        }
+        .navigationDestination(item: $store.scope(state: \.members, action: \.members)) { membersStore in
+            GroupMembersView(store: membersStore)
+        }
+        .accessibilityIdentifier("group")
+    }
+
+    private var header: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(store.circle.name)
+                    .font(.title2.weight(.bold))
+                    .accessibilityIdentifier("group.name")
+                Text(store.memberCountText)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("group.memberCount")
+            }
+            Spacer()
+            Button {
+                store.send(.membersTapped)
+            } label: {
+                Label("Members", systemImage: "person.3")
+                    .font(.subheadline.weight(.semibold))
+            }
+            .buttonStyle(.bordered)
+            .tint(FeedStyle.accent)
+            .accessibilityIdentifier("group.members")
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.background, in: .rect(cornerRadius: FeedStyle.cardCorner))
+        .overlay(RoundedRectangle(cornerRadius: FeedStyle.cardCorner).stroke(Color.gray.opacity(0.25)))
+    }
+}

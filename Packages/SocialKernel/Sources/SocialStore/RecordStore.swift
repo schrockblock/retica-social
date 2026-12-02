@@ -17,6 +17,21 @@ public struct RecordStore: Sendable {
     /// Every record of these kinds, `issuedAt` ascending (ties by id). No kinds, no records.
     public var all: @Sendable (_ kinds: [RecordKind]) async throws -> [RecordEnvelope]
     public var isEmpty: @Sendable () async throws -> Bool
+    /// Every record of these kinds with the moment this device stored it (milliseconds since
+    /// 1970), `issuedAt` ascending (ties by id). No kinds, no records. For the launch load.
+    public var allReceived: @Sendable (_ kinds: [RecordKind]) async throws -> [StoredRecord]
+}
+
+/// A stored record and when this device received it.
+public struct StoredRecord: Equatable, Sendable {
+    public var envelope: RecordEnvelope
+    /// Milliseconds since 1970.
+    public var receivedAt: UInt64
+
+    public init(_ envelope: RecordEnvelope, receivedAt: UInt64) {
+        self.envelope = envelope
+        self.receivedAt = receivedAt
+    }
 }
 
 extension RecordStore {
@@ -76,6 +91,24 @@ extension RecordStore {
                     try #sql("SELECT EXISTS(SELECT 1 FROM records)", as: Bool.self).fetchOne(handle)
                 }
                 return any != true
+            },
+            allReceived: { kinds in
+                let rows = try await db.read { handle in
+                    var rows: [(Data, Int64)] = []
+                    for kind in Set(kinds) {
+                        rows += try #sql("""
+                            SELECT bytes, receivedAt FROM records WHERE kind = \(bind: kind.rawValue)
+                            """, as: (Data, Int64).self).fetchAll(handle)
+                    }
+                    return rows
+                }
+                return rows
+                    .compactMap { bytes, receivedAt in
+                        RecordEnvelope(storedBytes: bytes).map {
+                            StoredRecord($0, receivedAt: UInt64(bitPattern: receivedAt))
+                        }
+                    }
+                    .sorted { ($0.envelope.issuedAt, $0.envelope.id) < ($1.envelope.issuedAt, $1.envelope.id) }
             }
         )
     }

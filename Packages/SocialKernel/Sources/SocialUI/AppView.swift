@@ -12,16 +12,22 @@ public struct AppView: View {
 
     public var body: some View {
         TabView(selection: $store.tab.sending(\.tabSelected)) {
-            placeholder("Feed", message: "Posts from your friends and groups will appear here.")
-                .tabItem { Label("Feed", systemImage: "newspaper") }
-                .tag(AppFeature.Tab.feed)
-            placeholder("Friends", message: "Your friends and friend requests will appear here.")
+            NavigationStack {
+                FeedView(store: store.scope(state: \.feed, action: \.feed))
+            }
+            .tabItem { Label("Feed", systemImage: "newspaper") }
+            .tag(AppFeature.Tab.feed)
+
+            FriendsView(store: store.scope(state: \.friends, action: \.friends))
                 .tabItem { Label("Friends", systemImage: "person.2") }
+                .badge(store.friends.visibleIncoming.count)
                 .tag(AppFeature.Tab.friends)
+
             placeholder("Groups", message: "Groups you belong to will appear here.")
                 .tabItem { Label("Groups", systemImage: "person.3") }
                 .tag(AppFeature.Tab.groups)
-            MeView(displayName: store.displayName, me: store.me)
+
+            MeView(store: store)
                 .tabItem { Label("Me", systemImage: "person.crop.circle") }
                 .tag(AppFeature.Tab.me)
         }
@@ -29,6 +35,10 @@ public struct AppView: View {
         .sheet(item: $store.scope(state: \.onboarding, action: \.onboarding)) { onboardingStore in
             OnboardingView(store: onboardingStore)
                 .interactiveDismissDisabled()
+        }
+        .sheet(item: $store.scope(state: \.profile, action: \.profile)) { profileStore in
+            PresentedProfile(root: profileStore,
+                             path: $store.scope(state: \.profilePath, action: \.profilePath))
         }
     }
 
@@ -40,26 +50,24 @@ public struct AppView: View {
     }
 }
 
-struct MeView: View {
-    let displayName: String?
-    let me: IdentityHash
+/// A profile opened from the feed, a post or the Me tab, in its own stack so a person tapped in
+/// it opens on top.
+struct PresentedProfile: View {
+    let root: StoreOf<ProfileFeature>
+    @Binding var path: Store<StackState<ProfileFeature.State>, StackAction<ProfileFeature.State, ProfileFeature.Action>>
+    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        NavigationStack {
-            List {
-                Section("Name") {
-                    Text(displayName ?? "Not set")
-                        .font(.title2)
-                        .accessibilityIdentifier("me.displayName")
+        NavigationStack(path: $path) {
+            ProfileView(store: root)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Done") { dismiss() }
+                            .accessibilityIdentifier("profile.done")
+                    }
                 }
-                Section("Identity") {
-                    Text(me.hex)
-                        .font(.system(.footnote, design: .monospaced))
-                        .textSelection(.enabled)
-                        .accessibilityIdentifier("me.identityHash")
-                }
-            }
-            .navigationTitle("Me")
+        } destination: { profileStore in
+            ProfileView(store: profileStore)
         }
     }
 }

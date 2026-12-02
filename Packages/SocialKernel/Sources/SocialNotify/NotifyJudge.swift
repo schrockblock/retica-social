@@ -1,0 +1,220 @@
+import Foundation
+import CryptoKit
+import ReTiCAPushCore
+
+/// What the extension does with one decoded packet.
+public enum NotifyDecision: Equatable, Sendable {
+    case banner(title: String, body: String)
+    case silent
+}
+
+/// The receiver-side judge: the ONLY thing that turns a pushed packet into a banner. Pure.
+///
+/// Reads the record fields (kind, scope, author, body) itself, from the inline record's JSON or
+/// the nudge's fields, because SocialNotify cannot import SocialKernel. The shapes it reads mirror
+/// SocialKernel's `SignedRecord`, `Scope.wire`, `RecordKind`, `PostBody`, `CommentBody`,
+/// `FriendRequestBody`, `FriendAcceptBody` and `FriendsCircle.id(of:)`.
+///
+/// Banners:
+/// - post in the sender's Friends circle or the sender's public log, from a friend: "<Name> posted";
+/// - post in a group circle both of us are members of: "<Name> posted in <Circle>";
+/// - post in a personal circle I am in, from a friend or a co-member: "<Name> posted";
+/// - post in a circle the snapshot does not know yet, from a friend: "<Name> posted";
+/// - comment on one of my posts, from a friend or a co-member: "<Name> commented on your post";
+/// - friend request to me from anyone not blocked: "<Name> sent you a friend request";
+/// - friend accept to me from anyone not blocked: "<Name> accepted your friend request".
+/// The body is the post or comment text (inline only, cut to `bodyLimit`), else empty.
+/// Everything else is silent. No snapshot: "New activity" with no content, for anything that decoded.
+public enum NotifyJudge {
+    public static let bodyLimit = 140
+    public static let fallback = NotifyDecision.banner(title: "New activity", body: "")
+
+    public static func decide(_ packet: SyncPacket, snapshot: NotifySnapshot?) -> NotifyDecision {
+        guard let snapshot else { return fallback }
+        guard let item = PacketItem(packet) else { return .silent }
+        let me = snapshot.me
+        let sender = item.sender
+        guard sender != me, !snapshot.blocked.contains(sender) else { return .silent }
+        let isFriend = snapshot.friends.contains(sender)
+        let name = snapshot.names[sender.pushHex] ?? String(sender.pushHex.prefix(8))
+
+        /// The circle the record is in, if the snapshot holds it.
+        var circle: NotifySnapshot.CircleInfo? {
+            guard case let .circle(id) = item.scope else { return nil }
+            return snapshot.circles[id.pushHex]
+        }
+        /// Friend, or a fellow member of the circle the record is in.
+        var allowed: Bool {
+            guard !isFriend else { return true }
+            guard let circle else { return false }
+            return circle.members.contains(me) && circle.members.contains(sender)
+        }
+
+        switch item.kind {
+        case "post":
+            let body: String
+            if let fields = item.body {
+                guard let text = fields["text"]?.string else { return .silent }
+                body = excerpt(text)
+            } else {
+                body = ""
+            }
+            switch item.scope {
+            case let .publicLog(owner):
+                guard owner == sender, isFriend else { return .silent }
+                return .banner(title: "\(name) posted", body: body)
+            case let .circle(id):
+                if id == friendsCircleID(of: sender) {
+                    guard isFriend else { return .silent }
+                    return .banner(title: "\(name) posted", body: body)
+                }
+                guard let circle else {
+                    guard isFriend else { return .silent }
+                    return .banner(title: "\(name) posted", body: body)
+                }
+                guard circle.members.contains(me) else { return .silent }
+                switch circle.kind {
+                case .group:
+                    guard circle.members.contains(sender) else { return .silent }
+                    return .banner(title: "\(name) posted in \(circle.name)", body: body)
+                case .personal:
+                    guard allowed else { return .silent }
+                    return .banner(title: "\(name) posted", body: body)
+                case .friends:
+                    // Someone else's Friends circle: only its owner posts there.
+                    return .silent
+                }
+            case .direct:
+                return .silent
+            }
+
+        case "comment":
+            let body: String
+            var onMyPost = isOnlyMine(item.scope, me: me)
+            if let fields = item.body {
+                guard let postHex = fields["post"]?.string, let post = Data(pushHex: postHex),
+                      post.count == 32, postHex == post.pushHex,
+                      let text = fields["text"]?.string
+                else { return .silent }
+                onMyPost = onMyPost || snapshot.myPosts.contains(post)
+                body = excerpt(text)
+            } else {
+                body = ""
+            }
+            guard onMyPost, allowed else { return .silent }
+            return .banner(title: "\(name) commented on your post", body: body)
+
+        case "friendRequest", "friendAccept":
+            guard case let .direct(low, high) = item.scope,
+                  Set([low, high]) == Set([sender, me])
+            else { return .silent }
+            if let fields = item.body {
+                guard fields["to"]?.string == me.pushHex else { return .silent }
+            }
+            return item.kind == "friendRequest"
+                ? .banner(title: "\(name) sent you a friend request", body: "")
+                : .banner(title: "\(name) accepted your friend request", body: "")
+
+        default:
+            // reaction, roster, retract, leave, unfriend, profile, and any kind added later.
+            return .silent
+        }
+    }
+
+    /// `text` cut to `bodyLimit` characters, the last of them an ellipsis, when longer.
+    public static func excerpt(_ text: String) -> String {
+        guard text.count > bodyLimit else { return text }
+        return String(text.prefix(bodyLimit - 1)) + "…"
+    }
+
+    /// SocialKernel's `FriendsCircle.id(of:)`: the first 16 bytes of `SHA256("friends" ‖ owner)`.
+    static func friendsCircleID(of owner: Data) -> Data {
+        var data = Data("friends".utf8)
+        data.append(owner)
+        return Data(SHA256.hash(data: data).prefix(16))
+    }
+
+    /// Scopes only I write posts to, so any comment in them is on my post.
+    static func isOnlyMine(_ scope: WireScope, me: Data) -> Bool {
+        switch scope {
+        case let .publicLog(owner): return owner == me
+        case let .circle(id): return id == friendsCircleID(of: me)
+        case .direct: return false
+        }
+    }
+}
+
+/// SocialKernel's `Scope`, parsed from its wire form: `p:<hex>`, `c:<hex>`, `d:<low>:<high>`, all
+/// lowercase 32-hex-digit (16-byte) values, the `direct` parties in ascending order.
+enum WireScope: Equatable {
+    case publicLog(Data)
+    case circle(Data)
+    case direct(Data, Data)
+
+    init?(wire: String) {
+        let parts = wire.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+        func hash(_ hex: String) -> Data? {
+            guard let data = Data(pushHex: hex), data.count == 16, data.pushHex == hex else { return nil }
+            return data
+        }
+        switch parts.first {
+        case "p":
+            guard parts.count == 2, let owner = hash(parts[1]) else { return nil }
+            self = .publicLog(owner)
+        case "c":
+            guard parts.count == 2, let id = hash(parts[1]) else { return nil }
+            self = .circle(id)
+        case "d":
+            guard parts.count == 3, let low = hash(parts[1]), let high = hash(parts[2]),
+                  parts[1] < parts[2]
+            else { return nil }
+            self = .direct(low, high)
+        default:
+            return nil
+        }
+    }
+}
+
+/// The fields the judge reads from either packet form. `body` is nil for a nudge.
+struct PacketItem {
+    var sender: Data
+    var kind: String
+    var scope: WireScope
+    var body: [String: PacketJSONValue]?
+
+    /// The inline record's JSON fields, as `SignedRecord` encodes them.
+    private struct RecordFields: Decodable {
+        var author: String
+        var scope: String
+        var kind: String
+        var body: PacketJSONValue
+    }
+
+    init?(_ packet: SyncPacket) {
+        switch packet {
+        case let .inline(recordJSON):
+            guard let record = try? JSONDecoder().decode(RecordFields.self, from: recordJSON),
+                  let author = Data(pushHex: record.author), author.count == 16,
+                  let scope = WireScope(wire: record.scope),
+                  case let .object(fields) = record.body
+            else { return nil }
+            sender = author
+            kind = record.kind
+            self.scope = scope
+            body = fields
+        case let .nudge(scopeWire, _, sender, kind):
+            guard sender.count == 16, let scope = WireScope(wire: scopeWire) else { return nil }
+            self.sender = sender
+            self.kind = kind
+            self.scope = scope
+            body = nil
+        }
+    }
+}
+
+extension PacketJSONValue {
+    var string: String? {
+        guard case let .string(value) = self else { return nil }
+        return value
+    }
+}

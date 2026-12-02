@@ -1,0 +1,206 @@
+import Foundation
+import Testing
+import ComposableArchitecture
+import SocialKernel
+@testable import SocialFeatures
+
+@MainActor
+@Suite struct FeedFeatureTests {
+    let signer = Signer.ephemeral()
+    let ada = Signer.ephemeral()
+    let bob = Signer.ephemeral()
+    var me: IdentityHash { signer.identity }
+    let now = FeedUITestKit.nowMillis
+
+    /// Non-exhaustive: these tests assert what the person sees (the items, the open post) and what
+    /// is handed up, not every intermediate field of the fold's raw material.
+    func makeStore(_ state: FeedFeature.State) -> TestStoreOf<FeedFeature> {
+        let store = TestStore(initialState: state) {
+            FeedFeature()
+        } withDependencies: { [signer] in
+            $0.signer = signer
+            $0.date.now = FeedUITestKit.now
+        }
+        store.exhaustivity = .off(showSkippedAssertions: false)
+        return store
+    }
+
+    /// Ada and Bob are my friends: I can read their Friends circles.
+    func feedState() -> FeedFeature.State {
+        FeedFeature.State(me: me, readable: [FeedUITestKit.friends(ada.identity), FeedUITestKit.friends(bob.identity)])
+    }
+
+    func post(_ text: String, by author: Signer, in scope: SocialKernel.Scope? = nil, issuedAt: UInt64) throws -> RecordEnvelope {
+        try FeedUITestKit.envelope(PostBody(text: text), kind: .post,
+                                   scope: scope ?? FeedUITestKit.friends(author.identity), issuedAt: issuedAt, by: author)
+    }
+
+    func receiveFeedPublish(_ store: TestStoreOf<FeedFeature>) async -> RecordEnvelope? {
+        var published: RecordEnvelope?
+        await store.receive({ action in
+            guard case let .delegate(.publish(envelope)) = action else { return false }
+            published = envelope
+            return true
+        })
+        return published
+    }
+
+    @Test func myNewPostAppearsFirstAtOnceAndIsHandedUp() async throws {
+        let store = makeStore(feedState())
+        let older = try post("Morning", by: ada, issuedAt: now - 60_000)
+        await store.send(.recordsStored([ReceivedRecord(older, receivedAt: now - 60_000)]))
+        #expect(store.state.items.map(\.text) == ["Morning"])
+
+        await store.send(.composer(.binding(.set(\.text, "  Hello friends  "))))
+        await store.send(.composer(.postTapped)) {
+            $0.composer.text = ""
+        }
+        let published = try #require(await receiveFeedPublish(store))
+        #expect(published.scope == FeedUITestKit.friends(me))
+        #expect(store.state.items.map(\.text) == ["Hello friends", "Morning"])
+        #expect(store.state.items.first?.id == published.id)
+        #expect(store.state.items.first?.author == me)
+    }
+
+    @Test func aFutureDatedPostDoesNotSortAboveANewerReceivedOne() async throws {
+        let store = makeStore(feedState())
+        let dayAhead = try post("From the future", by: ada, issuedAt: now + 86_400_000)
+        let newer = try post("Just now", by: bob, issuedAt: now - 1_000)
+        await store.send(.recordsStored([
+            ReceivedRecord(dayAhead, receivedAt: now - 5_000),
+            ReceivedRecord(newer, receivedAt: now - 1_000),
+        ]))
+        #expect(store.state.items.map(\.text) == ["Just now", "From the future"])
+    }
+
+    @Test func recordsArrivingInSeveralBatchesAreMergedAndDeduplicated() async throws {
+        let store = makeStore(feedState())
+        // "One" claims a future time; it was first received before "Two", so it sorts below it.
+        // Seeing it again later must not move it up: the earlier receipt counts.
+        let first = try post("One", by: ada, issuedAt: now + 10_000)
+        let second = try post("Two", by: bob, issuedAt: now - 2_000)
+        await store.send(.recordsStored([ReceivedRecord(first, receivedAt: now - 3_000)]))
+        await store.send(.recordsStored([ReceivedRecord(second, receivedAt: now - 2_000),
+                                         ReceivedRecord(first, receivedAt: now)]))
+        #expect(store.state.items.map(\.text) == ["Two", "One"])
+        #expect(store.state.items.count == 2)
+    }
+
+    @Test func losingAScopeRemovesItsPosts() async throws {
+        let store = makeStore(feedState())
+        let adas = try post("Ada's", by: ada, issuedAt: now - 2_000)
+        let bobs = try post("Bob's", by: bob, issuedAt: now - 1_000)
+        let bobsPublic = try post("Bob in public", by: bob, in: .publicLog(bob.identity), issuedAt: now - 500)
+        await store.send(.recordsStored([
+            ReceivedRecord(adas, receivedAt: now - 2_000),
+            ReceivedRecord(bobs, receivedAt: now - 1_000),
+            ReceivedRecord(bobsPublic, receivedAt: now - 500),
+        ]))
+        #expect(store.state.items.map(\.text) == ["Bob in public", "Bob's", "Ada's"])
+
+        // I am no longer in Bob's Friends circle: his Friends post goes, his public one stays.
+        await store.send(.readableChanged([FeedUITestKit.friends(ada.identity)]))
+        #expect(store.state.items.map(\.text) == ["Bob in public", "Ada's"])
+
+        // And back again.
+        await store.send(.readableChanged([FeedUITestKit.friends(ada.identity), FeedUITestKit.friends(bob.identity)]))
+        #expect(store.state.items.map(\.text) == ["Bob in public", "Bob's", "Ada's"])
+    }
+
+    @Test func losingTheScopeOfTheOpenPostClosesIt() async throws {
+        let store = makeStore(feedState())
+        let bobs = try post("Bob's", by: bob, issuedAt: now - 1_000)
+        await store.send(.recordsStored([ReceivedRecord(bobs, receivedAt: now - 1_000)]))
+        await store.send(.postTapped(bobs.id))
+        #expect(store.state.detail?.item.id == bobs.id)
+        await store.send(.readableChanged([]))
+        #expect(store.state.items.isEmpty)
+        #expect(store.state.detail == nil)
+    }
+
+    @Test func aCommentFromTheOpenPostAppearsUnderItInThePostsScope() async throws {
+        let store = makeStore(feedState())
+        let adas = try post("Ada's", by: ada, issuedAt: now - 1_000)
+        await store.send(.recordsStored([ReceivedRecord(adas, receivedAt: now - 1_000)]))
+        await store.send(.postTapped(adas.id))
+        await store.send(.detail(.presented(.binding(.set(\.commentDraft, "Nice")))))
+        await store.send(.detail(.presented(.commentSubmitted)))
+        let published = try #require(await receiveFeedPublish(store))
+        #expect(published.kind == .comment)
+        #expect(published.scope == adas.scope)
+        #expect(store.state.items[id: adas.id]?.comments.map(\.text) == ["Nice"])
+        #expect(store.state.detail?.item.comments.map(\.text) == ["Nice"])
+    }
+
+    @Test func reactingShowsMyReactionOnTheCard() async throws {
+        let store = makeStore(feedState())
+        let adas = try post("Ada's", by: ada, issuedAt: now - 1_000)
+        await store.send(.recordsStored([ReceivedRecord(adas, receivedAt: now - 1_000)]))
+        await store.send(.postTapped(adas.id))
+        await store.send(.detail(.presented(.reactionTapped("😮"))))
+        let published = try #require(await receiveFeedPublish(store))
+        #expect(published.scope == adas.scope)
+        #expect(store.state.items[id: adas.id]?.myReaction == "😮")
+        #expect(store.state.items[id: adas.id]?.reactions == ["😮": 1])
+    }
+
+    @Test func deletingMyPostPublishesARetractAndRemovesIt() async throws {
+        let store = makeStore(feedState())
+        let adas = try post("Ada's", by: ada, issuedAt: now - 5_000)
+        let mine = try post("Mine", by: signer, in: .publicLog(me), issuedAt: now - 1_000)
+        await store.send(.recordsStored([ReceivedRecord(adas, receivedAt: now - 5_000),
+                                         ReceivedRecord(mine, receivedAt: now - 1_000)]))
+        #expect(store.state.items.map(\.text) == ["Mine", "Ada's"])
+
+        await store.send(.postTapped(mine.id))
+        await store.send(.detail(.presented(.deleteTapped(mine.id))))
+        #expect(store.state.detail?.confirmDelete != nil)
+        await store.send(.detail(.presented(.confirmDelete(.presented(.delete(mine.id))))))
+        let published = try #require(await receiveFeedPublish(store))
+        #expect(published.kind == .retract)
+        #expect(published.scope == .publicLog(me))
+        #expect(published.decode(RetractBody.self)?.body.target == mine.id)
+        #expect(store.state.items.map(\.text) == ["Ada's"])
+        #expect(store.state.detail == nil)
+    }
+
+    @Test func pullToRefreshAsksForACatchUp() async {
+        let store = makeStore(feedState())
+        await store.send(.refreshPulled)
+        await store.receive(\.delegate.catchUp)
+    }
+
+    @Test func tappingAnAuthorOpensTheirProfile() async throws {
+        let store = makeStore(feedState())
+        await store.send(.authorTapped(ada.identity))
+        await store.receive(\.delegate.openProfile, ada.identity)
+
+        let adas = try post("Ada's", by: ada, issuedAt: now - 1_000)
+        await store.send(.recordsStored([ReceivedRecord(adas, receivedAt: now - 1_000)]))
+        await store.send(.postTapped(adas.id))
+        await store.send(.detail(.presented(.authorTapped(bob.identity))))
+        await store.receive(\.delegate.openProfile, bob.identity)
+    }
+
+    @Test func profilesInStoredRecordsNameThePrompt() async throws {
+        let store = makeStore(feedState())
+        #expect(store.state.prompt == "What's on your mind, \(People.shortID(me))?")
+        let profile = try FeedUITestKit.envelope(ProfileBody(displayName: "Grace"), kind: .profile,
+                                                 scope: .publicLog(me), issuedAt: now, by: signer)
+        await store.send(.recordsStored([ReceivedRecord(profile, receivedAt: now)]))
+        #expect(store.state.prompt == "What's on your mind, Grace?")
+    }
+
+    @Test func groupsReachTheComposerAndTheBadges() async throws {
+        let group = Circle(id: CircleID(unchecked: Data(repeating: 8, count: CircleID.length)), kind: .group,
+                           owner: ada.identity, name: "Hikers", members: [ada.identity, me], revision: 1)
+        let store = makeStore(FeedFeature.State(me: me, readable: [.circle(group.id)]))
+        await store.send(.groupsChanged([group]))
+        await store.receive(\.composer.groupsChanged)
+        #expect(store.state.composer.choices.map(\.label) == ["Public", "Friends", "Hikers"])
+        let inGroup = try post("Trail tomorrow", by: ada, in: .circle(group.id), issuedAt: now - 1_000)
+        await store.send(.recordsStored([ReceivedRecord(inGroup, receivedAt: now - 1_000)]))
+        let item = try #require(store.state.items.first)
+        #expect(store.state.audienceLabel(for: item) == "Hikers")
+    }
+}

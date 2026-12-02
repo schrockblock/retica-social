@@ -1,0 +1,73 @@
+import Foundation
+import Testing
+@testable import SocialNotify
+
+@Suite struct NotifySnapshotTests {
+    typealias F = NotifyFixture
+
+    func tempDirectory() -> URL {
+        FileManager.default.temporaryDirectory.appending(path: "social-notify-\(UUID().uuidString)", directoryHint: .isDirectory)
+    }
+
+    @Test func roundTripsThroughTheStore() throws {
+        let store = NotifySnapshotStore(directory: tempDirectory())
+        #expect(store.load() == nil)                     // missing file
+        #expect(try store.save(F.snapshot))
+        #expect(store.load() == F.snapshot)
+        #expect(store.url.lastPathComponent == "notify-snapshot.json")
+    }
+
+    /// Each change rewrites the whole file in place of the old one (no torn or leftover files);
+    /// an unchanged snapshot is not rewritten.
+    @Test func rewriteReplacesTheFileAtomically() throws {
+        let directory = tempDirectory()
+        let store = NotifySnapshotStore(directory: directory)
+        var snapshot = F.snapshot
+        #expect(try store.save(snapshot))
+        snapshot.friends.append(F.bo.hash)
+        snapshot.names[F.hex(F.bo.hash)] = "Bo B."
+        #expect(try store.save(snapshot))
+        #expect(store.load() == snapshot)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path(percentEncoded: false))
+                == ["notify-snapshot.json"])
+        #expect(try store.save(snapshot) == false)
+        #expect(store.load() == snapshot)
+    }
+
+    @Test func corruptOrOtherVersionLoadsAsNil() throws {
+        let directory = tempDirectory()
+        let store = NotifySnapshotStore(directory: directory)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try Data("{not json".utf8).write(to: store.url)
+        #expect(store.load() == nil)
+        var future = F.snapshot
+        future.version = NotifySnapshot.currentVersion + 1
+        let encoder = JSONEncoder()
+        try encoder.encode(future).write(to: store.url)
+        #expect(store.load() == nil)
+    }
+
+    /// The file format the app writes and the extension reads: these keys and encodings are
+    /// frozen (Data as base64, dictionary keys as lowercase hex, circle kinds by name).
+    @Test func fileFormatIsPinned() throws {
+        let json = """
+        {"blocked":["AAAAAAAAAAAAAAAAAAAAAg=="],"circles":{"47474747474747474747474747474747":\
+        {"kind":"group","members":["AQEBAQEBAQEBAQEBAQEBAQ=="],"name":"Hill Street"}},\
+        "friends":["AQEBAQEBAQEBAQEBAQEBAQ=="],"keys":{"01010101010101010101010101010101":"AAE="},\
+        "me":"AAAAAAAAAAAAAAAAAAAAAQ==","myPosts":["oQ=="],"names":{"01010101010101010101010101010101":"Ada"},\
+        "version":1}
+        """
+        let decoded = try JSONDecoder().decode(NotifySnapshot.self, from: Data(json.utf8))
+        let ada = Data(repeating: 1, count: 16)
+        var me = Data(repeating: 0, count: 16); me[15] = 1
+        var blocked = Data(repeating: 0, count: 16); blocked[15] = 2
+        let expected = NotifySnapshot(
+            me: me, friends: [ada], blocked: [blocked], names: [F.hex(ada): "Ada"],
+            circles: [F.hex(Data(repeating: 0x47, count: 16)): .init(name: "Hill Street", kind: .group, members: [ada])],
+            myPosts: [Data([0xA1])], keys: [F.hex(ada): Data([0, 1])])
+        #expect(decoded == expected)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        #expect(String(decoding: try encoder.encode(expected), as: UTF8.self) == json)
+    }
+}

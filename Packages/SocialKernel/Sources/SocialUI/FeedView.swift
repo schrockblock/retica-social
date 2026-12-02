@@ -1,0 +1,68 @@
+import SwiftUI
+import ComposableArchitecture
+import SocialKernel
+import SocialFeatures
+
+/// The Feed tab: the composer box, then the cards, newest first. Pull to refresh asks for a
+/// catch-up; tapping a card opens the post.
+///
+/// Push navigation: the parent must put this view inside a `NavigationStack`; the open post is
+/// pushed with `navigationDestination(item:)`.
+public struct FeedView: View {
+    @Bindable var store: StoreOf<FeedFeature>
+
+    public init(store: StoreOf<FeedFeature>) {
+        self.store = store
+    }
+
+    public static let emptyTitle = "Add a friend to see their posts"
+
+    public var body: some View {
+        ScrollView {
+            LazyVStack(spacing: 10) {
+                ComposerView(store: store.scope(state: \.composer, action: \.composer),
+                             prompt: store.prompt, myName: store.people.name(of: store.me))
+                if store.items.isEmpty {
+                    emptyState
+                } else {
+                    ForEach(store.items) { item in
+                        PostCardView(
+                            item: item,
+                            authorName: store.people.name(of: item.author),
+                            audienceLabel: store.state.audienceLabel(for: item),
+                            onAuthorTap: { store.send(.authorTapped(item.author)) },
+                            onOpen: { store.send(.postTapped(item.id)) })
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 10)
+        }
+        .background(FeedStyle.page)
+        .refreshable {
+            store.send(.refreshPulled)
+        }
+        .navigationTitle("Feed")
+        .navigationDestination(item: $store.scope(state: \.detail, action: \.detail)) { detailStore in
+            PostDetailView(store: detailStore)
+        }
+        .accessibilityIdentifier("feed")
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: 8) {
+            Image(systemName: "person.2")
+                .font(.largeTitle)
+                .foregroundStyle(FeedStyle.accent)
+            Text(Self.emptyTitle)
+                .font(.headline)
+            Text("Their posts to friends show up here, newest first.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+        }
+        .multilineTextAlignment(.center)
+        .padding(.vertical, 40)
+        .frame(maxWidth: .infinity)
+        .accessibilityIdentifier("feed.empty")
+    }
+}
