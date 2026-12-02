@@ -1,0 +1,44 @@
+import Foundation
+import SQLiteData
+
+/// Opens (or creates) the ReticaSocial database at `path` and runs every migration it lacks.
+/// `""` opens an in-memory database.
+///
+/// Migrations are append-only and named. NEVER edit or reorder a migration once it has shipped:
+/// devices that already ran it will not run it again, so a change must be a new migration.
+public func openDatabase(atPath path: String) throws -> any DatabaseWriter {
+    let db = path.isEmpty ? try DatabaseQueue() : try DatabaseQueue(path: path)
+    try socialMigrator.migrate(db)
+    return db
+}
+
+/// Whether the database holds any record. A failed check counts as "data exists", so a launch
+/// that cannot tell never mints an identity (fail closed).
+public func databaseHasRecords(_ db: any DatabaseWriter) -> Bool {
+    do {
+        return try db.read { handle in
+            try #sql("SELECT EXISTS(SELECT 1 FROM records)", as: Bool.self).fetchOne(handle) ?? true
+        }
+    } catch {
+        return true
+    }
+}
+
+var socialMigrator: DatabaseMigrator {
+    var migrator = DatabaseMigrator()
+    migrator.registerMigration("2026-12-01 records") { db in
+        try #sql("""
+            CREATE TABLE records(
+              id BLOB PRIMARY KEY NOT NULL,
+              scope TEXT NOT NULL,
+              kind TEXT NOT NULL,
+              author BLOB NOT NULL,
+              issuedAt INTEGER NOT NULL,
+              receivedAt INTEGER NOT NULL,
+              bytes BLOB NOT NULL)
+            """).execute(db)
+        try #sql("CREATE INDEX records_by_scope ON records(scope, issuedAt)").execute(db)
+        try #sql("CREATE INDEX records_by_kind ON records(kind)").execute(db)
+    }
+    return migrator
+}
