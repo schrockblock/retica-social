@@ -1,6 +1,6 @@
 # Large groups: design draft
 
-Status: **draft for a decision.** Nothing here is built. It lays out three ways to grow groups past 64 members, recommends one, and lists the questions only the owner can answer.
+Status: **decided on 2026-12-02; nothing built.** The owner chose approach B and answered the questions; see "Decisions" at the end, which overrides anything above it that it contradicts. The plan is `docs/superpowers/plans/2026-12-02-10-public-groups.md`.
 
 ## Why 64 is the limit today
 
@@ -121,12 +121,80 @@ Approach B, with these rules:
 4. **Should the Friends limit rise the same way?** Friends is a circle, so the mechanism applies. The catch is banners: every friend is "interested" in a Friends post, so bounded sending means only some friends get a banner. That may want a "close friends" notion.
 5. **Is the banner rule right?** Friends' posts and replies to you only, in large groups.
 
-## Order of work, once decided
+## Decisions (2026-12-02)
 
-1. A simulation of the real sync reducers under sleep schedules, in the test suite, to set seeds and forward counts and to act as the guard on per-device traffic.
-2. Roster chain and paged member list (replaces whole-list rosters; nothing has shipped, so no migration).
-3. Seed selection and forwarding in `SyncFeature`; the durable outbox already retries what is owed.
-4. Digest catch-up.
-5. Interest-based banners in the notification judge and snapshot.
-6. Joining (per question 1), then admins (per question 2).
-7. Per-author rate limits; a retention limit for large groups' old records.
+The owner's answers, in their words where short:
+
+1. Approach B: yes.
+2. "Public groups should be visible on your profile."
+3. "Anyone can send invites for public groups; similarly anyone can join public groups." Modelled on Facebook groups. A later round may add groups where people answer questions and are then admitted.
+4. No size limit set by us; "see in practice where things start breaking."
+5. The Friends limit should rise the same way.
+
+The rest of this section is what those answers imply. Items marked **(my call)** were not asked or not answered and are open to correction.
+
+### Public groups are a new kind of circle
+
+Large groups are **public groups**. The private groups that exist today (owner adds friends, Accept or Decline, at most 64) stay exactly as they are. The person creating a group chooses Public or Private, and it cannot be changed afterwards **(my call)**: making a private group public would expose posts written for a closed list.
+
+A public group differs from a private one in four ways:
+
+| | Private group (today) | Public group |
+|---|---|---|
+| Who is in it | The list the owner signs | Whoever signed their own `join` and is not banned |
+| Who may read | Listed members | Anyone |
+| Who may post | Listed members | Anyone who joined and is not banned |
+| Size | 64 | No limit set |
+
+**Membership is self-signed.** Joining is a small `join` record signed by the joiner, in the group's scope. Leaving is the existing `leave` record. The newest of a person's own `join` and `leave` decides whether they are in. This removes the two roster problems in the table at the top: there is no whole-list roster to republish, and nobody needs the complete list to check a post, only that author's `join`. It also answers "tens of thousands needs membership cards": a `join` is the card.
+
+**The owner's roster becomes the charter.** A public group still has an owner-signed `roster` record, with the same id rule as today (the id is derived from the owner and a nonce). It carries the name, and its member list names the **moderators**, at most 64, owner included. An empty list dissolves the group, as today.
+
+**Removal is a ban.** The owner or a moderator signs a `ban` record naming a person; a later `ban` record with `lifted` set undoes it. A banned person's `join` no longer counts, their posts and comments in the group are hidden on every phone that has the ban, and new ones are refused. Bans are few, so every member holds all of them. Moderators cannot yet delete a single post without banning its author; that is left for a later round **(my call, including that moderators exist at all: the question of who besides the owner can remove was not answered)**.
+
+**A phone works from a partial member list.** It keeps every `join` it has heard and fetches more in pages in the background. Nothing depends on the list being complete: seeds and forwards are chosen from the members a phone knows, and a post from an author whose `join` it lacks is held (as a post ahead of its roster is held today) while it asks the sender for that one `join`. Because of this, "anyone can recompute a record's seeds" in approach B above is dropped; a phone holding only a nudge pulls from the nudge's sender, then from any reachable member.
+
+### Getting in
+
+- **From a profile.** Joining or creating a public group also writes a `groupCard` record to my public log (group id, owner, nonce, name). Leaving retracts it. A profile shows a "Groups" section built from those cards, each with a Join button. There is no switch to hide a group from my profile this round **(my call)**.
+- **By invitation.** Any member can invite from the group's page. An `invite` record goes to each chosen person in the two-person scope that friend requests already use. It appears in the recipient's Groups tab under the existing pending list as "<Name> invited you to <Group>", with Join and Decline. The picker offers my friends **(my call)**; everyone else is reached by the link below.
+- **By link or QR code.** A group page shows a code holding the same four fields plus one member to fetch from. Scanning it lands in the same pending list.
+
+Joining signs the `join`, writes the card, and fetches the charter, the bans, recent posts and the first pages of members from the person whose profile, invitation or code led there.
+
+### Spread, for any circle above 64 participants
+
+As approach B, with these additions:
+
+| Record | Author sends to | Forwarded by a first-time receiver |
+|---|---|---|
+| Post, comment, reaction, retract | up to 32: interested people first, then by hash | 3 below 300 known members, 2 up to 1,000, 1 above |
+| Charter (`roster`), `ban` | up to 32 | always 3 |
+| `join`, `leave` | up to 8 | never; they travel by catch-up and on request |
+
+A public group at or below 64 participants behaves as a private group does: everyone is sent everything.
+
+Forwards are best effort and are not written to the outbox. A phone forwards at most 20 records per author per hour in one group **(my call)**; beyond that it still stores them. This is the bound on "any member can make everyone forward".
+
+### Notifications **(my call; the banner question was not answered)**
+
+In a public group above 64 participants: a banner for a post by one of my friends, for a comment on my post or on a post I commented on, and for an invitation. Nothing for joins, leaves or other people's posts. At or below 64, as a private group today.
+
+### Where it breaks
+
+No limit is coded. The plan's first task is a simulation that runs the real seed and forward functions under sleep schedules from 100 to 100,000 members and reports, for each size, coverage, packets per phone and stored bytes. Its results are published in `docs/testing/spread-limits.md`, and its small-size cases stay in the suite as the guard on per-phone traffic. What a real hub and real radios do at those sizes can only be learned on devices.
+
+### Deferred to the next plan: Friends and private groups above 64
+
+Friends is private, so it cannot use self-signed joins: reading must stay limited to a list the owner signs. Raising it needs the roster chain and paged member list described earlier in this document, and a rule for which friends get a banner when sending is bounded. That is a separate plan, written after public groups are built, since it reuses their spread and catch-up. Private groups above 64 come with it.
+
+### Not in this round
+
+Admission by answering questions; per-post deletion by moderators; hiding a group from my profile; a retention limit for old records in large groups; searching for groups by name (there is no directory: a group is found through a profile, an invitation or a code).
+
+## Order of work
+
+1. Spread functions and the simulation that sets their numbers.
+2. Kernel: the `open` kind, `join`, `ban`, `groupCard`, `invite`, and authorization.
+3. Then three lanes side by side: spread and catch-up in sync; the group, profile and invitation screens; notifications.
+4. Whole-phone scenarios, the published limits, and the gaps that remain.
