@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import ComposableArchitecture
 import SocialKernel
 import SocialStore
@@ -7,11 +8,15 @@ import SocialStore
 public enum Recipients {
     /// - `publicLog`: my friends (followers are a later plan).
     /// - `direct`: the other party.
-    /// - `circle`: the roster's members; a `roster` record also goes to the members it removes, so
-    ///   they learn of it. `book` is the book BEFORE the record is applied.
-    /// Never me; sorted, no duplicates.
+    /// - `circle`: its participants (`CircleBook.participants(of:)`: the roster's members, or for an
+    ///   `open` circle everyone joined and not banned); a `roster` record also goes to the members
+    ///   it removes, so they learn of it. `book` is the book BEFORE the record is applied.
+    /// - An `open` circle above `limits.largeAbove` participants: only `Spread.seeds`, the
+    ///   `interested` participants first (`Interest.of`). Every other circle is sent to everyone.
+    /// Never me; sorted (seeds: in seed order), no duplicates.
     public static func of(_ record: RecordEnvelope, me: IdentityHash, book: CircleBook,
-                          friends: Set<IdentityHash>) -> [IdentityHash] {
+                          friends: Set<IdentityHash>, interested: [IdentityHash] = [],
+                          limits: SpreadLimits = .standard) -> [IdentityHash] {
         var out: Set<IdentityHash>
         switch record.scope {
         case .publicLog:
@@ -20,9 +25,13 @@ public enum Recipients {
             guard let parties = record.scope.parties else { return [] }
             out = [parties.low, parties.high]
         case let .circle(id):
-            out = book.circles[id]?.members ?? []
+            out = book.participants(of: id)
             if record.kind == .roster, let roster = record.decode(RosterBody.self) {
                 out.formUnion(roster.body.members)
+            }
+            if book.circles[id]?.kind == .open, Spread.isLarge(out.count, limits: limits) {
+                return Spread.seeds(record: record.id, kind: record.kind, participants: out,
+                                    interested: interested, me: me, limits: limits)
             }
         }
         out.remove(me)
@@ -34,6 +43,12 @@ public enum Recipients {
 /// (`Authorization.mayRead` to serve, `Authorization.mayWrite` to accept). Adapted from Nbhd's
 /// `MeshCoordinator` (nudge coalescing, retry timings, catch-up) and ReTiCAMsgr's
 /// `GroupPostFiling` (records waiting for their roster, bounded).
+///
+/// Open circles (public groups) above `SpreadLimits.largeAbove` participants spread differently:
+/// a publish goes to `Spread.seeds` only, and a first-time receiver forwards a recent record to
+/// `Spread.forwardTargets` (best effort, never written to the outbox, at most
+/// `forwardsPerAuthorPerHour` per author). A record whose author's `join` I lack is held while I ask
+/// the peer it came from for that person's membership records (`SyncRequest.membersOf`).
 @Reducer
 public struct SyncFeature {
     /// How long nudges for one (scope, sender) coalesce into one pull.
@@ -42,10 +57,15 @@ public struct SyncFeature {
     public static let pullRetryBackoffs: [Duration] = [.seconds(1), .seconds(3)]
     /// The have-set window: a pull lists the ids I hold issued in the last 30 days.
     public static let haveWindowMilliseconds: UInt64 = 30 * 24 * 60 * 60 * 1000
-    /// Records waiting for their roster, at most; the oldest is dropped first.
+    /// Records waiting for their roster (or, in an open circle, their author's `join`), at most;
+    /// the oldest is dropped first.
     public static let maxHeld = 500
     /// Unanswered nudges about unknown circles kept for a retry, at most.
     public static let maxAwaitingRoster = 64
+    /// The window `forwardsPerAuthorPerHour` counts over.
+    public static let forwardWindowMilliseconds: UInt64 = 60 * 60 * 1000
+    /// Record kinds that change who is in an open circle.
+    static let membershipKinds: Set<RecordKind> = [.join, .leave, .ban]
 
     @ObservableState
     public struct State: Equatable {
@@ -53,7 +73,8 @@ public struct SyncFeature {
         public var book: CircleBook
         /// Set by plan 4; empty until then.
         public var friends: Set<IdentityHash>
-        /// Records that arrived before their circle's roster; bounded at `maxHeld`, oldest dropped.
+        /// Records that arrived before their circle's roster, or (open circle) before their author's
+        /// `join`; bounded at `maxHeld`, oldest dropped.
         public var held: [RecordEnvelope]
         /// (scope, sender) pairs whose nudge coalescing window is open.
         public var pendingNudges: Set<NudgeKey> = []
@@ -69,6 +90,18 @@ public struct SyncFeature {
         /// The mesh keeps the newest `MeshClient.pathlessQueueDepth` per recipient and sends them
         /// when the path appears, so the recipient becoming reachable counts as their try.
         public var outboxQueued: [OutboxKey] = []
+        /// Open circles I have started joining and am not yet a participant of: a nudge about one is
+        /// plausible. Cleared when I become a participant.
+        public var joining: Set<CircleID> = []
+        /// When I forwarded each author's records in each circle (ms), the last hour only.
+        public var forwardLog: [ForwardKey: [UInt64]] = [:]
+        /// People whose membership records I asked for (`SyncRequest.membersOf`) and have not had
+        /// an answer about yet, per circle.
+        public var membersAsked: Set<ForwardKey> = []
+        /// Open circles whose member list is being paged right now.
+        public var paging: Set<CircleID> = []
+        /// Whether the reconcile timer runs (from the first reconcile that finds a large circle).
+        public var reconcileTimerRunning = false
 
         public init(me: IdentityHash, book: CircleBook = CircleBook(), friends: Set<IdentityHash> = [],
                     held: [RecordEnvelope] = []) {
@@ -95,6 +128,17 @@ public struct SyncFeature {
         }
     }
 
+    /// A person in one circle: the forward limit's counter key, and a pending `membersOf` ask.
+    public struct ForwardKey: Hashable, Sendable {
+        public var circle: CircleID
+        public var author: IdentityHash
+
+        public init(circle: CircleID, author: IdentityHash) {
+            self.circle = circle
+            self.author = author
+        }
+    }
+
     /// Proved rows remembered in state, at most.
     public static let maxOutboxSettled = 4096
 
@@ -109,6 +153,8 @@ public struct SyncFeature {
         case catchUp
         /// My mutual friends changed (plan 4's friendship fold sends this).
         case friendsChanged(Set<IdentityHash>)
+        /// I started joining this open circle: nudges about it are plausible until I am a participant.
+        case joinStarted(CircleID)
         case delegate(Delegate)
 
         // Internal.
@@ -124,11 +170,32 @@ public struct SyncFeature {
         /// online): retry its rows (every row); `flushed` are the ones the mesh held for `peer` and
         /// sent as the path appeared.
         case outboxRetry(IdentityHash?, flushed: [OutboxKey])
+        /// Records of large open circles that were newly stored on first receipt (`from`: the peer
+        /// they came from, when known): forward them.
+        case forward([RecordEnvelope], from: IdentityHash?)
+        /// The answer (nil: nobody answered) to a `membersOf` ask about `people` in `circle`.
+        case membersPulled(SyncReply?, circle: CircleID, people: [IdentityHash], from: IdentityHash?)
+        /// An open circle's membership records, read from the store, to apply to the book.
+        case membershipLoaded(CircleID, [RecordEnvelope])
+        /// Every `reconcileInterval` while running, at launch and when the transport comes online:
+        /// pull each large open circle I am in from up to `reconcilePeers` reachable participants.
+        case reconcile
+        /// The mesh's event stream ended (it stopped): the reconcile timer stops with it.
+        case incomingEnded
+        /// One pull of `scope` from `from`, no retries (the reconcile timer's).
+        case reconcilePull(SocialKernel.Scope, from: IdentityHash)
+        /// Page through an open circle's member list from `from` (nil: a reachable participant),
+        /// resuming at the saved cursor (`MemberPagingStore`).
+        case pageMembers(CircleID, from: IdentityHash?)
+        /// Paging `circle` stopped: done, or its server became unreachable.
+        case pagingStopped(CircleID)
 
         @CasePathable
         public enum Delegate: Equatable, Sendable {
             /// Newly stored records: verified and authorized.
             case stored([RecordEnvelope])
+            /// The participants, bans or moderators of this open circle changed.
+            case membershipChanged(CircleID)
         }
     }
 
@@ -137,8 +204,13 @@ public struct SyncFeature {
     @Dependency(\.outboxStore) var outbox
     @Dependency(\.continuousClock) var clock
     @Dependency(\.date.now) var now
+    @Dependency(\.spreadLimits) var limits
+    @Dependency(\.memberPagingStore) var paging
 
-    private enum CancelID { case incoming }
+    /// Ids asked for in one `want` request, at most.
+    public static let maxWant = 500
+
+    private enum CancelID { case incoming, reconcileTimer }
 
     public init() {}
 
@@ -146,20 +218,26 @@ public struct SyncFeature {
         Reduce { state, action in
             switch action {
             case .start:
+                state.reconcileTimerRunning = false
                 return .merge(
                     .run { [recordStore] send in
                         let rosters = try await recordStore.all([.roster]).compactMap { $0.decode(RosterBody.self) }
-                        await send(.bookLoaded(CircleBook.rebuild(from: rosters)))
+                        let membership = try await recordStore.all(Array(Self.membershipKinds))
+                        await send(.bookLoaded(CircleBook.rebuild(from: rosters, membership: membership)))
                     },
-                    .run { [mesh, recordStore, outbox] _ in
+                    .run { [mesh, recordStore, outbox, limits] _ in
                         await mesh.serve { request, requester in
-                            await Self.respond(to: request, requester: requester, store: recordStore, outbox: outbox)
+                            await Self.respond(to: request, requester: requester, store: recordStore, outbox: outbox,
+                                               limits: limits)
                         }
                     },
+                    // A restart starts the reconcile timer afresh (at the launch reconcile).
+                    .cancel(id: CancelID.reconcileTimer),
                     .run { [mesh] send in
                         for await event in mesh.incoming() {
                             await send(.mesh(event))
                         }
+                        await send(.incomingEnded)
                     }
                     .cancellable(id: CancelID.incoming, cancelInFlight: true),
                     // Launch: whatever the last run left owed goes again (nothing it sent is still
@@ -167,38 +245,78 @@ public struct SyncFeature {
                     outboxPass(state, launch: true)
                 )
 
-            case let .bookLoaded(book):
+            case let .bookLoaded(loaded):
                 // A roster applied while the store was loading is kept when it is newer.
-                var circles = book.circles
-                for (id, circle) in state.book.circles where circle.revision > (circles[id]?.revision ?? 0) || circles[id] == nil {
-                    circles[id] = circle
+                let newer = state.book.circles.filter { id, circle in
+                    loaded.circles[id] == nil || circle.revision > (loaded.circles[id]?.revision ?? 0)
                 }
-                state.book = CircleBook(circles: circles)
-                return fileHeld(&state, circles: Set(circles.keys))
+                var reload: [CircleID] = []
+                if newer.isEmpty {
+                    state.book = loaded
+                } else {
+                    var circles = loaded.circles
+                    for (id, circle) in newer { circles[id] = circle }
+                    state.book = CircleBook(circles: circles)
+                    // A book assembled from circles holds no membership: read it again.
+                    reload = circles.values.filter { $0.kind == .open }.map(\.id).sorted()
+                }
+                clearJoining(&state)
+                let filed = fileHeld(&state, circles: Set(state.book.circles.keys))
+                // Launch: reconcile large circles once, and resume member paging left unfinished.
+                let resume: Effect<Action> = .run { [paging] send in
+                    for id in (try? await paging.unfinished()) ?? [] {
+                        await send(.pageMembers(id, from: nil))
+                    }
+                }
+                return .merge([store(filed, state), .send(.reconcile), resume] + reload.map(loadMembership))
+
+            case let .membershipLoaded(id, records):
+                var changed = false
+                for record in records where state.book.applyMembership(record) { changed = true }
+                clearJoining(&state)
+                guard changed else { return .none }
+                let filed = fileHeld(&state, circles: [id])
+                return .merge(store(filed, state), .send(.delegate(.membershipChanged(id))))
 
             case let .publish(record):
                 guard Authorization.mayWrite(record, book: state.book) else { return .none }
-                let recipients = Recipients.of(record, me: state.me, book: state.book, friends: state.friends)
+                let before = state.book
+                var changedOpen: [CircleID] = []
                 if record.kind == .roster, let roster = record.decode(RosterBody.self) {
-                    state.book.apply(roster)
-                }
-                let createdAt = Self.millis(now)
-                return .concatenate(
-                    store([record]),
-                    // Owed rows are written BEFORE the send: a crash between the two loses nothing.
-                    .run { [mesh, outbox] send in
-                        if !recipients.isEmpty { try? await outbox.enqueue(record.id, recipients, createdAt) }
-                        var pathless: [IdentityHash] = []
-                        for recipient in recipients where !(await mesh.hasPath(recipient)) {
-                            pathless.append(recipient)
-                        }
-                        await mesh.deliver(record, recipients)
-                        let onAir = recipients.filter { !pathless.contains($0) }
-                        if !onAir.isEmpty { try? await outbox.markTried(record.id, onAir, createdAt) }
-                        if !pathless.isEmpty {
-                            await send(.outboxQueued(pathless.map { OutboxKey(record: record.id, recipient: $0) }))
-                        }
+                    if state.book.apply(roster), state.book.circles[roster.body.circle]?.kind == .open {
+                        changedOpen.append(roster.body.circle)
                     }
+                } else if Self.membershipKinds.contains(record.kind), case let .circle(id) = record.scope,
+                          state.book.applyMembership(record) {
+                    changedOpen.append(id)
+                }
+                clearJoining(&state)
+                let (me, friends, limits) = (state.me, state.friends, limits)
+                let wantsInterest = Self.isLargeOpen(record.scope, book: before, limits: limits)
+                let createdAt = Self.millis(now)
+                return .merge(
+                    .concatenate(
+                        store([record], state),
+                        // Owed rows are written BEFORE the send: a crash between the two loses nothing.
+                        .run { [mesh, outbox, recordStore] send in
+                            let interested = wantsInterest
+                                ? await Interest.of(record, friends: friends, store: recordStore) : []
+                            let recipients = Recipients.of(record, me: me, book: before, friends: friends,
+                                                           interested: interested, limits: limits)
+                            if !recipients.isEmpty { try? await outbox.enqueue(record.id, recipients, createdAt) }
+                            var pathless: [IdentityHash] = []
+                            for recipient in recipients where !(await mesh.hasPath(recipient)) {
+                                pathless.append(recipient)
+                            }
+                            await mesh.deliver(record, recipients)
+                            let onAir = recipients.filter { !pathless.contains($0) }
+                            if !onAir.isEmpty { try? await outbox.markTried(record.id, onAir, createdAt) }
+                            if !pathless.isEmpty {
+                                await send(.outboxQueued(pathless.map { OutboxKey(record: record.id, recipient: $0) }))
+                            }
+                        }
+                    ),
+                    .merge(changedOpen.map { .send(.delegate(.membershipChanged($0))) })
                 )
 
             case let .outboxQueued(keys):
@@ -212,14 +330,15 @@ public struct SyncFeature {
                 state.outboxQueued.removeAll { $0 == key }
                 return .run { [outbox] _ in try? await outbox.settle([id], recipient) }
 
-            case let .mesh(.recordReceived(bytes, _)):
+            case let .mesh(.recordReceived(bytes, from)):
                 guard let record = RecordEnvelope(verifying: bytes) else { return .none }
-                return accept([record], &state)
+                return accept([record], from: from, &state)
 
             case let .mesh(.nudged(scope, id, kind, sender)):
                 guard sender != state.me,
                       !state.held.contains(where: { $0.id == id }),
-                      Self.nudgeIsPlausible(scope: scope, kind: kind, sender: sender, me: state.me, book: state.book)
+                      Self.nudgeIsPlausible(scope: scope, kind: kind, sender: sender, me: state.me,
+                                            book: state.book, joining: state.joining)
                 else { return .none }
                 let key = NudgeKey(scope: scope, sender: sender)
                 guard state.pendingNudges.insert(key).inserted else { return .none }
@@ -237,7 +356,7 @@ public struct SyncFeature {
                 }
 
             case let .mesh(.peerReachable(peer)):
-                var scopes = Self.sharedScopes(with: peer, state: state)
+                var scopes = Self.sharedScopes(with: peer, state: state, limits: limits)
                 // A circle they nudged me about while unreachable: ask again now.
                 for key in state.awaitingRoster where key.sender == peer && !scopes.contains(key.scope) {
                     scopes.append(key.scope)
@@ -256,12 +375,15 @@ public struct SyncFeature {
                 return .none
 
             case .mesh(.transportOnline):
-                return .merge(.send(.catchUp), scheduleOutboxRetry(peer: nil, flushed: []))
+                return .merge(.send(.catchUp), .send(.reconcile), scheduleOutboxRetry(peer: nil, flushed: []))
 
             case .catchUp:
-                let targets = Self.readableScopes(state).map { scope in
-                    (scope, Self.servers(of: scope, state: state))
-                } + state.awaitingRoster.map { ($0.scope, [$0.sender]) }
+                // Large open circles are left to the reconcile timer.
+                let book = state.book
+                let targets = Self.readableScopes(state)
+                    .filter { !Self.isLargeOpen($0, book: book, limits: limits) }
+                    .map { scope in (scope, Self.servers(of: scope, state: state)) }
+                    + state.awaitingRoster.map { ($0.scope, [$0.sender]) }
                 return .run { [mesh] send in
                     for (scope, servers) in targets {
                         for server in servers where await mesh.hasPath(server) {
@@ -273,11 +395,11 @@ public struct SyncFeature {
 
             case let .pullScope(scope, server):
                 let others = Self.servers(of: scope, state: state).filter { $0 != server }
-                let nowMs = Self.millis(now)
-                let since = nowMs > Self.haveWindowMilliseconds ? nowMs - Self.haveWindowMilliseconds : 0
-                return .run { [mesh, recordStore, clock] send in
-                    let have = (try? await recordStore.recordIDs(scope, since)) ?? []
-                    let request = SyncRequest(scope: scope, have: have, since: since)
+                let since = haveSince()
+                let digests = Self.isOpen(scope, book: state.book)
+                return .run { [mesh, recordStore, clock, limits] send in
+                    let request = await Self.pullRequest(scope: scope, since: since, digests: digests,
+                                                         limits: limits, store: recordStore)
                     var delays: [Duration?] = [nil] + Self.pullRetryBackoffs.map(Optional.some)
                     while !delays.isEmpty {
                         if let delay = delays.removeFirst() { try await clock.sleep(for: delay) }
@@ -297,13 +419,22 @@ public struct SyncFeature {
                     await send(.pullFailed(scope, from: server))
                 }
 
-            case let .pulled(reply, scope, _):
+            case let .pulled(reply, scope, server):
                 let records = reply.records
                     .compactMap(RecordEnvelope.init(verifying:))
                     .filter { $0.scope == scope }
                 // Answered: whatever it held is in; nothing more to wait for from anyone.
                 state.awaitingRoster.removeAll { $0.scope == scope }
-                return accept(records, &state)
+                var effects = [accept(records, from: server, &state)]
+                // A digest answer: fetch the ids of the differing days I lack.
+                if let differing = reply.differing, !differing.isEmpty {
+                    effects.append(fetchDiffering(differing, scope: scope, from: server))
+                }
+                // The circle I am joining answered: page its members from the same peer.
+                if case let .circle(id) = scope, state.joining.contains(id), state.book.circles[id]?.kind == .open {
+                    effects.append(.send(.pageMembers(id, from: server)))
+                }
+                return .merge(effects)
 
             case let .pullFailed(scope, server):
                 guard case let .circle(id) = scope, state.book.circles[id] == nil else { return .none }
@@ -315,8 +446,123 @@ public struct SyncFeature {
                 }
                 return .none
 
+            case let .forward(records, from):
+                return forward(records, from: from, &state)
+
+            case let .membersPulled(reply, circle, people, server):
+                for person in people { state.membersAsked.remove(ForwardKey(circle: circle, author: person)) }
+                guard let reply else { return .none }
+                let records = reply.records
+                    .compactMap(RecordEnvelope.init(verifying:))
+                    .filter { $0.scope == .circle(circle) }
+                return accept(records, from: server, &state)
+
+            case .reconcile:
+                let interval = Self.millis(limits.reconcileInterval)
+                let number = Self.millis(now) / max(interval, 1)
+                let me = state.me
+                let targets: [(SocialKernel.Scope, [IdentityHash])] = state.book.circles(containing: me)
+                    .filter { Self.isLargeOpen(.circle($0.id), book: state.book, limits: limits) }
+                    .map { circle in
+                        let others = state.book.participants(of: circle.id).subtracting([me])
+                        return (.circle(circle.id), Self.reconcileOrder(others, me: me, interval: number))
+                    }
+                guard !targets.isEmpty else { return .none }
+                let peers = limits.reconcilePeers
+                let pulls: Effect<Action> = .run { [mesh] send in
+                    for (scope, ordered) in targets {
+                        var picked = 0
+                        for member in ordered where picked < peers {
+                            guard await mesh.hasPath(member) else { continue }
+                            picked += 1
+                            await send(.reconcilePull(scope, from: member))
+                        }
+                    }
+                }
+                // The timer runs once there is a large circle to reconcile, until events stop.
+                guard !state.reconcileTimerRunning else { return pulls }
+                state.reconcileTimerRunning = true
+                let timer: Effect<Action> = .run { [clock, limits] send in
+                    while (try? await clock.sleep(for: limits.reconcileInterval)) != nil {
+                        await send(.reconcile)
+                    }
+                }
+                .cancellable(id: CancelID.reconcileTimer, cancelInFlight: true)
+                return .merge(pulls, timer)
+
+            case .incomingEnded:
+                state.reconcileTimerRunning = false
+                return .cancel(id: CancelID.reconcileTimer)
+
+            case let .reconcilePull(scope, server):
+                let since = haveSince()
+                let digests = Self.isOpen(scope, book: state.book)
+                return .run { [mesh, recordStore, limits] send in
+                    let request = await Self.pullRequest(scope: scope, since: since, digests: digests,
+                                                         limits: limits, store: recordStore)
+                    if let reply = try? await mesh.pull(request, server) {
+                        await send(.pulled(reply, scope: scope, from: server))
+                    }
+                }
+
+            case let .pageMembers(id, server):
+                guard state.book.circles[id]?.kind == .open, state.paging.insert(id).inserted else { return .none }
+                let candidates = server.map { [$0] } ?? Self.servers(of: .circle(id), state: state)
+                let book = state.book
+                let receivedAt = Self.millis(now)
+                return .run { [mesh, paging, recordStore] send in
+                    let saved = try? await paging.cursor(id)
+                    if saved?.done == true {
+                        await send(.pagingStopped(id))
+                        return
+                    }
+                    if saved == nil { try? await paging.save(id, nil, false) }
+                    var source: IdentityHash?
+                    if let server {
+                        source = server
+                    } else {
+                        for candidate in candidates where await mesh.hasPath(candidate) {
+                            source = candidate
+                            break
+                        }
+                    }
+                    var after = saved?.after
+                    while let from = source {
+                        let request = SyncRequest(scope: .circle(id), have: [], since: 0,
+                                                  membersAfter: after, membersPage: true)
+                        guard let reply = try? await mesh.pull(request, from) else { break }
+                        // The page's joins are verified, authorized and stored here, BEFORE the
+                        // cursor moves past them, then applied to the book.
+                        var stored: [RecordEnvelope] = []
+                        for bytes in reply.records {
+                            guard let record = RecordEnvelope(verifying: bytes), record.scope == .circle(id),
+                                  record.kind == .join, Authorization.mayWrite(record, book: book)
+                            else { continue }
+                            if (try? await recordStore.append(record, receivedAt)) == true { stored.append(record) }
+                        }
+                        if !stored.isEmpty {
+                            await send(.membershipLoaded(id, stored))
+                            await send(.delegate(.stored(stored)))
+                        }
+                        let done = reply.nextMember == nil
+                        if let next = reply.nextMember { after = next }
+                        // Saved after each page, so a relaunch resumes here.
+                        try? await paging.save(id, after, done)
+                        if done { break }
+                    }
+                    await send(.pagingStopped(id))
+                }
+
+            case let .pagingStopped(id):
+                state.paging.remove(id)
+                return .none
+
             case let .friendsChanged(friends):
                 state.friends = friends
+                return .none
+
+            case let .joinStarted(id):
+                if !state.book.isParticipant(state.me, in: id) { state.joining.insert(id) }
                 return .none
 
             case .delegate:
@@ -397,36 +643,58 @@ public struct SyncFeature {
 
     // MARK: - Receiving
 
-    /// Authorizes `records` against the book, applies rosters, holds what waits for a roster, files
-    /// held records a roster admits, and stores the rest.
-    private func accept(_ records: [RecordEnvelope], _ state: inout State) -> Effect<Action> {
+    /// Authorizes `records` against the book, applies rosters, then `join`, `leave` and `ban`,
+    /// holds what waits for a roster or (open circle) for its author's `join`, files held records a
+    /// change admits, and stores the rest. `sender`: the peer they came from, when known; it is
+    /// asked for a missing `join` and is never a forward target.
+    private func accept(_ records: [RecordEnvelope], from sender: IdentityHash?, _ state: inout State) -> Effect<Action> {
         var toStore: [RecordEnvelope] = []
         var changed: Set<CircleID> = []
+        var membership: Set<CircleID> = []
         var joined: [(CircleID, IdentityHash)] = []
+        var asks: [(CircleID, IdentityHash)] = []
         let ordered = records.sorted { ($0.issuedAt, $0.id) < ($1.issuedAt, $1.id) }
         for record in ordered where record.kind == .roster {
             guard Authorization.mayWrite(record, book: state.book),
                   let roster = record.decode(RosterBody.self) else { continue }
             toStore.append(record)
             let id = roster.body.circle
-            let wasMember = state.book.circles[id]?.members.contains(state.me) ?? false
+            let wasMember = state.book.isParticipant(state.me, in: id)
             if state.book.apply(roster) {
                 changed.insert(id)
-                if !wasMember, state.book.circles[id]?.members.contains(state.me) == true, record.author != state.me {
+                if state.book.circles[id]?.kind == .open { membership.insert(id) }
+                if !wasMember, state.book.isParticipant(state.me, in: id), record.author != state.me {
                     joined.append((id, record.author))
                 }
             }
         }
-        for record in ordered where record.kind != .roster {
+        // Membership is decided first, so a post and its author's `join` arriving together are
+        // both accepted; what is stored keeps the issue order.
+        let rest = ordered.filter { Self.membershipKinds.contains($0.kind) }
+            + ordered.filter { $0.kind != .roster && !Self.membershipKinds.contains($0.kind) }
+        var accepted: Set<RecordID> = []
+        for record in rest {
             if Authorization.mayWrite(record, book: state.book) {
-                toStore.append(record)
+                accepted.insert(record.id)
+                if case let .circle(id) = record.scope, state.book.applyMembership(record) {
+                    changed.insert(id)
+                    membership.insert(id)
+                }
             } else if case let .circle(id) = record.scope, state.book.circles[id] == nil {
                 hold(record, &state)
+            } else if let id = Self.waitsForJoin(record, book: state.book) {
+                hold(record, &state)
+                asks.append((id, record.author))
             }
         }
+        toStore += ordered.filter { accepted.contains($0.id) }
+        clearJoining(&state)
+        let filed = fileHeld(&state, circles: changed)
         // Joining a circle: fetch what it already holds from the owner who added me.
         let backfill: [Effect<Action>] = joined.map { .send(.pullScope(.circle($0.0), from: $0.1)) }
-        return .merge([store(toStore), fileHeld(&state, circles: changed)] + backfill)
+        let notices: [Effect<Action>] = membership.sorted().map { .send(.delegate(.membershipChanged($0))) }
+        return .merge([store(toStore, state, from: sender), store(filed, state), askMembers(asks, from: sender, &state)]
+                      + backfill + notices)
     }
 
     private func hold(_ record: RecordEnvelope, _ state: inout State) {
@@ -437,32 +705,218 @@ public struct SyncFeature {
         }
     }
 
-    /// Files held records of `circles` that are now writable; drops those whose circle is now known
-    /// but refuses them.
-    private func fileHeld(_ state: inout State, circles: Set<CircleID>) -> Effect<Action> {
-        guard !circles.isEmpty, !state.held.isEmpty else { return .none }
+    /// Takes out of `held` and returns the records of `circles` that are now writable; drops those
+    /// whose circle is now known but refuses them, except an open circle's record still waiting for
+    /// its author's `join`.
+    private func fileHeld(_ state: inout State, circles: Set<CircleID>) -> [RecordEnvelope] {
+        guard !circles.isEmpty, !state.held.isEmpty else { return [] }
         var filed: [RecordEnvelope] = []
         let book = state.book
         state.held.removeAll { record in
             guard case let .circle(id) = record.scope, circles.contains(id), book.circles[id] != nil
             else { return false }
-            if Authorization.mayWrite(record, book: book) { filed.append(record) }
-            return true
+            if Authorization.mayWrite(record, book: book) {
+                filed.append(record)
+                return true
+            }
+            return Self.waitsForJoin(record, book: book) == nil
         }
-        return store(filed)
+        return filed
     }
 
-    /// Appends to the store and reports what was new.
-    private func store(_ records: [RecordEnvelope]) -> Effect<Action> {
+    /// The open circle `record` waits in: a record other than a roster or membership change, by an
+    /// author who is not a participant there and not banned. Nil for anything else.
+    static func waitsForJoin(_ record: RecordEnvelope, book: CircleBook) -> CircleID? {
+        guard case let .circle(id) = record.scope, let circle = book.circles[id], circle.kind == .open,
+              !circle.dissolved, record.kind != .roster, !membershipKinds.contains(record.kind),
+              !book.isParticipant(record.author, in: id), !book.isBanned(record.author, in: id)
+        else { return nil }
+        return id
+    }
+
+    /// Asks `sender` (else the author) for the membership records of each held record's author,
+    /// once per (circle, author) until answered.
+    private func askMembers(_ asks: [(CircleID, IdentityHash)], from sender: IdentityHash?,
+                            _ state: inout State) -> Effect<Action> {
+        var byServer: [IdentityHash: [CircleID: [IdentityHash]]] = [:]
+        for (circle, author) in asks where state.membersAsked.insert(ForwardKey(circle: circle, author: author)).inserted {
+            byServer[sender ?? author, default: [:]][circle, default: []].append(author)
+        }
+        guard !byServer.isEmpty else { return .none }
+        let plan = byServer
+        return .run { [mesh] send in
+            for (server, circles) in plan.sorted(by: { $0.key < $1.key }) {
+                for (circle, people) in circles.sorted(by: { $0.key < $1.key }) {
+                    let request = SyncRequest(scope: .circle(circle), have: [], since: 0, membersOf: people)
+                    var reply = try? await mesh.pull(request, server)
+                    var answeredBy: IdentityHash? = reply == nil ? nil : server
+                    // The sender did not answer: the authors serve their own records.
+                    if reply == nil {
+                        for author in people where author != server {
+                            guard await mesh.hasPath(author) else { continue }
+                            if let answer = try? await mesh.pull(request, author) {
+                                reply = answer
+                                answeredBy = author
+                                break
+                            }
+                        }
+                    }
+                    await send(.membersPulled(reply, circle: circle, people: people, from: answeredBy))
+                }
+            }
+        }
+    }
+
+    private func clearJoining(_ state: inout State) {
+        let book = state.book
+        let me = state.me
+        state.joining = state.joining.filter { !book.isParticipant(me, in: $0) }
+    }
+
+    /// Appends to the store and reports what was new. Of what was new, the records `state` says to
+    /// forward (`isForwardable`) are passed on as `.forward`, so a record arriving from several
+    /// peers is forwarded once: only the insertion that stored it forwards.
+    private func store(_ records: [RecordEnvelope], _ state: State, from sender: IdentityHash? = nil) -> Effect<Action> {
         guard !records.isEmpty else { return .none }
         let receivedAt = Self.millis(now)
+        let forwardable = Set(records.filter { isForwardable($0, state, now: receivedAt) }.map(\.id))
         return .run { [recordStore] send in
             var stored: [RecordEnvelope] = []
             for record in records where (try? await recordStore.append(record, receivedAt)) == true {
                 stored.append(record)
             }
             if !stored.isEmpty { await send(.delegate(.stored(stored))) }
+            let onward = stored.filter { forwardable.contains($0.id) }
+            if !onward.isEmpty { await send(.forward(onward, from: sender)) }
         }
+    }
+
+    // MARK: - Forwarding
+
+    /// Whether I pass `record` on when it is new to me: it is in an open circle above
+    /// `largeAbove` participants, I take part and did not write it, it is not a `join` or `leave`,
+    /// and it was issued within `forwardMaxAgeMilliseconds`.
+    private func isForwardable(_ record: RecordEnvelope, _ state: State, now nowMs: UInt64) -> Bool {
+        guard record.author != state.me, Spread.classify(record.kind) != .membership,
+              Self.isLargeOpen(record.scope, book: state.book, limits: limits),
+              case let .circle(id) = record.scope, state.book.isParticipant(state.me, in: id)
+        else { return false }
+        return record.issuedAt <= nowMs ? nowMs - record.issuedAt <= limits.forwardMaxAgeMilliseconds : true
+    }
+
+    /// Delivers each record to `Spread.forwardTargets` (never its author or `sender`), at most
+    /// `forwardsPerAuthorPerHour` records per author per circle. No outbox rows: best effort.
+    private func forward(_ records: [RecordEnvelope], from sender: IdentityHash?, _ state: inout State) -> Effect<Action> {
+        let nowMs = Self.millis(now)
+        let cutoff = nowMs > Self.forwardWindowMilliseconds ? nowMs - Self.forwardWindowMilliseconds : 0
+        for (key, times) in state.forwardLog {
+            let recent = times.filter { $0 >= cutoff }
+            state.forwardLog[key] = recent.isEmpty ? nil : recent
+        }
+        var sends: [(RecordEnvelope, [IdentityHash])] = []
+        for record in records {
+            guard case let .circle(id) = record.scope else { continue }
+            let key = ForwardKey(circle: id, author: record.author)
+            guard (state.forwardLog[key]?.count ?? 0) < limits.forwardsPerAuthorPerHour else { continue }
+            var excluding: Set<IdentityHash> = [record.author]
+            if let sender { excluding.insert(sender) }
+            let targets = Spread.forwardTargets(record: record.id, kind: record.kind,
+                                                participants: state.book.participants(of: id),
+                                                me: state.me, excluding: excluding, limits: limits)
+            guard !targets.isEmpty else { continue }
+            state.forwardLog[key, default: []].append(nowMs)
+            sends.append((record, targets))
+        }
+        guard !sends.isEmpty else { return .none }
+        let deliveries = sends
+        return .run { [mesh] _ in
+            for (record, targets) in deliveries { await mesh.deliver(record, targets) }
+        }
+    }
+
+    /// Reads an open circle's `join`, `leave` and `ban` records from the store into the book.
+    private func loadMembership(_ id: CircleID) -> Effect<Action> {
+        .run { [recordStore] send in
+            let records = (try? await recordStore.records(.circle(id))) ?? []
+            await send(.membershipLoaded(id, records.filter { Self.membershipKinds.contains($0.kind) }))
+        }
+    }
+
+    // MARK: - Catch-up
+
+    /// The start of the have-set window.
+    private func haveSince() -> UInt64 {
+        let nowMs = Self.millis(now)
+        return nowMs > Self.haveWindowMilliseconds ? nowMs - Self.haveWindowMilliseconds : 0
+    }
+
+    /// The pull for `scope`: today's form (`have` lists my ids issued at or after `since`) unless
+    /// `digests` (an open circle) and I hold more than `digestAbove` ids in the window; then `have`
+    /// is empty and `digest` (per day) and `governance` (every `roster` and `ban`, any age) are set.
+    /// In an open circle's `have` form, `have` also lists my older rosters and bans, since the
+    /// responder serves those whatever their age.
+    static func pullRequest(scope: SocialKernel.Scope, since: UInt64, digests: Bool, limits: SpreadLimits,
+                            store: RecordStore) async -> SyncRequest {
+        guard digests else {
+            let have = (try? await store.recordIDs(scope, since)) ?? []
+            return SyncRequest(scope: scope, have: have, since: since)
+        }
+        let all = (try? await store.stamps(scope, 0)) ?? []
+        let window = all.filter { $0.issuedAt >= since }
+        let governance = all.filter { $0.kind == .roster || $0.kind == .ban }
+        guard window.count > limits.digestAbove else {
+            let older = governance.filter { $0.issuedAt < since }
+            return SyncRequest(scope: scope, have: (older + window).map(\.id), since: since)
+        }
+        return SyncRequest(scope: scope, have: [], since: since, digest: ScopeDigest.days(window),
+                           governance: ScopeDigest.governance(governance.map(\.id)))
+    }
+
+    /// Asks `server` for the ids in `differing` that I lack, at most `maxWant` per request; what
+    /// comes back is accepted as any pull.
+    private func fetchDiffering(_ differing: [DayIDs], scope: SocialKernel.Scope, from server: IdentityHash) -> Effect<Action> {
+        .run { [mesh, recordStore] send in
+            let firstDay = UInt64(differing.map(\.day).min() ?? 0)
+            let held = Set(((try? await recordStore.stamps(scope, firstDay * ScopeDigest.millisecondsPerDay)) ?? []).map(\.id))
+            var seen: Set<RecordID> = []
+            var lacking: [RecordID] = []
+            for id in differing.flatMap(\.ids) where !held.contains(id) && seen.insert(id).inserted {
+                lacking.append(id)
+            }
+            for start in stride(from: 0, to: lacking.count, by: Self.maxWant) {
+                let batch = Array(lacking[start..<min(start + Self.maxWant, lacking.count)])
+                let request = SyncRequest(scope: scope, have: [], since: 0, want: batch)
+                guard let answer = try? await mesh.pull(request, server) else { return }
+                await send(.pulled(SyncReply(records: answer.records), scope: scope, from: server))
+            }
+        }
+    }
+
+    /// `members` in ascending `SHA256(me ‖ interval ‖ member)` (`interval` as 8 big-endian bytes):
+    /// a different order each interval, and a different one on each phone.
+    static func reconcileOrder(_ members: Set<IdentityHash>, me: IdentityHash, interval: UInt64) -> [IdentityHash] {
+        var prefix = me.bytes
+        prefix.append(contentsOf: (0..<8).map { UInt8(truncatingIfNeeded: interval >> (8 * (7 - $0))) })
+        return members
+            .map { member -> (Data, IdentityHash) in
+                var message = prefix
+                message.append(member.bytes)
+                return (Data(SHA256.hash(data: message)), member)
+            }
+            .sorted { $0.0.lexicographicallyPrecedes($1.0) }
+            .map(\.1)
+    }
+
+    /// Whether `scope` is an `open` circle in `book`.
+    static func isOpen(_ scope: SocialKernel.Scope, book: CircleBook) -> Bool {
+        guard case let .circle(id) = scope else { return false }
+        return book.circles[id]?.kind == .open
+    }
+
+    /// Whether `scope` is an open circle above `limits.largeAbove` participants in `book`.
+    static func isLargeOpen(_ scope: SocialKernel.Scope, book: CircleBook, limits: SpreadLimits) -> Bool {
+        guard case let .circle(id) = scope, book.circles[id]?.kind == .open else { return false }
+        return Spread.isLarge(book.participants(of: id).count, limits: limits)
     }
 
     // MARK: - Serving
@@ -474,8 +928,8 @@ public struct SyncFeature {
     /// An identified requester settles my outbox rows for every record it names in `have` and every
     /// record the reply serves it: either way it has them.
     static func respond(to request: SyncRequest, requester: IdentityHash?, store: RecordStore,
-                        outbox: OutboxStore = .disabled) async -> SyncReply {
-        let reply = await reply(to: request, requester: requester, store: store)
+                        outbox: OutboxStore = .disabled, limits: SpreadLimits = .standard) async -> SyncReply {
+        let reply = await reply(to: request, requester: requester, store: store, limits: limits)
         if let requester {
             let served = reply.records.compactMap { RecordEnvelope(storedBytes: $0)?.id }
             let held = request.have + served
@@ -484,13 +938,21 @@ public struct SyncFeature {
         return reply
     }
 
-    private static func reply(to request: SyncRequest, requester: IdentityHash?, store: RecordStore) async -> SyncReply {
+    /// In an `open` circle, records by an author banned there are never served, other than their
+    /// `leave`. The book for that is built from the scope's rosters and bans only (not its joins).
+    ///
+    /// The special forms, each only for a requester `mayRead` allows: `membersOf` (each named
+    /// person's membership records), `want` (exactly those records), `membersPage` (a page of
+    /// current participants' joins) and `digest` (the differing days' ids, plus every `roster` and
+    /// `ban` when `governance` differs).
+    private static func reply(to request: SyncRequest, requester: IdentityHash?, store: RecordStore,
+                              limits: SpreadLimits) async -> SyncReply {
         guard let records = try? await store.records(request.scope) else { return .empty }
         var book = CircleBook()
         var rosters: [SignedRecord<RosterBody>] = []
         if case .circle = request.scope {
             rosters = records.filter { $0.kind == .roster }.compactMap { $0.decode(RosterBody.self) }
-            book = CircleBook.rebuild(from: rosters)
+            book = CircleBook.rebuild(from: rosters, membership: records.filter { $0.kind == .ban })
         }
         let have = Set(request.have)
         guard Authorization.mayRead(request.scope, reader: requester, book: book) else {
@@ -503,17 +965,142 @@ public struct SyncFeature {
             }
             return capSyncReply(SyncReply(records: removal.map(\.bytes)))
         }
-        let missing = records.filter { $0.issuedAt >= request.since && !have.contains($0.id) }
+        var servable = records
+        if case let .circle(id) = request.scope, book.circles[id]?.kind == .open {
+            servable = records.filter { $0.kind == .leave || !book.isBanned($0.author, in: id) }
+        }
+        if let people = request.membersOf {
+            return capSyncReply(SyncReply(records: membershipRecords(of: people, in: servable).map(\.bytes)))
+        }
+        if let want = request.want {
+            let wanted = Set(want)
+            return capSyncReply(SyncReply(records: servable.filter { wanted.contains($0.id) }.map(\.bytes)))
+        }
+        if request.membersPage == true, case let .circle(id) = request.scope, book.circles[id]?.kind == .open {
+            return memberPage(after: request.membersAfter, of: id, records: records, book: book, size: limits.memberPage)
+        }
+        if let digest = request.digest {
+            return digestReply(digest, governance: request.governance, since: request.since,
+                               records: records, servable: servable)
+        }
+        // An open circle's charter and bans count whatever their age: someone joining an old
+        // group needs them (the requester lists the ones it holds in `have`).
+        let open = isOpen(request.scope, book: book)
+        let missing = servable.filter {
+            ($0.issuedAt >= request.since || (open && ($0.kind == .roster || $0.kind == .ban)))
+                && !have.contains($0.id)
+        }
         return capSyncReply(SyncReply(records: missing.map(\.bytes)))
+    }
+
+    /// For each of my days (records issued at or after `since`) whose digest differs from the
+    /// request's, or that the request lacks, that day's ids; and every `roster` and `ban` of any
+    /// age when the governance digest differs.
+    static func digestReply(_ digest: [DayDigest], governance: Data?, since: UInt64,
+                            records: [RecordEnvelope], servable: [RecordEnvelope]) -> SyncReply {
+        let window = servable.filter { $0.issuedAt >= since }
+        let theirs = Dictionary(digest.map { ($0.day, $0.xor) }, uniquingKeysWith: { first, _ in first })
+        let mine = ScopeDigest.days(window.map { RecordStamp(id: $0.id, issuedAt: $0.issuedAt, kind: $0.kind) })
+        let differingDays = Set(mine.filter { theirs[$0.day] != $0.xor }.map(\.day))
+        var byDay: [UInt32: [RecordID]] = [:]
+        for record in window {
+            let day = ScopeDigest.day(of: record.issuedAt)
+            if differingDays.contains(day) { byDay[day, default: []].append(record.id) }
+        }
+        let differing = byDay.keys.sorted().map { DayIDs(day: $0, ids: byDay[$0] ?? []) }
+        let governing = records.filter { $0.kind == .roster || $0.kind == .ban }
+        let sameGovernance = governance == ScopeDigest.governance(governing.map(\.id))
+        let served = sameGovernance ? [] : servable.filter { $0.kind == .roster || $0.kind == .ban }
+        return capKeepingFields(SyncReply(records: served.map(\.bytes), differing: differing))
+    }
+
+    /// Up to `size` current participants' newest `join` records, in ascending author order after
+    /// `after`, with `nextMember` set when more remain. Participants are worked out from the
+    /// stored records' newest own `join` or `leave` (verified when they were stored) and the bans
+    /// in `book`, without re-verifying every join.
+    static func memberPage(after: IdentityHash?, of id: CircleID, records: [RecordEnvelope], book: CircleBook,
+                           size: Int) -> SyncReply {
+        var newest: [IdentityHash: RecordEnvelope] = [:]
+        for record in records where record.kind == .join || record.kind == .leave {
+            if let current = newest[record.author], (current.issuedAt, current.id) > (record.issuedAt, record.id) { continue }
+            newest[record.author] = record
+        }
+        let members = newest
+            .filter { $0.value.kind == .join && !book.isBanned($0.key, in: id) }
+            .keys
+            .filter { after == nil || $0 > after! }
+            .sorted()
+        let page = Array(members.prefix(max(size, 1)))
+        let next = members.count > page.count ? page.last : nil
+        return capKeepingFields(SyncReply(records: page.compactMap { newest[$0]?.bytes }, nextMember: next), paged: true)
+    }
+
+    /// `capSyncReply` for a reply with `differing` or `nextMember`: the records are cut to fit
+    /// with those fields included (so the transport's own cap leaves the reply as it is), and a
+    /// `differing` list too long alone is cut by whole days from the end. A member page (`paged`)
+    /// cut short ends at the last join that fit, with `nextMember` pointing there, so the next
+    /// page resumes from it.
+    static func capKeepingFields(_ reply: SyncReply, paged: Bool = false,
+                                 maxBytes: Int = maxSyncResponseBytes) -> SyncReply {
+        func fits(_ candidate: SyncReply) -> Bool { encodeSyncReply(candidate).count < maxBytes }
+        if fits(reply) { return reply }
+        var trimmed = reply
+        trimmed.records = []
+        while !fits(trimmed), var days = trimmed.differing, !days.isEmpty {
+            days.removeLast()
+            trimmed.differing = days
+        }
+        var fitting = 0
+        var tooBig = reply.records.count + 1
+        while tooBig - fitting > 1 {
+            let mid = (fitting + tooBig) / 2
+            var candidate = trimmed
+            candidate.records = Array(reply.records.prefix(mid))
+            if paged, mid > 0, let last = RecordEnvelope(storedBytes: reply.records[mid - 1]) {
+                candidate.nextMember = last.author
+            }
+            if fits(candidate) { fitting = mid } else { tooBig = mid }
+        }
+        trimmed.records = Array(reply.records.prefix(fitting))
+        if paged, fitting < reply.records.count, fitting > 0,
+           let last = RecordEnvelope(storedBytes: reply.records[fitting - 1]) {
+            trimmed.nextMember = last.author
+        }
+        return trimmed
+    }
+
+    /// Each person's newest own `join`, newest own `leave`, and the newest `ban` naming them, of
+    /// `records` (one scope, `issuedAt` ascending).
+    static func membershipRecords(of people: [IdentityHash], in records: [RecordEnvelope]) -> [RecordEnvelope] {
+        let wanted = Set(people)
+        var newest: [String: RecordEnvelope] = [:]
+        func keep(_ key: String, _ record: RecordEnvelope) {
+            if let current = newest[key], (current.issuedAt, current.id) > (record.issuedAt, record.id) { return }
+            newest[key] = record
+        }
+        for record in records {
+            switch record.kind {
+            case .join, .leave:
+                if wanted.contains(record.author) { keep("\(record.kind.rawValue) \(record.author.hex)", record) }
+            case .ban:
+                if let target = record.decode(BanBody.self)?.body.member, wanted.contains(target) {
+                    keep("ban \(target.hex)", record)
+                }
+            default:
+                break
+            }
+        }
+        return newest.values.sorted { ($0.issuedAt, $0.id) < ($1.issuedAt, $1.id) }
     }
 
     // MARK: - Scopes
 
     /// Whether a nudge from `sender` about `scope` could name a record I may receive. A circle I do
     /// not know yet is plausible: the nudge may name the roster that adds me. So is a roster from
-    /// the owner of a circle that dropped me: it may add me again.
+    /// the owner of a circle that dropped me: it may add me again. A known open circle: when I take
+    /// part in it or am joining it (`joining`); anyone may write there.
     static func nudgeIsPlausible(scope: SocialKernel.Scope, kind: RecordKind, sender: IdentityHash, me: IdentityHash,
-                                 book: CircleBook) -> Bool {
+                                 book: CircleBook, joining: Set<CircleID> = []) -> Bool {
         switch scope {
         case let .publicLog(author):
             return sender == author
@@ -523,6 +1110,9 @@ public struct SyncFeature {
         case let .circle(id):
             guard let circle = book.circles[id] else { return true }
             if kind == .roster, sender == circle.owner, !circle.dissolved { return true }
+            if circle.kind == .open {
+                return !circle.dissolved && (book.isParticipant(me, in: id) || joining.contains(id))
+            }
             return Authorization.mayRead(scope, reader: me, book: book)
                 && Authorization.mayRead(scope, reader: sender, book: book)
         }
@@ -538,11 +1128,13 @@ public struct SyncFeature {
         return scopes
     }
 
-    /// The scopes I share with `peer`: circles we are both in, and, for a friend, our direct log
-    /// and their public log.
-    static func sharedScopes(with peer: IdentityHash, state: State) -> [SocialKernel.Scope] {
+    /// The scopes I share with `peer`: circles we both take part in, except large open circles (the
+    /// reconcile timer covers those), and, for a friend, our direct log and their public log.
+    static func sharedScopes(with peer: IdentityHash, state: State,
+                             limits: SpreadLimits = .standard) -> [SocialKernel.Scope] {
         var scopes: [SocialKernel.Scope] = state.book.circles(containing: state.me)
-            .filter { $0.members.contains(peer) }
+            .filter { state.book.isParticipant(peer, in: $0.id) }
+            .filter { !isLargeOpen(.circle($0.id), book: state.book, limits: limits) }
             .map { .circle($0.id) }
         if state.friends.contains(peer) {
             scopes.append(.direct(state.me, peer))
@@ -551,12 +1143,12 @@ public struct SyncFeature {
         return scopes
     }
 
-    /// Who may serve `scope` to me: its members other than me (circle), the other party (direct),
-    /// the author then my friends (public log).
+    /// Who may serve `scope` to me: its participants other than me (circle), the other party
+    /// (direct), the author then my friends (public log).
     static func servers(of scope: SocialKernel.Scope, state: State) -> [IdentityHash] {
         switch scope {
         case let .circle(id):
-            return (state.book.circles[id]?.members ?? []).subtracting([state.me]).sorted()
+            return state.book.participants(of: id).subtracting([state.me]).sorted()
         case .direct:
             guard let parties = scope.parties else { return [] }
             return [parties.low, parties.high].filter { $0 != state.me }
@@ -567,5 +1159,10 @@ public struct SyncFeature {
 
     static func millis(_ date: Date) -> UInt64 {
         UInt64(max(0, date.timeIntervalSince1970 * 1000))
+    }
+
+    static func millis(_ duration: Duration) -> UInt64 {
+        let (seconds, attoseconds) = duration.components
+        return UInt64(max(0, seconds)) * 1000 + UInt64(max(0, attoseconds) / 1_000_000_000_000_000)
     }
 }

@@ -4,26 +4,60 @@ import ComposableArchitecture
 /// A pull: "send me the records in `scope` that I lack". `have` lists the ids I already hold in it
 /// issued at or after `since` (milliseconds since 1970), so the set stays small; the responder may
 /// skip records issued before `since` too.
+///
+/// Every field after `since` is optional, absent from the JSON when nil, and decodes when absent,
+/// so an older peer's request still decodes here and a new request with them nil encodes exactly
+/// as before. At most one of the special forms is used per request:
+/// - `membersOf`: answer with each named person's newest `join`, `leave` and `ban` in the scope,
+///   whatever their age (a record from an author whose `join` I lack is held while I ask);
+/// - `digest` and `governance` (with `have` empty): the scope is too big to list; the responder
+///   answers `SyncReply.differing` for days whose ids differ, and every `roster` and `ban` when
+///   `governance` differs;
+/// - `want`: exactly these records, those the requester may read;
+/// - `membersPage` with `membersAfter`: a page of current participants' `join` records in
+///   ascending author order after the cursor (nil: from the start).
 public struct SyncRequest: Codable, Equatable, Sendable {
     public var scope: Scope
     public var have: [RecordID]
     public var since: UInt64
+    public var membersOf: [IdentityHash]?
+    public var digest: [DayDigest]?
+    public var governance: Data?
+    public var want: [RecordID]?
+    public var membersAfter: IdentityHash?
+    public var membersPage: Bool?
 
-    public init(scope: Scope, have: [RecordID], since: UInt64) {
+    public init(scope: Scope, have: [RecordID], since: UInt64, membersOf: [IdentityHash]? = nil,
+                digest: [DayDigest]? = nil, governance: Data? = nil, want: [RecordID]? = nil,
+                membersAfter: IdentityHash? = nil, membersPage: Bool? = nil) {
         self.scope = scope
         self.have = have
         self.since = since
+        self.membersOf = membersOf
+        self.digest = digest
+        self.governance = governance
+        self.want = want
+        self.membersAfter = membersAfter
+        self.membersPage = membersPage
     }
 }
 
 /// The answer to a pull: record JSON, each a `SignedRecord<Body>` encoding. Not a signed message:
 /// every record is verified and authorized by the receiver on its own. An empty reply is also the
 /// refusal (an unauthorized or unidentified requester), so refusal reveals nothing.
+///
+/// The optional fields decode when absent and are left out of the JSON when nil:
+/// - `differing`: for a digest request, each day whose ids differ, with the responder's ids;
+/// - `nextMember`: for a member page, the cursor of the next page when more remain.
 public struct SyncReply: Codable, Equatable, Sendable {
     public var records: [Data]
+    public var differing: [DayIDs]?
+    public var nextMember: IdentityHash?
 
-    public init(records: [Data]) {
+    public init(records: [Data], differing: [DayIDs]? = nil, nextMember: IdentityHash? = nil) {
         self.records = records
+        self.differing = differing
+        self.nextMember = nextMember
     }
 
     public static let empty = SyncReply(records: [])

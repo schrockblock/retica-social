@@ -61,6 +61,7 @@ enum AppRuntime {
                 $0.signer = signer
                 $0.recordStore = recordStore
                 $0.outboxStore = OutboxStore.live(db: db)
+                $0.memberPagingStore = MemberPagingStore.live(db: db)
                 $0.blockStore = blockStore
                 $0.blockedPeople = blockedPeople
                 #if os(iOS)

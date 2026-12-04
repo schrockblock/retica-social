@@ -73,6 +73,8 @@ public final class InMemoryFabric: @unchecked Sendable {
     private var toDrop: [IdentityHash: Int] = [:]
     /// Packets put on the air (handed over or lost in flight), per (record, recipient).
     private var aired: [PairKey: Int] = [:]
+    /// The same, per (record, sender).
+    private var airedBy: [PairKey: Int] = [:]
     private var proofsSent = 0
 
     public init(inlineLimit: Int = SyncPacket.maxPlaintext) {
@@ -100,6 +102,12 @@ public final class InMemoryFabric: @unchecked Sendable {
     /// A packet waiting for a path is not on the air yet.
     public func packets(of record: RecordID, to recipient: IdentityHash) -> Int {
         locked { aired[PairKey(record: record, recipient: recipient)] ?? 0 }
+    }
+
+    /// Packets carrying `record` that `sender` put on the air (handed over or lost in flight):
+    /// a phone's own cost for one record, publishing or forwarding.
+    public func packets(of record: RecordID, from sender: IdentityHash) -> Int {
+        locked { airedBy[PairKey(record: record, recipient: sender)] ?? 0 }
     }
 
     /// Packets for `recipient` waiting in `sender`'s memory (`lostUnlessResent`).
@@ -142,7 +150,11 @@ public final class InMemoryFabric: @unchecked Sendable {
                 }
                 guard reachable.0 else { throw Unreachable(peer: peer) }
                 guard let responder = reachable.1 else { return .empty }
-                return await responder(request, id)
+                // As the live runtime: the request travels as JSON, the reply is capped
+                // (`MeshRuntime.serveReply`) and travels as `encodeSyncReply` JSON.
+                let wire = try JSONDecoder().decode(SyncRequest.self, from: JSONEncoder().encode(request))
+                let reply = capSyncReply(await responder(wire, id))
+                return try JSONDecoder().decode(SyncReply.self, from: encodeSyncReply(reply))
             },
             serve: { [weak self] responder in
                 self?.locked { self?.nodes[id]?.responder = responder }
@@ -269,6 +281,7 @@ public final class InMemoryFabric: @unchecked Sendable {
     /// sender is online, proved.
     private func air(_ record: RecordEnvelope, from sender: IdentityHash, to recipient: IdentityHash) {
         aired[PairKey(record: record.id, recipient: recipient), default: 0] += 1
+        airedBy[PairKey(record: record.id, recipient: sender), default: 0] += 1
         if let pending = toDrop[recipient], pending > 0 {
             toDrop[recipient] = pending - 1
             return

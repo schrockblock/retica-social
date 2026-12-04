@@ -446,9 +446,197 @@ struct Cell: Sendable, CustomTestStringConvertible {
 
     /// `RecordKind` raw values the judge switches on, and `CircleKind` raw values the snapshot uses.
     @Test func kindNamesArePinned() {
-        #expect(NotifySnapshot.CircleKind.allCases.map(\.rawValue) == ["friends", "group", "personal"])
+        #expect(NotifySnapshot.CircleKind.allCases.map(\.rawValue) == ["friends", "group", "personal", "open"])
         let kinds = ["profile", "post", "comment", "reaction", "retract", "friendRequest", "friendAccept",
                      "unfriend", "roster", "leave"]
         #expect(Set(Variant.allCases.map(\.kind)) == Set(kinds))
+    }
+}
+
+// MARK: - Public groups (Task 7)
+//
+// Scenario matrix (written before the tests). Same cast as above; I take part in two public
+// groups: "Town Square" (large: listed with no members) and "Corner Club" (small: members me,
+// Ada, Bo). `threads` holds one post of Cy's I commented on (T). A stranger's nudge never decodes
+// (a); a comment nudge names no post (b).
+//
+// Record (scope)                         | Ada (friend)                   | Bo (co-member, not friend)        | Cy (stranger)                        | Dee (blocked)
+// ---------------------------------------|--------------------------------|-----------------------------------|--------------------------------------|--------------
+// post (Town Square)                     | "Ada posted in Town Square" P  | silent (not a friend)             | silent (not a friend)                | silent
+//                                        |   nudge: same, ""              |   nudge: silent                   |   nudge: silent (a)                  |
+// comment on my post (Town Square)       | "Ada commented on your post" C | "Bo commented on your post" C     | "<cy8> commented on your post" C     | silent
+// comment on T (Town Square)             | "Ada also commented in Town Square" C | same for Bo                | same for <cy8>                       | silent
+// comment on another post (Town Square)  | silent                         | silent                            | silent                               | silent
+// any comment nudge (Town Square)        | silent (b)                     | silent (b)                        | silent (a)                           | silent
+// post (Corner Club, small)              | "Ada posted in Corner Club" P  | "Bo posted in Corner Club" P      | silent (not a member)                | silent
+// comment on my post (Corner Club)       | "Ada commented on your post" C | "Bo commented on your post" C     | silent (not a member, not a friend)  | silent
+// comment on T (Corner Club)             | silent (threads only count when large) | silent                    | silent                               | silent
+// invite (direct, to me)                 | "Ada invited you to Town Square" | "Bo invited you to Town Square" | "<cy8> invited you to Town Square"   | silent
+//                                        |   nudge: "Ada invited you to a group" | nudge: same for Bo         |   nudge: silent (a)                  |
+// invite whose id ≠ owner+nonce          | silent                         | silent                            | silent                               | silent
+// invite in a direct scope not mine      | silent                         | none: same rule as Ada's          | none: same rule                      | silent
+// join, leave, ban (Town Square), groupCard (sender's public log) | silent | silent                       | silent                               | silent
+// post in a large public group I am not in | none: the builder lists an open circle only when I take part (builder tests); the judge sees an unknown circle, covered by `unknownCircle`.
+//
+// Outside the matrix: a version-1 snapshot file loads as nil and gives "New activity".
+// Not modelled: who is actually a participant of a large group (the snapshot does not say), so a
+// friend's post there banners whether or not they joined; the hub and the real app-group file.
+
+extension NotifyFixture {
+    static let townSquare = Data(repeating: 0x54, count: 16)
+    static let cornerClub = Data(repeating: 0x43, count: 16)
+    static let threadPost = Data(repeating: 0xC3, count: 32)
+
+    struct Join: Codable { var circle: String }                                              // JoinBody
+    struct Ban: Codable { var circle: String; var member: String; var lifted: Bool = false } // BanBody
+    struct Pointer: Codable { var circle: String; var owner: String; var nonce: String; var name: String } // GroupPointer
+
+    /// A `GroupPointer` for a group owned by `owner`, its id derived as SocialKernel's
+    /// `CircleID.derived` (unless `circle` overrides it).
+    static func pointer(owner: Identity, name: String, circle: Data? = nil) -> Pointer {
+        let nonce = Data(repeating: 0x0E, count: 16)
+        let derived = Data(SHA256.hash(data: Data("circle".utf8) + owner.hash + nonce).prefix(16))
+        return Pointer(circle: hex(circle ?? derived), owner: hex(owner.hash), nonce: hex(nonce), name: name)
+    }
+
+    /// `snapshot` plus the large "Town Square", the small "Corner Club" and one thread.
+    static var publicSnapshot: NotifySnapshot {
+        var s = snapshot
+        s.circles[hex(townSquare)] = .init(name: "Town Square", kind: .open, members: [], large: true)
+        s.circles[hex(cornerClub)] = .init(name: "Corner Club", kind: .open, members: [me.hash, ada.hash, bo.hash])
+        s.threads = [threadPost]
+        return s
+    }
+}
+
+@Suite struct NotifyJudgePublicGroupTests {
+    typealias F = NotifyFixture
+
+    func judge(_ raw: Data) -> NotifyDecision { F.judge(raw, snapshot: F.publicSnapshot) ?? .silent }
+    func post(in circle: Data, by who: Who, nudge: Bool = false) throws -> Data {
+        try F.pushed(F.Post(text: F.postText), kind: "post", scope: F.circle(circle), by: who.identity, nudge: nudge)
+    }
+    func comment(on post: Data, in circle: Data, by who: Who, nudge: Bool = false) throws -> Data {
+        try F.pushed(F.Comment(post: F.hex(post), text: F.commentText), kind: "comment", scope: F.circle(circle),
+                     by: who.identity, nudge: nudge)
+    }
+    func invite(by who: Who, nudge: Bool = false, pointer: F.Pointer? = nil, scope: String? = nil) throws -> Data {
+        try F.pushed(pointer ?? F.pointer(owner: F.ada, name: "Town Square"), kind: "invite",
+                     scope: scope ?? F.direct(who.identity, F.me), by: who.identity, nudge: nudge)
+    }
+
+    @Test func aFriendsPostInALargeGroupBanners() throws {
+        #expect(judge(try post(in: F.townSquare, by: .ada)) == .banner(title: "Ada posted in Town Square", body: F.postText))
+        #expect(judge(try post(in: F.townSquare, by: .ada, nudge: true)) == .banner(title: "Ada posted in Town Square", body: ""))
+    }
+
+    @Test func aStrangersPostInALargeGroupIsSilent() throws {
+        for who in [Who.bo, .cy, .dee] {
+            for nudge in [false, true] {
+                #expect(judge(try post(in: F.townSquare, by: who, nudge: nudge)) == .silent, "\(who) nudge \(nudge)")
+            }
+        }
+    }
+
+    @Test func aCommentOnMyPostInALargeGroupBanners() throws {
+        for who in [Who.ada, .bo, .cy] {
+            #expect(judge(try comment(on: F.myPost, in: F.townSquare, by: who))
+                    == .banner(title: "\(who.name) commented on your post", body: F.commentText), "\(who)")
+        }
+        #expect(judge(try comment(on: F.myPost, in: F.townSquare, by: .dee)) == .silent)
+    }
+
+    @Test func aCommentOnAThreadIJoinedInALargeGroupBanners() throws {
+        for who in [Who.ada, .bo, .cy] {
+            #expect(judge(try comment(on: F.threadPost, in: F.townSquare, by: who))
+                    == .banner(title: "\(who.name) also commented in Town Square", body: F.commentText), "\(who)")
+        }
+        #expect(judge(try comment(on: F.threadPost, in: F.townSquare, by: .dee)) == .silent)
+    }
+
+    @Test func aCommentOnSomeoneElsesPostInALargeGroupIsSilent() throws {
+        for who in Who.allCases {
+            #expect(judge(try comment(on: F.otherPost, in: F.townSquare, by: who)) == .silent, "\(who)")
+            // A nudge names no post.
+            #expect(judge(try comment(on: F.threadPost, in: F.townSquare, by: who, nudge: true)) == .silent, "\(who)")
+            #expect(judge(try comment(on: F.myPost, in: F.townSquare, by: who, nudge: true)) == .silent, "\(who)")
+        }
+    }
+
+    @Test func aSmallPublicGroupNotifiesEveryone() throws {
+        for who in [Who.ada, .bo] {
+            #expect(judge(try post(in: F.cornerClub, by: who))
+                    == .banner(title: "\(who.name) posted in Corner Club", body: F.postText), "\(who)")
+            #expect(judge(try comment(on: F.myPost, in: F.cornerClub, by: who))
+                    == .banner(title: "\(who.name) commented on your post", body: F.commentText), "\(who)")
+            // Threads count only in a large group.
+            #expect(judge(try comment(on: F.threadPost, in: F.cornerClub, by: who)) == .silent, "\(who)")
+        }
+        // Not a member and not a friend; blocked.
+        #expect(judge(try post(in: F.cornerClub, by: .cy)) == .silent)
+        #expect(judge(try comment(on: F.myPost, in: F.cornerClub, by: .cy)) == .silent)
+        #expect(judge(try post(in: F.cornerClub, by: .dee)) == .silent)
+    }
+
+    @Test func anInviteBanners() throws {
+        for who in [Who.ada, .bo, .cy] {
+            #expect(judge(try invite(by: who)) == .banner(title: "\(who.name) invited you to Town Square", body: ""), "\(who)")
+        }
+        for who in [Who.ada, .bo] {
+            #expect(judge(try invite(by: who, nudge: true)) == .banner(title: "\(who.name) invited you to a group", body: ""),
+                    "\(who)")
+        }
+    }
+
+    @Test func anInviteFromABlockedPersonIsSilent() throws {
+        #expect(judge(try invite(by: .dee)) == .silent)
+        #expect(judge(try invite(by: .dee, nudge: true)) == .silent)
+    }
+
+    /// An invitation whose id does not match its owner and nonce, with a blank name, or in a
+    /// direct scope that is not between the sender and me, is never shown.
+    @Test func aMalformedInviteIsSilent() throws {
+        let forged = F.pointer(owner: F.ada, name: "Town Square", circle: F.townSquare)
+        #expect(judge(try invite(by: .ada, pointer: forged)) == .silent)
+        #expect(judge(try invite(by: .ada, pointer: F.pointer(owner: F.ada, name: "  "))) == .silent)
+        #expect(judge(try invite(by: .ada, scope: F.direct(F.ada, F.bo))) == .silent)
+    }
+
+    @Test func joinsLeavesBansAndCardsAreSilent() throws {
+        let square = F.circle(F.townSquare), h = F.hex
+        for nudge in [false, true] {
+            let raws = [
+                try F.pushed(F.Join(circle: h(F.townSquare)), kind: "join", scope: square, by: F.ada, nudge: nudge),
+                try F.pushed(F.Leave(circle: h(F.townSquare)), kind: "leave", scope: square, by: F.ada, nudge: nudge),
+                try F.pushed(F.Ban(circle: h(F.townSquare), member: h(F.cy.hash)), kind: "ban", scope: square,
+                             by: F.ada, nudge: nudge),
+                try F.pushed(F.pointer(owner: F.ada, name: "Town Square"), kind: "groupCard", scope: F.publicLog(F.ada),
+                             by: F.ada, nudge: nudge),
+            ]
+            for (index, raw) in raws.enumerated() {
+                #expect(F.judge(raw, snapshot: F.publicSnapshot) == .silent, "case \(index) nudge \(nudge)")
+            }
+        }
+    }
+
+    /// A snapshot file the previous app version wrote (version 1, no `large`, no `threads`) is
+    /// ignored, as an unreadable one is: every packet gives the "New activity" fallback.
+    @Test func aVersionOneSnapshotFallsBack() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appending(path: "social-notify-\(UUID().uuidString)", directoryHint: .isDirectory)
+        let store = NotifySnapshotStore(directory: directory)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let me = F.me.hash.base64EncodedString(), ada = F.ada.hash.base64EncodedString()
+        let v1 = """
+        {"blocked":[],"circles":{"\(F.hex(F.group))":{"kind":"group","members":["\(me)","\(ada)"],"name":"Hill Street"}},\
+        "friends":["\(ada)"],"keys":{},"me":"\(me)","myPosts":[],"names":{"\(F.hex(F.ada.hash))":"Ada"},"version":1}
+        """
+        try Data(v1.utf8).write(to: store.url)
+        let loaded = store.load()
+        #expect(loaded == nil)
+        // A friend's group post that a current snapshot would name gives the content-free fallback.
+        let raw = try post(in: F.group, by: .ada)
+        #expect(F.judge(raw, snapshot: loaded) == NotifyJudge.fallback)
+        #expect(F.judge(raw, snapshot: F.publicSnapshot) == .banner(title: "Ada posted in Hill Street", body: F.postText))
     }
 }

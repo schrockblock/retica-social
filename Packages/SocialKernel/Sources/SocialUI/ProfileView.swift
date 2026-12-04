@@ -30,6 +30,7 @@ public struct ProfileView<Extra: View>: View {
                     }
                 }
                 friendsSection
+                groupsSection
                 timeline
             }
         }
@@ -167,6 +168,41 @@ public struct ProfileView<Extra: View>: View {
                     .foregroundStyle(.secondary)
             }
         }
+    }
+
+    /// Their public groups (from the cards in their public log), each with Join, "Joined" or
+    /// "Joining…". Shown only when there is at least one.
+    @ViewBuilder
+    private var groupsSection: some View {
+        if !store.groupCards.isEmpty {
+            Section("Groups") {
+                ForEach(store.groupCards, id: \.circle) { pointer in
+                    groupCardRow(pointer)
+                }
+            }
+            .accessibilityIdentifier("profile.groups")
+        }
+    }
+
+    private func groupCardRow(_ pointer: GroupPointer) -> some View {
+        let status = store.state.cardStatus(pointer)
+        return HStack(spacing: 12) {
+            Image(systemName: "person.3.fill")
+                .foregroundStyle(.white)
+                .frame(width: 32, height: 32)
+                .background(FeedStyle.accent, in: .rect(cornerRadius: 6))
+                .accessibilityHidden(true)
+            Text(pointer.name)
+            Spacer()
+            Button(status.title) { store.send(.joinGroupTapped(pointer)) }
+                .buttonStyle(.bordered)
+                .tint(FeedStyle.accent)
+                .disabled(status != .join)
+                .accessibilityIdentifier("profile.groups.join")
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+        .accessibilityIdentifier("profile.groups.row")
     }
 
     /// Their posts I may see, newest first, as the feed's cards.

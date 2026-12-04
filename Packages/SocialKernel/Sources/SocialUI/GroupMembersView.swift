@@ -16,6 +16,7 @@ public struct GroupMembersView: View {
     @State private var newName = ""
     @State private var confirmingDelete = false
     @State private var confirmingLeave = false
+    @State private var showingInvite = false
 
     public init(store: StoreOf<GroupMembersFeature>) {
         self.store = store
@@ -35,12 +36,51 @@ public struct GroupMembersView: View {
                     RefusalLine(message: refusal) { store.send(.refusalDismissed) }
                 }
             }
-            Section {
-                ForEach(store.orderedMembers, id: \.self) { person in
-                    row(person)
+            if store.isPublic {
+                Section {
+                    ForEach(store.orderedModerators, id: \.self) { person in
+                        row(person)
+                    }
+                } header: {
+                    Text(store.moderatorsHeaderText)
                 }
-            } header: {
-                Text(store.headerText)
+                Section {
+                    ForEach(store.orderedPlainMembers, id: \.self) { person in
+                        row(person)
+                    }
+                } header: {
+                    Text(store.plainMembersHeaderText)
+                }
+                if store.canRestore, !store.banned.isEmpty {
+                    Section {
+                        ForEach(store.orderedBanned, id: \.self) { person in
+                            removedRow(person)
+                        }
+                    } header: {
+                        Text(GroupMembersFeature.State.removedPeopleTitle)
+                    }
+                }
+            } else {
+                Section {
+                    ForEach(store.orderedMembers, id: \.self) { person in
+                        row(person)
+                    }
+                } header: {
+                    Text(store.headerText)
+                }
+            }
+            if store.canInvite {
+                Section {
+                    Button {
+                        showingInvite = true
+                    } label: {
+                        Label(GroupMembersFeature.State.inviteTitle, systemImage: "person.badge.plus")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .disabled(store.inviteCandidates.isEmpty)
+                    .accessibilityIdentifier("members.invite")
+                }
             }
             if !store.isOwner {
                 Section {
@@ -54,12 +94,15 @@ public struct GroupMembersView: View {
             if store.isOwner {
                 ToolbarItem(placement: .primaryAction) {
                     Menu {
-                        Button {
-                            showingAdd = true
-                        } label: {
-                            Label("Add members", systemImage: "person.badge.plus")
+                        if !store.isPublic {
+                            Button {
+                                showingAdd = true
+                            } label: {
+                                Label("Add members", systemImage: "person.badge.plus")
+                            }
+                            .disabled(store.addableFriends.isEmpty
+                                      || store.circle.members.count >= CircleBook.maxMembers)
                         }
-                        .disabled(store.addableFriends.isEmpty || store.circle.members.count >= CircleBook.maxMembers)
                         Button {
                             newName = store.circle.name
                             renaming = true
@@ -84,6 +127,12 @@ public struct GroupMembersView: View {
                 current: store.circle.members.count,
                 name: { store.people.name(of: $0) },
                 onAdd: { store.send(.addTapped($0)) })
+        }
+        .sheet(isPresented: $showingInvite) {
+            InviteFriendsSheet(
+                candidates: store.inviteCandidates,
+                name: { store.people.name(of: $0) },
+                onInvite: { store.send(.inviteTapped($0)) })
         }
         .alert("Rename group", isPresented: $renaming) {
             TextField("Name", text: $newName)
@@ -116,6 +165,10 @@ public struct GroupMembersView: View {
                             Text("Admin")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                        } else if store.isPublic, store.circle.members.contains(person) {
+                            Text("Moderator")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
                     }
                     Spacer()
@@ -125,13 +178,101 @@ public struct GroupMembersView: View {
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("members.row")
-            if store.isOwner, person != store.me {
+            if !store.isPublic, store.state.canRemove(person) {
                 Button("Remove", role: .destructive) { store.send(.removeTapped(person)) }
                     .buttonStyle(.borderless)
                     .font(.subheadline)
                     .accessibilityIdentifier("members.remove")
             }
+            if store.isPublic, store.state.canRemove(person) || store.state.canChangeModerator(person) {
+                moderationMenu(person)
+            }
         }
+    }
+
+    /// A public group's per-member actions: moderators remove; the owner also changes moderators.
+    private func moderationMenu(_ person: IdentityHash) -> some View {
+        Menu {
+            if store.state.canChangeModerator(person) {
+                if store.circle.members.contains(person) {
+                    Button(GroupMembersFeature.State.removeModeratorTitle) {
+                        store.send(.setModerator(person, false))
+                    }
+                } else {
+                    Button(GroupMembersFeature.State.makeModeratorTitle) {
+                        store.send(.setModerator(person, true))
+                    }
+                    .disabled(store.moderatorsFull)
+                    if store.moderatorsFull {
+                        Text(GroupsFeature.tooManyModeratorsMessage)
+                    }
+                }
+            }
+            if store.state.canRemove(person) {
+                Button(GroupMembersFeature.State.removeFromGroupTitle, role: .destructive) {
+                    store.send(.banTapped(person))
+                }
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+                .accessibilityLabel("Member actions")
+        }
+        .buttonStyle(.borderless)
+        .accessibilityIdentifier("members.moderation")
+    }
+
+    /// A removed person, with Restore.
+    private func removedRow(_ person: IdentityHash) -> some View {
+        let name = store.people.name(of: person)
+        return HStack(spacing: 10) {
+            InitialsAvatar(name: name, person: person, size: 36)
+            Text(name)
+            Spacer()
+            Button(GroupMembersFeature.State.restoreTitle) { store.send(.restoreTapped(person)) }
+                .buttonStyle(.borderless)
+                .font(.subheadline)
+                .accessibilityIdentifier("members.restore")
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+        .accessibilityIdentifier("members.removed")
+    }
+}
+
+/// "Invite friends" for a public group: my friends not in it and not blocked, picked with checkmarks.
+struct InviteFriendsSheet: View {
+    let candidates: [IdentityHash]
+    let name: (IdentityHash) -> String
+    let onInvite: (Set<IdentityHash>) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var selected: Set<IdentityHash> = []
+
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(candidates, id: \.self) { person in
+                    FriendPickRow(name: name(person), person: person, isSelected: selected.contains(person)) {
+                        if selected.contains(person) { selected.remove(person) } else { selected.insert(person) }
+                    }
+                }
+            }
+            .navigationTitle(GroupMembersFeature.State.inviteTitle)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Invite") {
+                        onInvite(selected)
+                        dismiss()
+                    }
+                    .disabled(selected.isEmpty)
+                }
+            }
+        }
+        #if os(macOS)
+        .frame(minWidth: 380, minHeight: 420)
+        #endif
     }
 }
 

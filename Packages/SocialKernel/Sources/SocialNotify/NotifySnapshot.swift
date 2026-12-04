@@ -9,26 +9,35 @@ import Foundation
 /// lowercase hex in dictionary keys. JSON keys are FROZEN once shipped; bump `currentVersion` on
 /// any incompatible change (a snapshot of another version loads as nil, which gives "New activity").
 public struct NotifySnapshot: Codable, Equatable, Sendable {
-    public static let currentVersion = 1
+    /// 2: `CircleKind.open`, `CircleInfo.large` and `threads` (public groups).
+    public static let currentVersion = 2
 
     /// Mirrors SocialKernel's `CircleKind` raw values (SocialNotify cannot import SocialKernel).
     public enum CircleKind: String, Codable, Sendable, CaseIterable {
         case friends
         case group
         case personal
+        /// A public group. Listed only when I take part in it.
+        case open
     }
 
     /// One circle I hold a roster for.
     public struct CircleInfo: Codable, Equatable, Sendable {
         public var name: String
         public var kind: CircleKind
-        /// 16-byte identity hashes, owner included (the roster's `members`).
+        /// 16-byte identity hashes, owner included: the roster's `members`, or for an `open` circle
+        /// its participants. Empty when `large`.
         public var members: [Data]
+        /// An `open` circle above SocialKernel's `SpreadLimits.largeAbove` participants (decided by
+        /// the app, which can read that limit). Its members are not listed, and only a friend's
+        /// post, a comment on my post or on a post in `threads`, give a banner.
+        public var large: Bool
 
-        public init(name: String, kind: CircleKind, members: [Data]) {
+        public init(name: String, kind: CircleKind, members: [Data], large: Bool = false) {
             self.name = name
             self.kind = kind
-            self.members = members
+            self.members = large ? [] : members
+            self.large = large
         }
     }
 
@@ -45,11 +54,15 @@ public struct NotifySnapshot: Codable, Equatable, Sendable {
     public var circles: [String: CircleInfo]
     /// My recent posts' 32-byte record ids, for "commented on your post".
     public var myPosts: [Data]
+    /// 32-byte ids of the posts I commented on, newest first, for "commented on a post you
+    /// commented on" in large public groups.
+    public var threads: [Data]
     /// Lowercase identity hex to the 64-byte public key, so the extension can verify nudges.
     public var keys: [String: Data]
 
     public init(me: Data, friends: [Data] = [], blocked: [Data] = [], names: [String: String] = [:],
-                circles: [String: CircleInfo] = [:], myPosts: [Data] = [], keys: [String: Data] = [:]) {
+                circles: [String: CircleInfo] = [:], myPosts: [Data] = [], threads: [Data] = [],
+                keys: [String: Data] = [:]) {
         self.version = Self.currentVersion
         self.me = me
         self.friends = friends
@@ -57,6 +70,7 @@ public struct NotifySnapshot: Codable, Equatable, Sendable {
         self.names = names
         self.circles = circles
         self.myPosts = myPosts
+        self.threads = threads
         self.keys = keys
     }
 }

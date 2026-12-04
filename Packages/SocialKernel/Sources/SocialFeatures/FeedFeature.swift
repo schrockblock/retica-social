@@ -53,6 +53,9 @@ public struct FeedFeature {
         /// People I blocked (set by the parent). Their records stay in `records` and are left out of
         /// the fold: no post, comment or reaction of theirs shows until I unblock them.
         public var blocked: Set<IdentityHash> = []
+        /// Standing bans per public group (set by the parent): a banned author's records in that
+        /// group are left out of the fold, as a blocked author's are everywhere.
+        public var banned: [CircleID: Set<IdentityHash>] = [:]
 
         public init(me: IdentityHash, people: People = People(), readable: Set<SocialKernel.Scope> = [],
                     groups: [Circle] = []) {
@@ -101,10 +104,15 @@ public struct FeedFeature {
 
         mutating func refold() {
             let blocked = self.blocked
+            let banned = self.banned
             let folded = FeedFold.items(
                 me: me,
                 records: records.values
-                    .filter { !blocked.contains($0.envelope.author) }
+                    .filter { record in
+                        guard !blocked.contains(record.envelope.author) else { return false }
+                        guard case let .circle(id) = record.envelope.scope else { return true }
+                        return !(banned[id]?.contains(record.envelope.author) ?? false)
+                    }
                     .map { ($0.envelope, receivedAt: $0.receivedAt) },
                 canRead: { canRead($0) })
             items = IdentifiedArray(uniqueElements: folded)
@@ -134,6 +142,8 @@ public struct FeedFeature {
         case groupsChanged([Circle])
         /// The people I blocked now: their posts, comments and reactions leave (or rejoin) the feed.
         case blockedChanged(Set<IdentityHash>)
+        /// The standing bans of the public groups I hold: banned authors' records there leave the feed.
+        case bannedChanged([CircleID: Set<IdentityHash>])
         case postTapped(RecordID)
         case authorTapped(IdentityHash)
         case refreshPulled
@@ -195,6 +205,12 @@ public struct FeedFeature {
             case let .blockedChanged(blocked):
                 guard blocked != state.blocked else { return .none }
                 state.blocked = blocked
+                state.refold()
+                return .none
+
+            case let .bannedChanged(banned):
+                guard banned != state.banned else { return .none }
+                state.banned = banned
                 state.refold()
                 return .none
 

@@ -189,6 +189,9 @@ public struct FriendsFeature {
             /// A scanned code gave this person's public key; the mesh may need it to reach them
             /// before they announce.
             case contactLearned(ContactID)
+            /// The scanner read a public group's code: the parent's Groups tab shows it as an
+            /// invitation.
+            case groupLinkScanned(GroupLink)
         }
     }
 
@@ -229,6 +232,8 @@ public struct FriendsFeature {
 
     /// The scanner's check: nil to accept `payload`, else the caption to show while scanning on.
     public static func scanCheck(_ payload: String, me: IdentityHash) -> String? {
+        // A public group's code (checked: its id derives from owner and nonce) is accepted too.
+        if GroupLink.parse(payload) != nil { return nil }
         switch ContactID.parse(payload) {
         case let .failure(error):
             return error.message
@@ -278,6 +283,9 @@ public struct FriendsFeature {
 
             case let .codeScanned(payload):
                 state.isShowingScanner = false
+                if let link = GroupLink.parse(payload) {
+                    return .send(.delegate(.groupLinkScanned(link)))
+                }
                 switch ContactID.parse(payload) {
                 case let .failure(error):
                     state.refusal = error.message
@@ -322,6 +330,9 @@ public struct FriendsFeature {
                     return .none
                 case .block, .unblock:
                     // The parent owns the block list; it unfriends through `unfriend` first.
+                    return .none
+                case .joinGroup:
+                    // The parent's Groups tab carries out a join from a profile's group card.
                     return .none
                 }
 

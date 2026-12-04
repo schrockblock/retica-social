@@ -22,7 +22,14 @@ public enum NotifyDecision: Equatable, Sendable {
 /// - post in a circle the snapshot does not list (pending, left or unknown), from anyone: silent;
 /// - comment on one of my posts, from a friend or a co-member: "<Name> commented on your post";
 /// - friend request to me from anyone not blocked: "<Name> sent you a friend request";
-/// - friend accept to me from anyone not blocked: "<Name> accepted your friend request".
+/// - friend accept to me from anyone not blocked: "<Name> accepted your friend request";
+/// - public (`open`) group at or below the large limit: as a group above;
+/// - large public group (listed only when I take part; no members listed): a friend's post,
+///   "<Name> posted in <Circle>"; anyone's comment on my post, "<Name> commented on your post", or
+///   on a post in `threads`, "<Name> also commented in <Circle>"; nobody else's post;
+/// - invite to me (direct scope) from anyone not blocked: "<Name> invited you to <Group>", the
+///   group named by the body's `GroupPointer` (silent when its id does not match owner and
+///   nonce), or "<Name> invited you to a group" for a nudge.
 /// The body is the post or comment text (inline only, cut to `bodyLimit`), else empty.
 /// Everything else is silent. No snapshot: "New activity" with no content, for anything that decoded.
 public enum NotifyJudge {
@@ -43,10 +50,12 @@ public enum NotifyJudge {
             guard case let .circle(id) = item.scope else { return nil }
             return snapshot.circles[id.pushHex]
         }
-        /// Friend, or a fellow member of the circle the record is in.
+        /// Friend, or a fellow member of the circle the record is in. In a large public group, which
+        /// lists no members, anyone not blocked (the snapshot lists it only when I take part).
         var allowed: Bool {
             guard !isFriend else { return true }
             guard let circle else { return false }
+            if isLargeOpen(circle) { return true }
             return circle.members.contains(me) && circle.members.contains(sender)
         }
 
@@ -71,9 +80,16 @@ public enum NotifyJudge {
                 // The snapshot lists every circle I have accepted. One it does not list is a
                 // group I have not accepted yet, have left, or never knew: no banner.
                 guard let circle else { return .silent }
+                if isLargeOpen(circle) {
+                    // A large public group: only my friends' posts. The snapshot lists it only
+                    // when I take part, and lists no members.
+                    guard isFriend else { return .silent }
+                    return .banner(title: "\(name) posted in \(circle.name)", body: body)
+                }
                 guard circle.members.contains(me) else { return .silent }
                 switch circle.kind {
-                case .group:
+                case .group, .open:
+                    // A public group at or below the large limit judges as a private group.
                     guard circle.members.contains(sender) else { return .silent }
                     return .banner(title: "\(name) posted in \(circle.name)", body: body)
                 case .personal:
@@ -90,18 +106,39 @@ public enum NotifyJudge {
         case "comment":
             let body: String
             var onMyPost = isOnlyMine(item.scope, me: me)
+            var onMyThread = false
             if let fields = item.body {
                 guard let postHex = fields["post"]?.string, let post = Data(pushHex: postHex),
                       post.count == 32, postHex == post.pushHex,
                       let text = fields["text"]?.string
                 else { return .silent }
                 onMyPost = onMyPost || snapshot.myPosts.contains(post)
+                // A post I commented on counts in a large public group only.
+                if let circle, isLargeOpen(circle) {
+                    onMyThread = snapshot.threads.contains(post)
+                }
                 body = excerpt(text)
             } else {
                 body = ""
             }
-            guard onMyPost, allowed else { return .silent }
-            return .banner(title: "\(name) commented on your post", body: body)
+            guard allowed else { return .silent }
+            if onMyPost { return .banner(title: "\(name) commented on your post", body: body) }
+            if onMyThread, let circle {
+                return .banner(title: "\(name) also commented in \(circle.name)", body: body)
+            }
+            return .silent
+
+        case "invite":
+            // A public-group invitation in the two-person scope of sender and me. The body is a
+            // `GroupPointer`; a nudge carries none, so it names no group.
+            guard case let .direct(low, high) = item.scope,
+                  Set([low, high]) == Set([sender, me])
+            else { return .silent }
+            guard let fields = item.body else {
+                return .banner(title: "\(name) invited you to a group", body: "")
+            }
+            guard let group = groupName(fields) else { return .silent }
+            return .banner(title: "\(name) invited you to \(group)", body: "")
 
         case "friendRequest", "friendAccept":
             guard case let .direct(low, high) = item.scope,
@@ -115,9 +152,45 @@ public enum NotifyJudge {
                 : .banner(title: "\(name) accepted your friend request", body: "")
 
         default:
-            // reaction, roster, retract, leave, unfriend, profile, and any kind added later.
+            // reaction, roster, retract, leave, unfriend, profile, join, ban, groupCard, and any
+            // kind added later.
             return .silent
         }
+    }
+
+    /// An `open` circle the snapshot marks large (its members are not listed).
+    static func isLargeOpen(_ circle: NotifySnapshot.CircleInfo) -> Bool {
+        circle.kind == .open && circle.large
+    }
+
+    /// The group name in a `GroupPointer` body (`circle`, `owner`, `nonce`, `name`), cut to
+    /// `nameLimit`, when the circle id is the one owner and nonce derive (SocialKernel's
+    /// `CircleID.derived`) and the name is not blank; else nil.
+    static func groupName(_ fields: [String: PacketJSONValue]) -> String? {
+        func hash(_ key: String) -> Data? {
+            guard let hex = fields[key]?.string, let data = Data(pushHex: hex), data.count == 16,
+                  data.pushHex == hex
+            else { return nil }
+            return data
+        }
+        guard let circle = hash("circle"), let owner = hash("owner"), let nonce = hash("nonce"),
+              circle == derivedCircleID(owner: owner, nonce: nonce),
+              let name = fields["name"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !name.isEmpty
+        else { return nil }
+        return name.count > nameLimit ? String(name.prefix(nameLimit - 1)) + "…" : name
+    }
+
+    /// The longest group name a banner title shows.
+    public static let nameLimit = 60
+
+    /// SocialKernel's `CircleID.derived(owner:nonce:)`: the first 16 bytes of
+    /// `SHA256("circle" ‖ owner ‖ nonce)`.
+    static func derivedCircleID(owner: Data, nonce: Data) -> Data {
+        var data = Data("circle".utf8)
+        data.append(owner)
+        data.append(nonce)
+        return Data(SHA256.hash(data: data).prefix(16))
     }
 
     /// `text` cut to `bodyLimit` characters, the last of them an ellipsis, when longer.

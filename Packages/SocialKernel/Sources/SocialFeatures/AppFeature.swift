@@ -98,7 +98,9 @@ public struct AppFeature {
             sync = SyncFeature.State(me: me)
             feed = FeedFeature.State(me: me)
             friends = FriendsFeature.State(me: me, myPublicKey: myPublicKey)
-            groups = GroupsFeature.State(me: me)
+            var groups = GroupsFeature.State(me: me)
+            groups.myContact = myPublicKey.flatMap { ContactID(publicKey: $0) }.flatMap { $0.identity == me ? $0 : nil }
+            self.groups = groups
             meProfile = ProfileFeature.State(person: me, me: me, friends: [])
             relays = RelaySettingsFeature.State()
             profile = nil
@@ -129,7 +131,8 @@ public struct AppFeature {
                 book: sync.book,
                 hidden: Set(groups.pending.ids).union(groups.left),
                 myPosts: feed.items.filter { $0.author == me }.map(\.id),
-                keys: knownKeys)
+                keys: knownKeys,
+                feedItems: Array(feed.items))
         }
     }
 
@@ -245,6 +248,7 @@ public struct AppFeature {
             let feedEffect = run(FeedFeature(), &state.feed, .recordsStored(received), Action.feed)
             // Groups: what I accepted on this device, then my friends, names and every group record.
             state.groups.accepted = groupAcceptances.load()
+            state.groups.declined = groupAcceptances.loadMarks().declined
             let groupsFriends = run(GroupsFeature(), &state.groups, .friendsChanged(state.friends.book.friends), Action.groups)
             let groupsPeople = run(GroupsFeature(), &state.groups, .peopleChanged(state.friends.people), Action.groups)
             let groupsEffect = run(GroupsFeature(), &state.groups, .recordsStored(received), Action.groups)
@@ -275,8 +279,18 @@ public struct AppFeature {
         // MARK: Sync
 
         case .sync(.bookLoaded):
-            // The book is loaded: catch up on every scope I can read from whoever is reachable.
-            return run(SyncFeature(), &state.sync, .catchUp, Action.sync)
+            // The book is loaded: catch up on every scope I can read from whoever is reachable, and
+            // resume the public-group joins the last run left waiting (now that the sync layer
+            // knows every charter it holds, a join it would accept is not refused).
+            let catchUp = run(SyncFeature(), &state.sync, .catchUp, Action.sync)
+            let joins = run(GroupsFeature(), &state.groups, .joiningRestored(groupAcceptances.loadMarks().joining),
+                            Action.groups)
+            refreshProfiles(&state)
+            return .merge(catchUp, joins)
+
+        case let .sync(.mesh(.peerReachable(peer))):
+            // A join waiting on this person pulls again.
+            return run(GroupsFeature(), &state.groups, .peerReachable(peer), Action.groups)
 
         case let .sync(.delegate(.stored(records))):
             let receivedAt = UInt64(max(0, now.timeIntervalSince1970 * 1000))
@@ -344,6 +358,17 @@ public struct AppFeature {
                     peerKeys.learn([contact.identity: contact.publicKey])
                     await mesh.requestPath(contact.identity)
                 }
+            case let .groupLinkScanned(link):
+                // The code's member is who the join fetches from: learn their key as for a
+                // contact code, then show the invitation on the Groups tab.
+                let contact = link.via
+                state.knownKeys[contact.identity] = contact.publicKey
+                state.tab = .groups
+                let invitation = run(GroupsFeature(), &state.groups, .linkScanned(link), Action.groups)
+                return .merge(invitation, .run { [mesh, peerKeys] _ in
+                    peerKeys.learn([contact.identity: contact.publicKey])
+                    await mesh.requestPath(contact.identity)
+                })
             }
 
         case let .friends(.openProfile(person)),
@@ -358,6 +383,9 @@ public struct AppFeature {
         case let .friends(.path(.element(id: _, action: .delegate(.unblock(person))))):
             return unblock(person, &state)
 
+        case let .friends(.path(.element(id: _, action: .delegate(.joinGroup(pointer, via))))):
+            return joinGroup(pointer, via: via, &state)
+
         case .friends:
             return .none
 
@@ -366,7 +394,15 @@ public struct AppFeature {
         case let .groups(.delegate(delegate)):
             switch delegate {
             case let .publish(envelope):
+                refreshProfiles(&state)
                 return publish(envelope, &state)
+            case let .joinStarted(id):
+                refreshProfiles(&state)
+                return run(SyncFeature(), &state.sync, .joinStarted(id), Action.sync)
+            case let .pull(scope, from: server):
+                return run(SyncFeature(), &state.sync, .pullScope(scope, from: server), Action.sync)
+            case let .bansChanged(bans):
+                return run(FeedFeature(), &state.feed, .bannedChanged(bans), Action.feed)
             case let .groupsChanged(groups):
                 // My groups (accepted, not left) are what the feed reads and the composer offers.
                 let readable = run(FeedFeature(), &state.feed,
@@ -524,7 +560,16 @@ public struct AppFeature {
             return block(person, &state)
         case let .unblock(person):
             return unblock(person, &state)
+        case let .joinGroup(pointer, via):
+            return joinGroup(pointer, via: via, &state)
         }
+    }
+
+    /// Join on a profile's group card: the Groups tab carries it out (and refuses what it must).
+    private func joinGroup(_ pointer: GroupPointer, via: IdentityHash, _ state: inout State) -> Effect<Action> {
+        let effect = run(GroupsFeature(), &state.groups, .joinTapped(pointer, via: via), Action.groups)
+        refreshProfiles(&state)
+        return effect
     }
 
     /// Presents `person`'s profile: pushed inside an already presented profile, else presented.
@@ -538,6 +583,7 @@ public struct AppFeature {
         }
         var profile = state.friends.profileState(of: person)
         profile.timeline = profile.isBlocked ? [] : timeline(of: person, state)
+        groupCards(&profile, state)
         if state.profile == nil {
             state.profile = profile
         } else {
@@ -571,6 +617,7 @@ public struct AppFeature {
                             status: fresh.status, friends: fresh.friends, people: fresh.people,
                             isBlocked: fresh.isBlocked)
             profile.timeline = profile.isBlocked ? [] : timeline(of: profile.person, state)
+            groupCards(&profile, state)
         }
         state.blocked.names = state.friends.people
         var mine = state.meProfile
@@ -589,7 +636,22 @@ public struct AppFeature {
             guard let person = state.friends.path[id: id]?.person else { continue }
             let items = state.blocked.contains(person) ? [] : timeline(of: person, state)
             state.friends.path[id: id]?.timeline = items
+            if var profile = state.friends.path[id: id] {
+                groupCards(&profile, state)
+                state.friends.path[id: id] = profile
+            }
         }
+    }
+
+    /// A profile's group cards (none for someone I blocked) and which of them I am in or joining.
+    private func groupCards(_ profile: inout ProfileFeature.State, _ state: State) {
+        let blocked = state.blocked.contains(profile.person) && profile.person != state.me
+        let cards = blocked ? [] : state.groups.cards.pointers(of: profile.person)
+        if profile.groupCards != cards { profile.groupCards = cards }
+        let joined = Set(state.groups.groups.ids)
+        if profile.joinedGroups != joined { profile.joinedGroups = joined }
+        let joining = Set(state.groups.joining.keys)
+        if profile.joiningGroups != joining { profile.joiningGroups = joining }
     }
 
     /// Hands the mesh the public key of every author not seen before, and keeps them for the

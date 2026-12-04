@@ -59,5 +59,13 @@ var socialMigrator: DatabaseMigrator {
             """).execute(db)
         try #sql("CREATE INDEX outbox_by_recipient ON outbox(recipient)").execute(db)
     }
+    migrator.registerMigration("2026-12-02 member paging") { db in
+        try #sql("""
+            CREATE TABLE member_paging(
+              circle BLOB PRIMARY KEY NOT NULL,
+              cursor BLOB,
+              done INTEGER NOT NULL DEFAULT 0)
+            """).execute(db)
+    }
     return migrator
 }

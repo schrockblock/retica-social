@@ -28,14 +28,36 @@ public struct GroupDetailFeature {
         /// People I blocked: their posts, comments and reactions are left out of the fold. They stay
         /// in the member list (the owner removes members there).
         public var blocked: Set<IdentityHash>
+        /// Who takes part: `circle.members` for a private group; for a public one, everyone joined
+        /// and not banned, plus the owner (`CircleBook.participants(of:)`).
+        public var participants: Set<IdentityHash>
+        /// A public group's standing bans: their posts are hidden here, and the member list shows
+        /// them under "Removed people".
+        public var banned: Set<IdentityHash>
+        /// False while a public group's member list is still being fetched in pages: the count
+        /// says "known". Nothing sets it yet (the member paging store is the sync lane's).
+        public var memberPagingDone = true
+        /// My contact, for "Share code" (the code names me as the member to fetch from).
+        public var myContact: ContactID?
+
+        /// A public group's code with me as `via`; nil for a private group or without my contact.
+        public var shareLink: GroupLink? {
+            guard isPublic, let nonce = circle.nonce, let myContact else { return nil }
+            return GroupLink(pointer: GroupPointer(circle: circle.id, owner: circle.owner, nonce: nonce,
+                                                   name: circle.name),
+                             via: myContact)
+        }
 
         public init(me: IdentityHash, circle: Circle, records: [ReceivedRecord] = [], people: People = People(),
-                    friends: Set<IdentityHash> = [], blocked: Set<IdentityHash> = []) {
+                    friends: Set<IdentityHash> = [], blocked: Set<IdentityHash> = [],
+                    participants: Set<IdentityHash>? = nil, banned: Set<IdentityHash> = []) {
             self.me = me
             self.circle = circle
             self.people = people
             self.friends = friends
             self.blocked = blocked
+            self.participants = participants ?? circle.members
+            self.banned = banned
             self.records = [:]
             items = []
             composer = ComposerFeature.State(me: me, groups: [circle], fixedAudience: .circle(circle.id))
@@ -46,7 +68,14 @@ public struct GroupDetailFeature {
         }
 
         public var scope: SocialKernel.Scope { .circle(circle.id) }
-        public var memberCountText: String { GroupsFeature.memberCountText(circle.members.count) }
+        public var isPublic: Bool { circle.kind == .open }
+        /// "Public group" on a public group's page; nil for a private one.
+        public var kindLine: String? { isPublic ? GroupDetailFeature.publicGroupText : nil }
+        public var memberCountText: String {
+            guard isPublic else { return GroupsFeature.memberCountText(circle.members.count) }
+            let text = GroupsFeature.memberCountText(participants.count)
+            return memberPagingDone ? text : "\(text) known"
+        }
         public var prompt: String { "Write something to \(circle.name)…" }
         public var circleNames: [CircleID: String] { [circle.id: circle.name] }
 
@@ -60,11 +89,11 @@ public struct GroupDetailFeature {
 
         mutating func refold() {
             let scope = self.scope
-            let blocked = self.blocked
+            let hidden = blocked.union(banned)
             let folded = FeedFold.items(
                 me: me,
                 records: records.values
-                    .filter { !blocked.contains($0.envelope.author) }
+                    .filter { !hidden.contains($0.envelope.author) }
                     .map { ($0.envelope, receivedAt: $0.receivedAt) },
                 canRead: { $0 == scope })
             items = IdentifiedArray(uniqueElements: folded)
@@ -89,6 +118,8 @@ public struct GroupDetailFeature {
         case recordsStored([ReceivedRecord])
         /// The newest roster of this group (from `GroupsFeature`).
         case circleChanged(Circle)
+        /// A public group's participants or bans changed (from `GroupsFeature`).
+        case membershipChanged(participants: Set<IdentityHash>, banned: Set<IdentityHash>)
         case peopleChanged(People)
         case friendsChanged(Set<IdentityHash>)
         /// A refusal from `GroupsFeature` for something asked in the member list.
@@ -107,6 +138,8 @@ public struct GroupDetailFeature {
     }
 
     @Dependency(\.date.now) var now
+
+    public static let publicGroupText = "Public group"
 
     public init() {}
 
@@ -138,7 +171,21 @@ public struct GroupDetailFeature {
                 guard circle.id == state.circle.id else { return .none }
                 state.circle = circle
                 state.members?.circle = circle
+                if circle.kind != .open {
+                    state.participants = circle.members
+                    state.members?.participants = circle.members
+                }
                 return .send(.composer(.groupsChanged([circle])))
+
+            case let .membershipChanged(participants, banned):
+                state.participants = participants
+                state.members?.participants = participants
+                state.members?.banned = banned
+                if banned != state.banned {
+                    state.banned = banned
+                    state.refold()
+                }
+                return .none
 
             case let .peopleChanged(people):
                 state.people = people
@@ -166,7 +213,8 @@ public struct GroupDetailFeature {
 
             case .membersTapped:
                 state.members = GroupMembersFeature.State(
-                    me: state.me, circle: state.circle, people: state.people, friends: state.friends)
+                    me: state.me, circle: state.circle, people: state.people, friends: state.friends,
+                    participants: state.participants, banned: state.banned, blocked: state.blocked)
                 return .none
 
             case .delegate:
@@ -197,17 +245,90 @@ public struct GroupMembersFeature {
         public var friends: Set<IdentityHash>
         /// Why the last change asked for here was refused.
         public var refusal: String?
+        /// Who takes part (`circle.members` for a private group; joined and not banned, plus the
+        /// owner, for a public one).
+        public var participants: Set<IdentityHash>
+        /// A public group's standing bans ("Removed people").
+        public var banned: Set<IdentityHash>
+        /// People I blocked: never offered in the invite picker.
+        public var blocked: Set<IdentityHash>
 
         public init(me: IdentityHash, circle: Circle, people: People = People(), friends: Set<IdentityHash> = [],
-                    refusal: String? = nil) {
+                    refusal: String? = nil, participants: Set<IdentityHash>? = nil,
+                    banned: Set<IdentityHash> = [], blocked: Set<IdentityHash> = []) {
             self.me = me
             self.circle = circle
             self.people = people
             self.friends = friends
             self.refusal = refusal
+            self.participants = participants ?? circle.members
+            self.banned = banned
+            self.blocked = blocked
         }
 
         public var isOwner: Bool { circle.owner == me }
+        public var isPublic: Bool { circle.kind == .open }
+        /// A public group's moderators are its charter's list (owner included).
+        public var isModerator: Bool { isPublic && circle.members.contains(me) }
+
+        /// A public group's moderators: the owner first, then me, then by name.
+        public var orderedModerators: [IdentityHash] { ordered(circle.members) }
+
+        /// A public group's other participants, by name (me first).
+        public var orderedPlainMembers: [IdentityHash] { ordered(participants.subtracting(circle.members)) }
+
+        /// A public group's removed (banned) people, by name.
+        public var orderedBanned: [IdentityHash] { ordered(banned) }
+
+        /// "Invite friends" shows for any participant of a public group.
+        public var canInvite: Bool { isPublic && participants.contains(me) }
+
+        /// My friends who are not in the group and not blocked, by name: the invite picker.
+        public var inviteCandidates: [IdentityHash] {
+            ordered(friends.subtracting(participants).subtracting(blocked).subtracting([me]))
+        }
+
+        /// Whether I see "Remove from group" (public) or "Remove" (private) on `person`'s row:
+        /// in a public group a moderator may remove anyone but the owner and themself, and only the
+        /// owner removes a moderator; in a private group only the owner removes, anyone but themself.
+        public func canRemove(_ person: IdentityHash) -> Bool {
+            guard person != me else { return false }
+            guard isPublic else { return isOwner }
+            guard isModerator, person != circle.owner, participants.contains(person) else { return false }
+            return !circle.members.contains(person) || isOwner
+        }
+
+        /// Whether I see "Make moderator" / "Remove as moderator" on `person`'s row: the owner of a
+        /// public group, on anyone else who takes part.
+        public func canChangeModerator(_ person: IdentityHash) -> Bool {
+            isPublic && isOwner && person != circle.owner && participants.contains(person)
+        }
+
+        /// At 64 moderators "Make moderator" is disabled with `GroupsFeature.tooManyModeratorsMessage`.
+        public var moderatorsFull: Bool { circle.members.count >= CircleBook.maxMembers }
+
+        /// Moderators see "Removed people" with Restore.
+        public var canRestore: Bool { isModerator }
+
+        public static let inviteTitle = "Invite friends"
+        public static let shareCodeTitle = "Share code"
+        public static let makeModeratorTitle = "Make moderator"
+        public static let removeModeratorTitle = "Remove as moderator"
+        public static let removeFromGroupTitle = "Remove from group"
+        public static let removedPeopleTitle = "Removed people"
+        public static let restoreTitle = "Restore"
+
+        public var moderatorsHeaderText: String { "Moderators (\(circle.members.count))" }
+        public var plainMembersHeaderText: String { "Members (\(participants.subtracting(circle.members).count))" }
+
+        private func ordered(_ people: Set<IdentityHash>) -> [IdentityHash] {
+            people.sorted { a, b in
+                let ra = rank(a), rb = rank(b)
+                if ra != rb { return ra < rb }
+                let na = self.people.name(of: a), nb = self.people.name(of: b)
+                return na != nb ? na.localizedCaseInsensitiveCompare(nb) == .orderedAscending : a < b
+            }
+        }
 
         /// The owner first, then me, then everyone else by name (ties by id).
         public var orderedMembers: [IdentityHash] {
@@ -247,6 +368,14 @@ public struct GroupMembersFeature {
         case deleteTapped
         case leaveTapped
         case refusalDismissed
+        /// Public groups: invite these friends.
+        case inviteTapped(Set<IdentityHash>)
+        /// Public groups: "Remove from group" (a moderator).
+        case banTapped(IdentityHash)
+        /// Public groups: "Restore" in "Removed people".
+        case restoreTapped(IdentityHash)
+        /// Public groups: "Make moderator" (true) or "Remove as moderator" (false), the owner only.
+        case setModerator(IdentityHash, Bool)
         case delegate(Delegate)
 
         @CasePathable
@@ -257,6 +386,10 @@ public struct GroupMembersFeature {
             case rename(String)
             case delete
             case leave
+            case invite(Set<IdentityHash>)
+            case ban(IdentityHash)
+            case restore(IdentityHash)
+            case setModerator(IdentityHash, Bool)
         }
     }
 
@@ -285,6 +418,28 @@ public struct GroupMembersFeature {
             case .refusalDismissed:
                 state.refusal = nil
                 return .none
+            case let .inviteTapped(people):
+                guard state.canInvite else { return .none }
+                let chosen = people.intersection(state.inviteCandidates)
+                guard !chosen.isEmpty else { return .none }
+                state.refusal = nil
+                return .send(.delegate(.invite(chosen)))
+            case let .banTapped(person):
+                guard state.canRemove(person) else { return .none }
+                state.refusal = nil
+                return .send(.delegate(.ban(person)))
+            case let .restoreTapped(person):
+                guard state.canRestore, state.banned.contains(person) else { return .none }
+                state.refusal = nil
+                return .send(.delegate(.restore(person)))
+            case let .setModerator(person, isModerator):
+                guard state.canChangeModerator(person) else { return .none }
+                if isModerator, state.moderatorsFull {
+                    state.refusal = GroupsFeature.tooManyModeratorsMessage
+                    return .none
+                }
+                state.refusal = nil
+                return .send(.delegate(.setModerator(person, isModerator)))
             case .delegate:
                 return .none
             }

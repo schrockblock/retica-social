@@ -258,6 +258,89 @@ private func rosterRecord(_ owner: Signer, _ circle: CircleID, _ members: [Signe
         #expect(await respond(publicRequest, nil).records == [publicPost.bytes])
         await store.finish()
     }
+
+    // MARK: - Open circles
+
+    /// The owner's open circle: charter listing only the owner as moderator, `joiners` joined.
+    func openBook(_ joiners: [Signer], id: CircleID? = nil, nonce: CircleNonce? = nil) throws -> (CircleBook, [RecordEnvelope]) {
+        let (circleID, circleNonce) = (id ?? circle, nonce ?? self.nonce)
+        let (charter, charterEnvelope) = try rosterRecord(owner, circleID, [owner], kind: .open, nonce: circleNonce)
+        let joins = try joiners.map {
+            try envelope(JoinBody(circle: circleID), by: $0, kind: .join, scope: .circle(circleID), at: 1_750_000_000_000)
+        }
+        return (CircleBook.rebuild(from: [charter], membership: joins), [charterEnvelope] + joins)
+    }
+
+    @Test func openCircleRecipientsAreItsParticipantsNotItsModerators() throws {
+        let (book, _) = try openBook([ada, bea])
+        let post = try envelope(SyncTestBody(text: "hi all"), by: ada, scope: .circle(circle))
+        #expect(Recipients.of(post, me: ada.identity, book: book, friends: [])
+                == [owner.identity, bea.identity].sorted())
+    }
+
+    @Test func aNudgeAboutAnOpenCircleIAmJoiningIsPlausible() async throws {
+        let (book, _) = try openBook([bea])
+        let store = makeStore(me: ada, book: book, mesh: mesh())
+        let nudge = MeshEvent.nudged(scope: .circle(circle), record: RecordID(unchecked: Data(repeating: 1, count: 32)),
+                                     kind: .post, from: bea.identity)
+        await store.send(.mesh(nudge))
+        await clock.advance(by: .seconds(1))
+        await store.finish()
+        #expect(log.pulls.value.isEmpty, "not joined, not joining: implausible")
+
+        await store.send(.joinStarted(circle))
+        #expect(store.state.joining == [circle])
+        await store.send(.mesh(nudge))
+        await clock.advance(by: .seconds(1))
+        await store.finish()
+        // The pull, then (the circle I am joining answered) a member page from the same peer.
+        #expect(log.pulls.value.first?.from == bea.identity)
+        #expect(log.pulls.value.allSatisfy { $0.from == bea.identity })
+        #expect(!log.pulls.value.isEmpty)
+
+        // My join makes me a participant: no longer "joining".
+        let join = try envelope(JoinBody(circle: circle), by: ada, kind: .join, scope: .circle(circle))
+        await store.send(.publish(join))
+        #expect(store.state.joining.isEmpty)
+        #expect(store.state.book.isParticipant(ada.identity, in: circle))
+        await store.receive(\.delegate.membershipChanged, circle)
+        await store.finish()
+    }
+
+    @Test func reachabilityPullsSmallOpenCirclesButNotLargeOnes() async throws {
+        let (smallBook, smallRecords) = try openBook([ada, bea])
+        let (bigID, bigNonce) = CircleID.mint(owner: owner.identity)
+        let crowd = (0..<3).map { _ in Signer.ephemeral() }
+        let (_, bigRecords) = try openBook([ada, bea] + crowd, id: bigID, nonce: bigNonce)
+        let all = smallRecords + bigRecords
+        let book = CircleBook.rebuild(from: all.compactMap { $0.decode(RosterBody.self) },
+                                      membership: all.filter { $0.kind == .join })
+        #expect(smallBook.participants(of: circle).count == 3)
+        #expect(book.participants(of: bigID).count == 6)
+        let store = TestStore(initialState: SyncFeature.State(me: ada.identity, book: book)) {
+            SyncFeature()
+        } withDependencies: { [recordStore, clock] in
+            $0.meshClient = mesh()
+            $0.recordStore = recordStore
+            $0.continuousClock = clock
+            $0.date.now = Date(timeIntervalSince1970: 1_800_000_000)
+            $0.spreadLimits = shrunkSpreadLimits()
+        }
+        store.exhaustivity = .off
+        await store.send(.mesh(.peerReachable(bea.identity)))
+        await store.finish()
+        #expect(log.pulls.value.map(\.scope) == [.circle(circle)])
+    }
+
+    @Test func startRebuildsOpenMembershipFromTheStore() async throws {
+        let (_, records) = try openBook([ada, bea])
+        for record in records { _ = try await recordStore.append(record, 1) }
+        let store = makeStore(me: ada, mesh: mesh())
+        await store.send(.start)
+        await store.receive(\.bookLoaded)
+        #expect(store.state.book.participants(of: circle) == [owner.identity, ada.identity, bea.identity])
+        await store.finish()
+    }
 }
 
 /// Polls a condition, yielding between checks.

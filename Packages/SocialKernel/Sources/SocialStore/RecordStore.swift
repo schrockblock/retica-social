@@ -20,6 +20,9 @@ public struct RecordStore: Sendable {
     /// Every record of these kinds with the moment this device stored it (milliseconds since
     /// 1970), `issuedAt` ascending (ties by id). No kinds, no records. For the launch load.
     public var allReceived: @Sendable (_ kinds: [RecordKind]) async throws -> [StoredRecord]
+    /// Id, `issuedAt` and kind of every record in the scope issued at or after `since`, `issuedAt`
+    /// ascending (ties by id): what a day digest needs, without reading the records.
+    public var stamps: @Sendable (_ scope: SocialKernel.Scope, _ since: UInt64) async throws -> [RecordStamp]
 }
 
 /// A stored record and when this device received it.
@@ -109,6 +112,19 @@ extension RecordStore {
                         }
                     }
                     .sorted { ($0.envelope.issuedAt, $0.envelope.id) < ($1.envelope.issuedAt, $1.envelope.id) }
+            },
+            stamps: { scope, since in
+                let rows = try await db.read { handle in
+                    try #sql("""
+                        SELECT id, issuedAt, kind FROM records
+                        WHERE scope = \(bind: scope.wire) AND issuedAt >= \(Int64(bitPattern: since))
+                        ORDER BY issuedAt, id
+                        """, as: (Data, Int64, String).self).fetchAll(handle)
+                }
+                return rows.compactMap { id, issuedAt, kind in
+                    guard let id = RecordID(id), let kind = RecordKind(rawValue: kind) else { return nil }
+                    return RecordStamp(id: id, issuedAt: UInt64(bitPattern: issuedAt), kind: kind)
+                }
             }
         )
     }

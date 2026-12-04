@@ -56,9 +56,14 @@ public struct ComposerFeature {
                 AudienceChoice(scope: .publicLog(me), label: "Public"),
                 AudienceChoice(scope: .circle(FriendsCircle.id(of: me)), label: FriendsCircle.name),
             ] + groups
-                .filter { $0.kind == .group && !$0.dissolved }
+                .filter { ($0.kind == .group || $0.kind == .open) && !$0.dissolved }
                 .sorted { $0.name != $1.name ? $0.name < $1.name : $0.id < $1.id }
-                .map { AudienceChoice(scope: .circle($0.id), label: $0.name) }
+                .map { AudienceChoice(scope: .circle($0.id), label: label(of: $0)) }
+        }
+
+        /// A private group's name, or "<Name> (public)" for a public group.
+        public static func label(of group: Circle) -> String {
+            group.kind == .open ? "\(group.name) (public)" : group.name
         }
 
         /// The label of the current audience.

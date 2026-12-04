@@ -137,6 +137,38 @@ struct UnreachableForTests: Error {
         await store.skipReceivedActions()
     }
 
+    /// A public group I joined is read by the feed, and a post there I commented on is one of the
+    /// notification snapshot's `threads` ("also commented" banners in large groups).
+    @Test func aPostIJoinedInAPublicGroupAndCommentedOnIsAThreadInTheSnapshot() async throws {
+        let me = signer.identity
+        let ada = Signer.ephemeral()
+        _ = try await store(try signer.sign(ProfileBody(displayName: "Me"), kind: .profile,
+                                            scope: .publicLog(me), issuedAt: 1), receivedAt: 1)
+        let (id, nonce) = CircleID.mint(owner: ada.identity)
+        _ = try await store(try ada.sign(RosterBody(circle: id, kind: .open, name: "Town square",
+                                                    members: [ada.identity], revision: 1, nonce: nonce),
+                                         kind: .roster, scope: .circle(id), issuedAt: 10), receivedAt: 10)
+        _ = try await store(try signer.sign(JoinBody(circle: id), kind: .join, scope: .circle(id), issuedAt: 20),
+                            receivedAt: 20)
+        let post = try await store(try ada.sign(PostBody(text: "Market on Sunday"), kind: .post,
+                                                scope: .circle(id), issuedAt: 30), receivedAt: 30)
+        let other = try await store(try ada.sign(PostBody(text: "Lost cat"), kind: .post,
+                                                 scope: .circle(id), issuedAt: 35), receivedAt: 35)
+        _ = try await store(try signer.sign(CommentBody(post: post.id, text: "I'll bring apples"), kind: .comment,
+                                            scope: .circle(id), issuedAt: 40), receivedAt: 40)
+
+        let store = makeStore(AppFeature.State(me: me))
+        store.exhaustivity = .off
+        await store.send(.task)
+        await store.receive(\.profileLoaded)
+        await store.receive(\.recordsLoaded)
+        #expect(store.state.groups.groups.ids == [id])
+        #expect(Set(store.state.feed.items.map(\.id)) == [post.id, other.id])
+        #expect(store.state.notifySnapshot.threads == [post.id.bytes])
+        await store.finish()
+        await store.skipReceivedActions()
+    }
+
     @Test(arguments: ["  Ada  ", String(repeating: "b", count: 40)])
     func submittingAValidNameAppendsOneVerifiedProfile(raw: String) async throws {
         let expected = raw.trimmingCharacters(in: .whitespaces)

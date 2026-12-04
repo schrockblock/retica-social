@@ -34,6 +34,13 @@ public struct ProfileFeature {
         public var timeline: [FeedItem] = []
         /// I blocked them: the screen shows only their name, "You blocked this person" and Unblock.
         public var isBlocked = false
+        /// The public groups on their profile, from the valid, unretracted `groupCard` records in
+        /// their public log (`GroupCards.pointers(of:)`), by name. Kept current by the app root.
+        public var groupCards: [GroupPointer] = []
+        /// Public groups I am in (a card shows "Joined").
+        public var joinedGroups: Set<CircleID> = []
+        /// Public groups I started joining whose charter has not arrived (a card shows "Joining…").
+        public var joiningGroups: Set<CircleID> = []
         @Presents public var confirmation: ConfirmationDialogState<Action.Confirmation>?
 
         public var id: IdentityHash { person }
@@ -102,7 +109,28 @@ public struct ProfileFeature {
             self.isBlocked = isBlocked && !isMe
             if self.isBlocked {
                 timeline = []
+                groupCards = []
                 confirmation = nil
+            }
+        }
+
+        /// What a group card's button shows.
+        public func cardStatus(_ pointer: GroupPointer) -> GroupCardStatus {
+            if joinedGroups.contains(pointer.circle) { return .joined }
+            if joiningGroups.contains(pointer.circle) { return .joining }
+            return .join
+        }
+    }
+
+    /// A group card's button: "Join", "Joined" (disabled) or "Joining…" (disabled).
+    public enum GroupCardStatus: Equatable, Sendable {
+        case join, joined, joining
+
+        public var title: String {
+            switch self {
+            case .join: return "Join"
+            case .joined: return "Joined"
+            case .joining: return GroupsFeature.joiningText
             }
         }
     }
@@ -142,6 +170,8 @@ public struct ProfileFeature {
         case blockTapped
         /// The menu's (or the blocked screen's) Unblock.
         case unblockTapped
+        /// Join on one of their group cards.
+        case joinGroupTapped(GroupPointer)
         case delegate(Delegate)
 
         public enum Confirmation: Equatable, Sendable {
@@ -161,6 +191,8 @@ public struct ProfileFeature {
             /// Block this person (confirmed).
             case block(IdentityHash)
             case unblock(IdentityHash)
+            /// Join this public group, fetching it from `via` (the profile's person).
+            case joinGroup(GroupPointer, via: IdentityHash)
         }
     }
 
@@ -279,10 +311,104 @@ public struct ProfileFeature {
                 guard state.blockMenu == .unblock else { return .none }
                 return .send(.delegate(.unblock(state.person)))
 
+            case let .joinGroupTapped(pointer):
+                guard !state.isBlocked, pointer.isValid, state.groupCards.contains(pointer),
+                      state.cardStatus(pointer) == .join
+                else { return .none }
+                return .send(.delegate(.joinGroup(pointer, via: state.person)))
+
             case .delegate:
                 return .none
             }
         }
         .ifLet(\.$confirmation, action: \.confirmation)
+    }
+}
+
+/// The public groups people show on their profiles, folded from `groupCard` records in public
+/// logs and the `retract` records that take them back. Pure: the same records give the same cards.
+///
+/// A card counts when it is a `groupCard` in its author's own public log whose body is a valid
+/// `GroupPointer` (the id derives from owner and nonce), and no `retract` by the same author in the
+/// same scope names it. Per person, the newest counting card per group wins (by `issuedAt`, then id).
+public struct GroupCards: Equatable, Sendable {
+    /// `groupCard` records by id.
+    private var cards: [RecordID: RecordEnvelope] = [:]
+    /// For each retracted id, who retracted it in which scope.
+    private var retracts: [RecordID: Set<RetractMark>] = [:]
+
+    private struct RetractMark: Hashable, Sendable {
+        var author: IdentityHash
+        var scope: SocialKernel.Scope
+    }
+
+    public init(_ records: [RecordEnvelope] = []) {
+        add(records)
+    }
+
+    /// Takes in `groupCard` and public-log `retract` records; ignores the rest. Returns true if
+    /// anything new was kept.
+    @discardableResult
+    public mutating func add(_ records: [RecordEnvelope]) -> Bool {
+        var changed = false
+        for record in records {
+            guard case .publicLog = record.scope else { continue }
+            switch record.kind {
+            case .groupCard:
+                if cards[record.id] == nil {
+                    cards[record.id] = record
+                    changed = true
+                }
+            case .retract:
+                guard let target = record.decode(RetractBody.self)?.body.target else { continue }
+                if retracts[target, default: []].insert(RetractMark(author: record.author, scope: record.scope)).inserted {
+                    changed = true
+                }
+            default:
+                continue
+            }
+        }
+        return changed
+    }
+
+    private func isRetracted(_ card: RecordEnvelope) -> Bool {
+        retracts[card.id]?.contains(RetractMark(author: card.author, scope: card.scope)) ?? false
+    }
+
+    /// `person`'s counting card records with their pointers, newest per group.
+    func live(of person: IdentityHash) -> [CircleID: (record: RecordEnvelope, pointer: GroupPointer)] {
+        var newest: [CircleID: (record: RecordEnvelope, pointer: GroupPointer)] = [:]
+        for card in cards.values where card.author == person && card.scope == .publicLog(person) {
+            guard !isRetracted(card),
+                  let pointer = card.decode(GroupPointer.self)?.body, pointer.isValid
+            else { continue }
+            if let current = newest[pointer.circle],
+               (current.record.issuedAt, current.record.id) >= (card.issuedAt, card.id) { continue }
+            newest[pointer.circle] = (card, pointer)
+        }
+        return newest
+    }
+
+    /// The groups on `person`'s profile, by name (ties by id).
+    public func pointers(of person: IdentityHash) -> [GroupPointer] {
+        live(of: person).values.map(\.pointer).sorted { a, b in
+            a.name != b.name ? a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending : a.circle < b.circle
+        }
+    }
+
+    /// Every counting card of `person` for group `circle` (not only the newest): what leaving
+    /// must retract.
+    public func cardIDs(of person: IdentityHash, circle: CircleID) -> [RecordID] {
+        cards.values
+            .filter { card in
+                card.author == person && card.scope == .publicLog(person) && !isRetracted(card)
+                    && card.decode(GroupPointer.self)?.body.circle == circle
+            }
+            .map(\.id)
+            .sorted()
+    }
+
+    public static func == (lhs: GroupCards, rhs: GroupCards) -> Bool {
+        Set(lhs.cards.keys) == Set(rhs.cards.keys) && lhs.retracts == rhs.retracts
     }
 }

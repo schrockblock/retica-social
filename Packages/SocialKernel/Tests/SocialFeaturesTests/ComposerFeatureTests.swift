@@ -63,6 +63,30 @@ enum FeedUITestKit {
         #expect(state.choices.map(\.scope) == [.publicLog(me), FeedUITestKit.friends(me), .circle(group.id)])
     }
 
+    @Test func publicGroupsAreOfferedWithTheirLabel() async throws {
+        let group = Circle(id: CircleID(unchecked: Data(repeating: 7, count: CircleID.length)), kind: .group,
+                           owner: me, name: "Book club", members: [me], revision: 1)
+        let square = Circle(id: CircleID(unchecked: Data(repeating: 8, count: CircleID.length)), kind: .open,
+                            owner: me, name: "Town square", members: [me], revision: 1)
+        let store = makeStore(ComposerFeature.State(me: me, groups: [square, group]))
+        #expect(store.state.choices.map(\.label) == ["Public", "Friends", "Book club", "Town square (public)"])
+        await store.send(.audienceSelected(.circle(square.id))) {
+            $0.audience = .circle(square.id)
+        }
+        #expect(store.state.audienceLabel == "Town square (public)")
+        await store.send(.binding(.set(\.text, "Hello square"))) {
+            $0.text = "Hello square"
+        }
+        let published = try #require(await receivePublishAfterPost(store))
+        #expect(published.scope == .circle(square.id))
+    }
+
+    func receivePublishAfterPost(_ store: TestStoreOf<ComposerFeature>) async -> RecordEnvelope? {
+        store.exhaustivity = .off
+        await store.send(.postTapped)
+        return await receivePublish(store)
+    }
+
     @Test func postingTrimsSignsInTheChosenScopeAndClearsTheText() async throws {
         let store = makeStore(ComposerFeature.State(me: me))
         await store.send(.audienceSelected(.publicLog(me))) {

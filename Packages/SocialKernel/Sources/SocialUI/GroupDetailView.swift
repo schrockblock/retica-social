@@ -10,6 +10,13 @@ import SocialFeatures
 /// are pushed with `navigationDestination(item:)`.
 public struct GroupDetailView: View {
     @Bindable var store: StoreOf<GroupDetailFeature>
+    @State private var sharing: SharedCode?
+
+    /// The code shown by "Share code".
+    struct SharedCode: Identifiable {
+        let link: GroupLink
+        var id: String { link.uri }
+    }
 
     public init(store: StoreOf<GroupDetailFeature>) {
         self.store = store
@@ -55,6 +62,16 @@ public struct GroupDetailView: View {
         .navigationDestination(item: $store.scope(state: \.members, action: \.members)) { membersStore in
             GroupMembersView(store: membersStore)
         }
+        .sheet(item: $sharing) { shared in
+            NavigationStack {
+                MyCodeView(link: shared.link)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Done") { sharing = nil }
+                        }
+                    }
+            }
+        }
         .accessibilityIdentifier("group")
     }
 
@@ -64,21 +81,40 @@ public struct GroupDetailView: View {
                 Text(store.circle.name)
                     .font(.title2.weight(.bold))
                     .accessibilityIdentifier("group.name")
+                if let kind = store.kindLine {
+                    Label(kind, systemImage: "globe")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("group.kind")
+                }
                 Text(store.memberCountText)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("group.memberCount")
             }
             Spacer()
-            Button {
-                store.send(.membersTapped)
-            } label: {
-                Label("Members", systemImage: "person.3")
-                    .font(.subheadline.weight(.semibold))
+            VStack(alignment: .trailing, spacing: 6) {
+                Button {
+                    store.send(.membersTapped)
+                } label: {
+                    Label("Members", systemImage: "person.3")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .tint(FeedStyle.accent)
+                .accessibilityIdentifier("group.members")
+                if let link = store.shareLink {
+                    Button {
+                        sharing = SharedCode(link: link)
+                    } label: {
+                        Label(GroupMembersFeature.State.shareCodeTitle, systemImage: "qrcode")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(FeedStyle.accent)
+                    .accessibilityIdentifier("group.shareCode")
+                }
             }
-            .buttonStyle(.bordered)
-            .tint(FeedStyle.accent)
-            .accessibilityIdentifier("group.members")
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)

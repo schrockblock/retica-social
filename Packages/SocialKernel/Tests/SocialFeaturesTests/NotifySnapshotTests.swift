@@ -173,14 +173,179 @@ import SocialNotify
     // MARK: - Real records judged by NotifyJudge (the push lane's cross-module check)
 
     @Test func circleKindRawValuesMatch() {
-        // Task 7 adds `open` to NotifySnapshot.CircleKind; until then the builder maps it to `group`.
-        #expect(NotifySnapshot.CircleKind.allCases.map(\.rawValue)
-                == CircleKind.allCases.filter { $0 != .open }.map(\.rawValue))
+        #expect(NotifySnapshot.CircleKind.allCases.map(\.rawValue) == CircleKind.allCases.map(\.rawValue))
+    }
+
+    // MARK: - Public groups (Task 7)
+
+    @Test func aGroupOfSixtyFourListsItsMembers() throws {
+        let fixture = try OpenCircleFixture(participants: 64)
+        let snapshot = fixture.build()
+        let info = try #require(snapshot.circles[fixture.id.hex])
+        #expect(info.kind == .open)
+        #expect(info.name == "Town Square")
+        #expect(!info.large)
+        #expect(info.members.count == 64)
+        #expect(Set(info.members) == Set(fixture.book.participants(of: fixture.id).map(\.bytes)))
+        // Small: every participant is a co-member, so their keys are carried.
+        #expect(snapshot.keys[fixture.owner.identity.hex] == fixture.owner.publicKey)
+    }
+
+    @Test func oneOfSixtyFiveIsMarkedLargeWithNoMembers() throws {
+        let fixture = try OpenCircleFixture(participants: 65)
+        let snapshot = fixture.build()
+        let info = try #require(snapshot.circles[fixture.id.hex])
+        #expect(info.kind == .open)
+        #expect(info.large)
+        #expect(info.members.isEmpty)
+        // Large: participants are neither named nor keyed (there may be 100,000 of them).
+        #expect(snapshot.keys.isEmpty)
+        #expect(snapshot.names.isEmpty)
+    }
+
+    /// The large decision follows `\.spreadLimits` when no limits are passed (as AppFeature calls it).
+    @Test func largeFollowsTheSpreadLimitsDependency() throws {
+        let fixture = try OpenCircleFixture(participants: 3)
+        #expect(fixture.build().circles[fixture.id.hex]?.large == false)
+        let shrunk = withDependencies { $0.spreadLimits.largeAbove = 2 } operation: { fixture.build() }
+        #expect(shrunk.circles[fixture.id.hex]?.large == true)
+    }
+
+    /// A public group I have not joined (only its charter is held) is not listed.
+    @Test func aPublicGroupIAmNotInIsLeftOut() throws {
+        let fixture = try OpenCircleFixture(participants: 3, meJoins: false)
+        #expect(fixture.build().circles[fixture.id.hex] == nil)
+    }
+
+    @Test func threadsHoldThePostsICommentedOn() {
+        let me = IdentityHash(unchecked: Data(repeating: 1, count: 16))
+        let ada = IdentityHash(unchecked: Data(repeating: 2, count: 16))
+        func id(_ byte: UInt8) -> RecordID { RecordID(unchecked: Data(repeating: byte, count: 32)) }
+        func comment(_ byte: UInt8, by author: IdentityHash, at time: UInt64) -> FeedComment {
+            FeedComment(id: id(byte), author: author, text: "c", time: time)
+        }
+        let scope = SocialKernel.Scope.circle(CircleID(unchecked: Data(repeating: 9, count: 16)))
+        let items = [
+            FeedItem(id: id(0xA0), author: ada, scope: scope, text: "a", sortTime: 9,
+                     comments: [comment(0xA1, by: me, at: 5), comment(0xA2, by: ada, at: 6)]),
+            FeedItem(id: id(0xB0), author: ada, scope: scope, text: "b", sortTime: 8,
+                     comments: [comment(0xB1, by: ada, at: 7)]),
+            FeedItem(id: id(0xC0), author: ada, scope: scope, text: "c", sortTime: 1,
+                     comments: [comment(0xC1, by: me, at: 2), comment(0xC2, by: me, at: 8)]),
+            FeedItem(id: id(0xD0), author: ada, scope: scope, text: "d", sortTime: 7),
+        ]
+        let snapshot = NotifySnapshotBuilder.build(
+            me: me, friends: [], blocked: [], requesters: [], people: People(), book: CircleBook(), hidden: [],
+            myPosts: [], keys: [:], feedItems: items)
+        // By my newest comment on each: C (8), then A (5). B and D have none of mine.
+        #expect(snapshot.threads == [id(0xC0).bytes, id(0xA0).bytes])
+        // Not given the feed (the default): no threads.
+        #expect(NotifySnapshotBuilder.build(
+            me: me, friends: [], blocked: [], requesters: [], people: People(), book: CircleBook(), hidden: [],
+            myPosts: [], keys: [:]).threads.isEmpty)
+    }
+
+    @Test func threadsAreCappedAtFiveHundred() {
+        let me = IdentityHash(unchecked: Data(repeating: 1, count: 16))
+        let scope = SocialKernel.Scope.circle(CircleID(unchecked: Data(repeating: 9, count: 16)))
+        func id(_ n: Int) -> RecordID { RecordID(unchecked: Data(repeating: UInt8(n % 256), count: 31) + [UInt8(n / 256)]) }
+        let items = (0..<600).map { n in
+            FeedItem(id: id(n), author: me, scope: scope, text: "p", sortTime: 1,
+                     comments: [FeedComment(id: id(1000 + n), author: me, text: "c", time: UInt64(n))])
+        }
+        let snapshot = NotifySnapshotBuilder.build(
+            me: me, friends: [], blocked: [], requesters: [], people: People(), book: CircleBook(), hidden: [],
+            myPosts: [], keys: [:], feedItems: items)
+        #expect(NotifySnapshotBuilder.threadsLimit == 500)
+        #expect(snapshot.threads == (100..<600).reversed().map { id($0).bytes })
+    }
+
+    /// Real SocialKernel records in a large public group, judged against a builder snapshot: the
+    /// cross-module pin for the `open` kind, `large`, `threads` and the `GroupPointer` invite body.
+    @Test func realPublicGroupRecordsGiveTheExpectedBanners() throws {
+        let fixture = try OpenCircleFixture(participants: 65)
+        let me = fixture.me, friend = fixture.joiners[1], stranger = fixture.joiners[2]
+        func sign<B: Codable & Equatable & Sendable>(_ signer: Signer, _ body: B, _ kind: RecordKind,
+                                                     _ scope: SocialKernel.Scope) throws -> Data {
+            try #require(RecordEnvelope(try signer.sign(body, kind: kind, scope: scope, issuedAt: 1_800_000_000_000))).bytes
+        }
+        let square = SocialKernel.Scope.circle(fixture.id)
+        let myPost = try #require(RecordEnvelope(try me.sign(PostBody(text: "Mine"), kind: .post, scope: square,
+                                                             issuedAt: 1_800_000_000_000)))
+        let theirPost = try #require(RecordEnvelope(try stranger.sign(PostBody(text: "Theirs"), kind: .post, scope: square,
+                                                                      issuedAt: 1_800_000_000_000)))
+        let feed = [FeedItem(id: theirPost.id, author: stranger.identity, scope: square, text: "Theirs", sortTime: 1,
+                             comments: [FeedComment(id: myPost.id, author: me.identity, text: "Me too", time: 2)])]
+        var people = People()
+        for (signer, name) in [(friend, "Fay"), (stranger, "Sid")] {
+            people.add([try #require(RecordEnvelope(try signer.sign(ProfileBody(displayName: name), kind: .profile,
+                                                                    scope: .publicLog(signer.identity), issuedAt: 1)))])
+        }
+        let snapshot = fixture.build(friends: [friend.identity], people: people, myPosts: [myPost.id], feedItems: feed,
+                                     keys: [friend.identity: friend.publicKey])
+        func decide(_ json: Data) -> NotifyDecision { NotifyJudge.decide(.inline(recordJSON: json), snapshot: snapshot) }
+        let sid = String(stranger.identity.hex.prefix(8))
+
+        #expect(decide(try sign(friend, PostBody(text: "Hello square"), .post, square))
+                == .banner(title: "Fay posted in Town Square", body: "Hello square"))
+        #expect(decide(try sign(stranger, PostBody(text: "Hello square"), .post, square)) == .silent)
+        #expect(decide(try sign(stranger, CommentBody(post: myPost.id, text: "Nice"), .comment, square))
+                == .banner(title: "\(sid) commented on your post", body: "Nice"))
+        #expect(decide(try sign(friend, CommentBody(post: theirPost.id, text: "Same"), .comment, square))
+                == .banner(title: "Fay also commented in Town Square", body: "Same"))
+        #expect(decide(try sign(friend, JoinBody(circle: fixture.id), .join, square)) == .silent)
+        let pointer = GroupPointer(circle: fixture.id, owner: fixture.owner.identity, nonce: fixture.nonce, name: "Town Square")
+        #expect(pointer.isValid)
+        #expect(decide(try sign(stranger, pointer, .invite, .direct(me.identity, stranger.identity)))
+                == .banner(title: "\(sid) invited you to Town Square", body: ""))
+        #expect(decide(try sign(stranger, pointer, .groupCard, .publicLog(stranger.identity))) == .silent)
     }
 
     @Test(arguments: notifyJudgeCases)
     func realRecordsGiveTheExpectedBanner(_ row: NotifyJudgeCase) throws {
         try judge(row)
+    }
+}
+
+/// A public group "Town Square" with `participants` participants: its owner plus `participants - 1`
+/// people who signed a `join`, of whom `joiners[0]` is me (unless `meJoins` is false, when I hold
+/// only the charter and joins).
+struct OpenCircleFixture {
+    let owner: Signer
+    let me: Signer
+    let joiners: [Signer]
+    let id: CircleID
+    let nonce: CircleNonce
+    let book: CircleBook
+
+    init(participants: Int, meJoins: Bool = true) throws {
+        let owner = Signer.ephemeral(), me = Signer.ephemeral()
+        let others = (0..<(participants - 1 - (meJoins ? 1 : 0))).map { _ in Signer.ephemeral() }
+        let joiners = meJoins ? [me] + others : others
+        let (id, nonce) = CircleID.mint(owner: owner.identity)
+        var book = CircleBook()
+        book.apply(try owner.sign(RosterBody(circle: id, kind: .open, name: "Town Square", members: [owner.identity],
+                                             revision: 1, nonce: nonce),
+                                  kind: .roster, scope: .circle(id), issuedAt: 1))
+        for joiner in joiners {
+            let join = try #require(RecordEnvelope(try joiner.sign(JoinBody(circle: id), kind: .join, scope: .circle(id),
+                                                                   issuedAt: 2)))
+            book.applyMembership(join)
+        }
+        #expect(book.participants(of: id).count == participants)
+        self.owner = owner
+        self.me = me
+        self.joiners = joiners
+        self.id = id
+        self.nonce = nonce
+        self.book = book
+    }
+
+    func build(friends: Set<IdentityHash> = [], people: People = People(), myPosts: [RecordID] = [],
+               feedItems: [FeedItem] = [], keys: [IdentityHash: Data]? = nil) -> NotifySnapshot {
+        NotifySnapshotBuilder.build(
+            me: me.identity, friends: friends, blocked: [], requesters: [], people: people, book: book, hidden: [],
+            myPosts: myPosts, keys: keys ?? [owner.identity: owner.publicKey], feedItems: feedItems)
     }
 }
 

@@ -45,6 +45,23 @@ import Testing
         let encoder = JSONEncoder()
         try encoder.encode(future).write(to: store.url)
         #expect(store.load() == nil)
+        var past = F.snapshot
+        past.version = 1
+        try encoder.encode(past).write(to: store.url)
+        #expect(store.load() == nil)
+    }
+
+    /// Public groups round-trip: a large one keeps no members, and `threads` survive.
+    @Test func publicGroupsAndThreadsRoundTrip() throws {
+        let store = NotifySnapshotStore(directory: tempDirectory())
+        #expect(try store.save(F.publicSnapshot))
+        let loaded = try #require(store.load())
+        #expect(loaded == F.publicSnapshot)
+        #expect(loaded.circles[F.hex(F.townSquare)]?.large == true)
+        #expect(loaded.circles[F.hex(F.townSquare)]?.members.isEmpty == true)
+        #expect(loaded.threads == [F.threadPost])
+        // A large circle never carries members, even when handed some.
+        #expect(NotifySnapshot.CircleInfo(name: "x", kind: .open, members: [F.me.hash], large: true).members.isEmpty)
     }
 
     /// The file format the app writes and the extension reads: these keys and encodings are
@@ -52,10 +69,11 @@ import Testing
     @Test func fileFormatIsPinned() throws {
         let json = """
         {"blocked":["AAAAAAAAAAAAAAAAAAAAAg=="],"circles":{"47474747474747474747474747474747":\
-        {"kind":"group","members":["AQEBAQEBAQEBAQEBAQEBAQ=="],"name":"Hill Street"}},\
+        {"kind":"group","large":false,"members":["AQEBAQEBAQEBAQEBAQEBAQ=="],"name":"Hill Street"},\
+        "54545454545454545454545454545454":{"kind":"open","large":true,"members":[],"name":"Town Square"}},\
         "friends":["AQEBAQEBAQEBAQEBAQEBAQ=="],"keys":{"01010101010101010101010101010101":"AAE="},\
         "me":"AAAAAAAAAAAAAAAAAAAAAQ==","myPosts":["oQ=="],"names":{"01010101010101010101010101010101":"Ada"},\
-        "version":1}
+        "threads":["ww=="],"version":2}
         """
         let decoded = try JSONDecoder().decode(NotifySnapshot.self, from: Data(json.utf8))
         let ada = Data(repeating: 1, count: 16)
@@ -63,8 +81,10 @@ import Testing
         var blocked = Data(repeating: 0, count: 16); blocked[15] = 2
         let expected = NotifySnapshot(
             me: me, friends: [ada], blocked: [blocked], names: [F.hex(ada): "Ada"],
-            circles: [F.hex(Data(repeating: 0x47, count: 16)): .init(name: "Hill Street", kind: .group, members: [ada])],
-            myPosts: [Data([0xA1])], keys: [F.hex(ada): Data([0, 1])])
+            circles: [F.hex(Data(repeating: 0x47, count: 16)): .init(name: "Hill Street", kind: .group, members: [ada]),
+                      F.hex(Data(repeating: 0x54, count: 16)): .init(name: "Town Square", kind: .open, members: [],
+                                                                     large: true)],
+            myPosts: [Data([0xA1])], threads: [Data([0xC3])], keys: [F.hex(ada): Data([0, 1])])
         #expect(decoded == expected)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]

@@ -119,6 +119,267 @@ import SocialKernel
         #expect(store.state.composer.audienceLabel == "Reading group")
     }
 
+    // MARK: - Public groups: invitations, moderators and bans (plan 10, task 6)
+
+    /// A public group owned by `owner` with these moderators (owner included) and these people
+    /// joined; returned as my Groups state (me a participant), with `friends` as my friends.
+    func publicGroup(owner: Signer, moderators: Set<IdentityHash>, joined: [Signer],
+                     banned: [(by: Signer, member: IdentityHash)] = [],
+                     friends: Set<IdentityHash> = []) throws -> (CircleID, GroupsFeature.State) {
+        let (id, nonce) = CircleID.mint(owner: owner.identity)
+        var book = GroupsTestKit.book([try GroupsTestKit.openRoster(owner, id, nonce: nonce, moderators: moderators,
+                                                                    revision: 1)])
+        for signer in joined { book.applyMembership(try GroupsTestKit.join(signer, id)) }
+        for ban in banned { book.applyMembership(try GroupsTestKit.ban(ban.by, ban.member, in: id)) }
+        return (id, GroupsFeature.State(me: me.identity, friends: friends, book: book))
+    }
+
+    func groupsStore(_ state: GroupsFeature.State) -> TestStoreOf<GroupsFeature> {
+        let store = TestStore(initialState: state) { GroupsFeature() } withDependencies: { [me] in
+            $0.signer = me
+            $0.date.now = GroupsTestKit.now
+            $0.uuid = .incrementing
+        }
+        store.exhaustivity = .off
+        return store
+    }
+
+    func published(_ store: TestStoreOf<GroupsFeature>, count: Int) async -> [RecordEnvelope] {
+        var out: [RecordEnvelope] = []
+        for _ in 0..<count {
+            var match: RecordEnvelope?
+            await store.receive({ action in
+                guard case let .delegate(.publish(envelope)) = action else { return false }
+                match = envelope
+                return true
+            })
+            if let match { out.append(match) }
+        }
+        return out
+    }
+
+    /// The member list as `GroupsFeature` opens it for group `id`.
+    func membersState(_ id: CircleID, _ state: GroupsFeature.State) throws -> GroupMembersFeature.State {
+        let circle = try #require(state.book.circles[id])
+        return GroupMembersFeature.State(me: me.identity, circle: circle, friends: state.friends,
+                                         participants: state.book.participants(of: id),
+                                         banned: state.book.open[id]?.banned ?? [], blocked: state.blocked)
+    }
+
+    @Test func anyMemberCanInvite() throws {
+        let cid = Signer.ephemeral()
+        let blockedFriend = Signer.ephemeral()
+        var (id, state) = try publicGroup(owner: ada, moderators: [ada.identity], joined: [me, bea],
+                                          friends: [ada.identity, bea.identity, cid.identity, blockedFriend.identity])
+        state.blocked = [blockedFriend.identity]
+        let members = try membersState(id, state)
+        #expect(!members.isModerator)
+        #expect(members.canInvite)
+        // Friends already in it and blocked friends are not offered.
+        #expect(members.inviteCandidates == [cid.identity])
+        #expect(GroupMembersFeature.State.inviteTitle == "Invite friends")
+
+        // A private group has no Invite.
+        let privateMembers = GroupMembersFeature.State(me: me.identity, circle: try group(), friends: [cid.identity])
+        #expect(!privateMembers.canInvite)
+    }
+
+    @Test func invitingPublishesOneDirectRecordPerFriend() async throws {
+        let cid = Signer.ephemeral()
+        let dee = Signer.ephemeral()
+        let stranger = Signer.ephemeral()
+        var (id, state) = try publicGroup(owner: ada, moderators: [ada.identity], joined: [me, bea],
+                                          friends: [ada.identity, bea.identity, cid.identity, dee.identity])
+        state.blocked = [dee.identity]
+        let store = groupsStore(state)
+        // Bea is in it, Dee is blocked, the stranger is not my friend: only Cid is invited.
+        await store.send(.invite(id, [bea.identity, cid.identity, dee.identity, stranger.identity]))
+        let records = await published(store, count: 1)
+        await store.skipReceivedActions(strict: false)
+        let record = try #require(records.first)
+        #expect(record.kind == .invite)
+        #expect(record.scope == .direct(me.identity, cid.identity))
+        let pointer = try #require(record.decode(GroupPointer.self)).body
+        #expect(pointer.circle == id && pointer.owner == ada.identity && pointer.isValid)
+        #expect(Authorization.mayWrite(record, book: CircleBook()))
+
+        // Two friends: two records, one each.
+        let both = groupsStore(GroupsFeature.State(me: me.identity, friends: [cid.identity, stranger.identity],
+                                                   book: state.book))
+        await both.send(.invite(id, [cid.identity, stranger.identity]))
+        let two = await published(both, count: 2)
+        #expect(Set(two.map(\.scope)) == [.direct(me.identity, cid.identity), .direct(me.identity, stranger.identity)])
+    }
+
+    @Test func onlyTheOwnerChangesModerators() async throws {
+        // I am a moderator, not the owner.
+        let (id, state) = try publicGroup(owner: ada, moderators: [ada.identity, me.identity], joined: [me, bea])
+        #expect(!(try membersState(id, state)).canChangeModerator(bea.identity))
+        let store = groupsStore(state)
+        await store.send(.setModerator(id, bea.identity, true))
+        #expect(store.state.refusal == GroupsFeature.notOwnerMessage)
+        #expect(store.state.book.circles[id]?.members == [ada.identity, me.identity])
+
+        // The owner can.
+        let (mine, owned) = try publicGroup(owner: me, moderators: [me.identity], joined: [bea])
+        let members = try membersState(mine, owned)
+        #expect(members.canChangeModerator(bea.identity))
+        #expect(!members.canChangeModerator(me.identity))
+        let ownerStore = groupsStore(owned)
+        await ownerStore.send(.setModerator(mine, bea.identity, true))
+        let roster = try #require(await published(ownerStore, count: 1).first)
+        #expect(roster.decode(RosterBody.self)?.body.members.contains(bea.identity) == true)
+        #expect(roster.decode(RosterBody.self)?.body.kind == .open)
+        #expect(ownerStore.state.book.circles[mine]?.members == [me.identity, bea.identity])
+        await ownerStore.skipReceivedActions(strict: false)
+        // And back.
+        await ownerStore.send(.setModerator(mine, bea.identity, false))
+        _ = await published(ownerStore, count: 1)
+        #expect(ownerStore.state.book.circles[mine]?.members == [me.identity])
+    }
+
+    /// My public group with `count` moderators (me and `count - 1` made-up people); Bea has joined.
+    func ownedGroupWithModerators(_ count: Int) throws -> (CircleID, GroupsFeature.State) {
+        let others = Set(GroupsTestKit.people(count - 1, tag: 9))
+        return try publicGroup(owner: me, moderators: others.union([me.identity]), joined: [bea])
+    }
+
+    @Test func theSixtyFourthIsAccepted() async throws {
+        let (id, state) = try ownedGroupWithModerators(63)
+        #expect(state.book.circles[id]?.members.count == 63)
+        #expect(!(try membersState(id, state)).moderatorsFull)
+        let store = groupsStore(state)
+        await store.send(.setModerator(id, bea.identity, true))
+        let roster = try #require(await published(store, count: 1).first)
+        #expect(roster.decode(RosterBody.self)?.body.members.count == 64)
+        #expect(store.state.book.circles[id]?.members.count == 64)
+        #expect(store.state.refusal == nil)
+    }
+
+    @Test func theSixtyFifthModeratorIsRefused() async throws {
+        let (id, state) = try ownedGroupWithModerators(64)
+        #expect(state.book.circles[id]?.members.count == 64)
+        let members = try membersState(id, state)
+        #expect(members.moderatorsFull)
+        // The member list refuses it in place with the message.
+        let membersStore = TestStore(initialState: members) { GroupMembersFeature() }
+        await membersStore.send(.setModerator(bea.identity, true)) {
+            $0.refusal = "A group can have up to 64 moderators."
+        }
+        // And so does the Groups reducer, if asked directly.
+        let store = groupsStore(state)
+        await store.send(.setModerator(id, bea.identity, true))
+        #expect(store.state.refusal == GroupsFeature.tooManyModeratorsMessage)
+        #expect(store.state.book.circles[id]?.members.count == 64)
+    }
+
+    @Test func aModeratorBans() async throws {
+        let (id, state) = try publicGroup(owner: ada, moderators: [ada.identity, me.identity], joined: [me, bea])
+        #expect(try membersState(id, state).canRemove(bea.identity))
+        let store = groupsStore(state)
+        await store.send(.ban(id, bea.identity))
+        let ban = try #require(await published(store, count: 1).first)
+        await store.receive(\.delegate.bansChanged, [id: [bea.identity]])
+        #expect(ban.kind == .ban)
+        #expect(ban.decode(BanBody.self)?.body == BanBody(circle: id, member: bea.identity))
+        #expect(!store.state.book.isParticipant(bea.identity, in: id))
+        #expect(store.state.book.isBanned(bea.identity, in: id))
+        #expect(GroupMembersFeature.State.removeFromGroupTitle == "Remove from group")
+    }
+
+    @Test func aPlainMemberSeesNoRemoveAction() async throws {
+        let (id, state) = try publicGroup(owner: ada, moderators: [ada.identity], joined: [me, bea])
+        let members = try membersState(id, state)
+        #expect(members.orderedPlainMembers.allSatisfy { !members.canRemove($0) })
+        #expect(!members.canRemove(ada.identity))
+        #expect(!members.canRestore)
+        let membersStore = TestStore(initialState: members) { GroupMembersFeature() }
+        await membersStore.send(.banTapped(bea.identity))
+        // Asked directly, the Groups reducer refuses too and publishes nothing.
+        let store = TestStore(initialState: state) { GroupsFeature() } withDependencies: { [me] in
+            $0.signer = me
+            $0.date.now = GroupsTestKit.now
+        }
+        await store.send(.ban(id, bea.identity)) {
+            $0.refusal = GroupsFeature.notModeratorMessage
+        }
+    }
+
+    @Test func aModeratorCannotRemoveTheOwner() async throws {
+        let (id, state) = try publicGroup(owner: ada, moderators: [ada.identity, me.identity], joined: [me, bea])
+        #expect(!(try membersState(id, state)).canRemove(ada.identity))
+        let store = TestStore(initialState: state) { GroupsFeature() } withDependencies: { [me] in
+            $0.signer = me
+            $0.date.now = GroupsTestKit.now
+        }
+        await store.send(.ban(id, ada.identity)) {
+            $0.refusal = GroupsFeature.cannotRemoveOwnerMessage
+        }
+    }
+
+    @Test func removingAModeratorAlsoDropsThemFromTheCharter() async throws {
+        let (id, state) = try publicGroup(owner: me, moderators: [me.identity, bea.identity], joined: [bea])
+        #expect(try membersState(id, state).canRemove(bea.identity))
+        let store = groupsStore(state)
+        await store.send(.ban(id, bea.identity))
+        let records = await published(store, count: 2)
+        #expect(records.map(\.kind) == [.ban, .roster])
+        #expect(records.last?.decode(RosterBody.self)?.body.members == [me.identity])
+        #expect(store.state.book.circles[id]?.members == [me.identity])
+        #expect(store.state.book.isBanned(bea.identity, in: id))
+
+        // Another moderator (not the owner) cannot remove a moderator.
+        let cid = Signer.ephemeral()
+        let (other, otherState) = try publicGroup(owner: ada, moderators: [ada.identity, me.identity, cid.identity],
+                                                  joined: [me, cid])
+        #expect(!(try membersState(other, otherState)).canRemove(cid.identity))
+        let otherStore = groupsStore(otherState)
+        await otherStore.send(.ban(other, cid.identity))
+        #expect(otherStore.state.refusal == GroupsFeature.notOwnerMessage)
+    }
+
+    @Test func restoreLiftsTheBan() async throws {
+        let (id, state) = try publicGroup(owner: ada, moderators: [ada.identity, me.identity], joined: [me, bea],
+                                          banned: [(by: ada, member: bea.identity)])
+        #expect(state.book.isBanned(bea.identity, in: id))
+        let members = try membersState(id, state)
+        #expect(members.canRestore)
+        #expect(members.orderedBanned == [bea.identity])
+        let membersStore = TestStore(initialState: members) { GroupMembersFeature() }
+        await membersStore.send(.restoreTapped(bea.identity))
+        await membersStore.receive(\.delegate.restore, bea.identity)
+
+        let store = groupsStore(state)
+        await store.send(.restore(id, bea.identity))
+        let lift = try #require(await published(store, count: 1).first)
+        #expect(lift.decode(BanBody.self)?.body == BanBody(circle: id, member: bea.identity, lifted: true))
+        #expect(!store.state.book.isBanned(bea.identity, in: id))
+        #expect(store.state.book.isParticipant(bea.identity, in: id))
+        #expect(GroupMembersFeature.State.removedPeopleTitle == "Removed people")
+        #expect(GroupMembersFeature.State.restoreTitle == "Restore")
+    }
+
+    @Test func aPublicGroupPageShowsItsKindAndParticipants() throws {
+        let (id, state) = try publicGroup(owner: ada, moderators: [ada.identity], joined: [me, bea])
+        let circle = try #require(state.book.circles[id])
+        var page = GroupDetailFeature.State(me: me.identity, circle: circle,
+                                            participants: state.book.participants(of: id))
+        #expect(page.kindLine == "Public group")
+        #expect(page.memberCountText == "3 members")
+        page.memberPagingDone = false
+        #expect(page.memberCountText == "3 members known")
+        #expect(page.shareLink == nil)
+        page.myContact = ContactID(publicKey: me.publicKey)
+        let link = try #require(page.shareLink)
+        #expect(GroupLink.parse(link.uri) == link)
+        #expect(link.via.identity == me.identity)
+        // A private group's page: no kind line, no code.
+        var privatePage = GroupDetailFeature.State(me: me.identity, circle: try group())
+        privatePage.myContact = ContactID(publicKey: me.publicKey)
+        #expect(privatePage.kindLine == nil)
+        #expect(privatePage.shareLink == nil)
+    }
+
     @Test func theOwnerSeesNoAddedByLineAndCanAddOnlyFriendsNotInTheGroup() throws {
         let (id, nonce) = CircleID.mint(owner: me.identity)
         let book = GroupsTestKit.book([try GroupsTestKit.roster(

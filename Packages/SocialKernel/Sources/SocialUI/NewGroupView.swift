@@ -23,21 +23,13 @@ public struct NewGroupView: View {
                         .accessibilityIdentifier("newGroup.name")
                 }
                 Section {
-                    if store.friendsByName.isEmpty {
-                        Text(Self.noFriendsText)
-                            .foregroundStyle(.secondary)
-                    }
-                    ForEach(store.friendsByName, id: \.self) { person in
-                        FriendPickRow(name: store.people.name(of: person), person: person,
-                                      isSelected: store.selected.contains(person)) {
-                            store.send(.friendToggled(person))
-                        }
-                    }
-                } header: {
-                    Text("Friends")
+                    Toggle(NewGroupFeature.State.publicTitle, isOn: $store.isPublic)
+                        .accessibilityIdentifier("newGroup.public")
                 } footer: {
-                    Text(store.countText)
-                        .foregroundStyle(store.memberCount > CircleBook.maxMembers ? .red : .secondary)
+                    Text(NewGroupFeature.State.publicFootnote)
+                }
+                if !store.isPublic {
+                    friendsSection
                 }
                 if let error = store.error {
                     Section {
@@ -62,6 +54,26 @@ public struct NewGroupView: View {
         #if os(macOS)
         .frame(minWidth: 380, minHeight: 460)
         #endif
+    }
+
+    private var friendsSection: some View {
+        Section {
+            if store.friendsByName.isEmpty {
+                Text(Self.noFriendsText)
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(store.friendsByName, id: \.self) { person in
+                FriendPickRow(name: store.people.name(of: person), person: person,
+                              isSelected: store.selected.contains(person)) {
+                    store.send(.friendToggled(person))
+                }
+            }
+        } header: {
+            Text("Friends")
+        } footer: {
+            Text(store.countText)
+                .foregroundStyle(store.memberCount > CircleBook.maxMembers ? .red : .secondary)
+        }
     }
 }
 

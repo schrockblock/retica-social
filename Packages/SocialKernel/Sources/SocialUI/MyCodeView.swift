@@ -12,11 +12,24 @@ import AppKit
 public struct MyCodeView: View {
     let uri: String
     let name: String?
+    let caption: String
+    let title: String
     @State private var copied = false
 
-    public init(uri: String, name: String? = nil) {
+    public static let contactCaption = "Scan this code to add me as a friend"
+    public static let groupCaption = "Scan this code to join the group"
+
+    public init(uri: String, name: String? = nil, caption: String = MyCodeView.contactCaption,
+                title: String = "My code") {
         self.uri = uri
         self.name = name
+        self.caption = caption
+        self.title = title
+    }
+
+    /// A public group's code ("Share code"): the same QR, text, Copy and Share as my ID code.
+    public init(link: GroupLink) {
+        self.init(uri: link.uri, name: link.pointer.name, caption: Self.groupCaption, title: "Share code")
     }
 
     public init(contact: ContactID, name: String? = nil) {
@@ -30,7 +43,7 @@ public struct MyCodeView: View {
                     if let name, !name.isEmpty {
                         Text(name).font(.title2.weight(.semibold))
                     }
-                    Text("Scan this code to add me as a friend")
+                    Text(caption)
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
@@ -45,7 +58,7 @@ public struct MyCodeView: View {
                         .padding(16)
                         // Explicit white backing keeps the code scannable in dark mode.
                         .background(.white, in: RoundedRectangle(cornerRadius: 12))
-                        .accessibilityLabel("My ID code")
+                        .accessibilityLabel(title == "My code" ? "My ID code" : "Group code")
                         .accessibilityIdentifier("myCode.qr")
                 }
 
@@ -89,7 +102,7 @@ public struct MyCodeView: View {
             .padding(.vertical, 32)
             .frame(maxWidth: .infinity)
         }
-        .navigationTitle("My code")
+        .navigationTitle(title)
     }
 
     /// Characters per line of the code as text.

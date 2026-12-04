@@ -18,7 +18,7 @@ public struct GroupsView: View {
 
     public var body: some View {
         Group {
-            if store.groups.isEmpty && store.pending.isEmpty {
+            if store.groups.isEmpty && store.pending.isEmpty && store.joining.isEmpty && store.invitations.isEmpty {
                 emptyState
             } else {
                 List {
@@ -29,6 +29,20 @@ public struct GroupsView: View {
                         Section {
                             ForEach(store.pending) { group in
                                 pendingRow(group)
+                            }
+                        }
+                    }
+                    if !store.invitations.isEmpty {
+                        Section {
+                            ForEach(store.invitations) { invitation in
+                                invitationRow(invitation)
+                            }
+                        }
+                    }
+                    if !store.joining.isEmpty {
+                        Section {
+                            ForEach(store.state.joiningList, id: \.pointer.circle) { entry in
+                                joiningRow(entry)
                             }
                         }
                     }
@@ -75,10 +89,14 @@ public struct GroupsView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(group.name)
                         .font(.headline)
-                    Text(GroupsFeature.memberCountText(group.members.count))
+                    Text(GroupsFeature.memberCountText(store.state.memberCount(of: group)))
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
-                    if let line = store.state.addedByLine(for: group) {
+                    if group.kind == .open {
+                        Text(GroupDetailFeature.publicGroupText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else if let line = store.state.addedByLine(for: group) {
                         Text(line)
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -94,6 +112,63 @@ public struct GroupsView: View {
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("groups.row")
+    }
+
+    /// "<Sender> invited you to <Name>" with Join and Decline.
+    private func invitationRow(_ invitation: GroupsFeature.Invitation) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                Image(systemName: "envelope.fill")
+                    .foregroundStyle(.white)
+                    .frame(width: 40, height: 40)
+                    .background(FeedStyle.accent.opacity(0.6), in: .rect(cornerRadius: 8))
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(store.state.invitationLine(for: invitation))
+                        .font(.headline)
+                    Text(GroupDetailFeature.publicGroupText)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            HStack(spacing: 12) {
+                Button("Join") { store.send(.joinTapped(invitation.pointer, via: invitation.from)) }
+                    .buttonStyle(.borderedProminent)
+                    .tint(FeedStyle.accent)
+                    .accessibilityIdentifier("groups.invitation.join")
+                Button("Decline") { store.send(.declineInvitationTapped(invitation.id)) }
+                    .buttonStyle(.bordered)
+                    .accessibilityIdentifier("groups.invitation.decline")
+            }
+        }
+        .padding(.vertical, 4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityIdentifier("groups.invitation")
+    }
+
+    /// A public group I started joining whose charter has not arrived: its name and "Joining…".
+    private func joiningRow(_ entry: GroupsFeature.Joining) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: "person.3.fill")
+                .foregroundStyle(.white)
+                .frame(width: 40, height: 40)
+                .background(FeedStyle.accent.opacity(0.4), in: .rect(cornerRadius: 8))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(entry.pointer.name)
+                    .font(.headline)
+                Text(GroupsFeature.joiningText)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            ProgressView()
+                .controlSize(.small)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("groups.joining")
     }
 
     /// "<Owner> added you to <Group>" with Accept and Decline.

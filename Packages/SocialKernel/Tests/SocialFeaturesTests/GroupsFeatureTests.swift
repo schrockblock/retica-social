@@ -637,3 +637,479 @@ let groupCreateRefusals: [GroupCreateRefusal] = [
         #expect(store.state.groups.isEmpty)
     }
 }
+
+// MARK: - Public groups (plan 10, tasks 5 and 6)
+
+extension GroupsTestKit {
+    /// A public group's charter signed by `owner` (kind `open`, listing the moderators).
+    static func openRoster(_ owner: Signer, _ circle: CircleID, nonce: CircleNonce, name: String = "Town square",
+                           moderators: Set<IdentityHash>, revision: UInt64, issuedAt: UInt64 = 1_764_000_000_000)
+        throws -> SignedRecord<RosterBody>
+    {
+        try owner.sign(RosterBody(circle: circle, kind: .open, name: name, members: moderators.sorted(),
+                                  revision: revision, nonce: nonce),
+                       kind: .roster, scope: .circle(circle), issuedAt: issuedAt + revision)
+    }
+
+    static func envelope<Body: Codable & Equatable & Sendable>(
+        _ signer: Signer, _ body: Body, kind: RecordKind, scope: SocialKernel.Scope, at issuedAt: UInt64
+    ) throws -> RecordEnvelope {
+        try #require(RecordEnvelope(try signer.sign(body, kind: kind, scope: scope, issuedAt: issuedAt)))
+    }
+
+    static func join(_ signer: Signer, _ circle: CircleID, at issuedAt: UInt64 = 1_764_000_100_000) throws -> RecordEnvelope {
+        try envelope(signer, JoinBody(circle: circle), kind: .join, scope: .circle(circle), at: issuedAt)
+    }
+
+    static func ban(_ moderator: Signer, _ member: IdentityHash, in circle: CircleID, lifted: Bool = false,
+                    at issuedAt: UInt64 = 1_764_000_200_000) throws -> RecordEnvelope {
+        try envelope(moderator, BanBody(circle: circle, member: member, lifted: lifted), kind: .ban,
+                     scope: .circle(circle), at: issuedAt)
+    }
+
+    static func card(_ signer: Signer, _ pointer: GroupPointer, at issuedAt: UInt64 = 1_764_000_100_000) throws -> RecordEnvelope {
+        try envelope(signer, pointer, kind: .groupCard, scope: .publicLog(signer.identity), at: issuedAt)
+    }
+}
+
+extension GroupsFeatureTests {
+    /// Ada's public group "Town square" (she is its only moderator): the charter, its pointer, and
+    /// a state where I hold the charter and, when `joined`, my join and my card.
+    func adasPublicGroup(joined: Bool) throws
+        -> (circle: CircleID, roster: SignedRecord<RosterBody>, pointer: GroupPointer, state: GroupsFeature.State)
+    {
+        let (id, nonce) = CircleID.mint(owner: ada.identity)
+        let roster = try GroupsTestKit.openRoster(ada, id, nonce: nonce, moderators: [ada.identity], revision: 1)
+        let pointer = GroupPointer(circle: id, owner: ada.identity, nonce: nonce, name: "Town square")
+        var book = GroupsTestKit.book([roster])
+        var state = GroupsFeature.State(me: me.identity, friends: [ada.identity], book: book)
+        if joined {
+            book.applyMembership(try GroupsTestKit.join(me, id))
+            state = GroupsFeature.State(me: me.identity, friends: [ada.identity], book: book)
+            state.cards.add([try GroupsTestKit.card(me, pointer)])
+        }
+        return (id, roster, pointer, state)
+    }
+
+    // MARK: Create
+
+    @Test func creatingAPublicGroupPublishesAnOpenRosterAndMyCard() async throws {
+        let store = makeStore(GroupsFeature.State(me: me.identity, friends: [ada.identity]))
+        store.exhaustivity = .off
+        let id = CircleID.derived(owner: me.identity, nonce: GroupsTestKit.firstNonce)
+        // Friends picked before the switch was turned on are ignored: the charter lists only me.
+        await store.send(.create(name: " Town square ", members: [ada.identity], isPublic: true))
+        let roster = try #require(await receivePublish(store))
+        let card = try #require(await receivePublish(store))
+        await store.receive(\.delegate.groupsChanged)
+
+        let body = try #require(roster.decode(RosterBody.self)).body
+        #expect(roster.kind == .roster)
+        #expect(body.kind == .open)
+        #expect(body.members == [me.identity])
+        #expect(body.circle == id)
+        #expect(Authorization.mayWrite(roster, book: CircleBook()))
+
+        #expect(card.kind == .groupCard)
+        #expect(card.scope == .publicLog(me.identity))
+        let pointer = try #require(card.decode(GroupPointer.self)).body
+        #expect(pointer == GroupPointer(circle: id, owner: me.identity, nonce: GroupsTestKit.firstNonce, name: "Town square"))
+        #expect(pointer.isValid)
+
+        #expect(store.state.groups.ids == [id])
+        #expect(store.state.groups.first?.kind == .open)
+        #expect(store.state.pending.isEmpty)
+        #expect(store.state.memberCount(of: try #require(store.state.groups.first)) == 1)
+        #expect(store.state.cards.pointers(of: me.identity) == [pointer])
+    }
+
+    @Test func creatingAPrivateGroupPublishesNoCard() async throws {
+        // Exhaustive: the roster and the list change are all that happen.
+        let store = makeStore(GroupsFeature.State(me: me.identity, friends: [ada.identity]))
+        let id = CircleID.derived(owner: me.identity, nonce: GroupsTestKit.firstNonce)
+        let expected = Circle(id: id, kind: .group, owner: me.identity, name: "Hill Street",
+                              members: [me.identity, ada.identity], revision: 1, nonce: GroupsTestKit.firstNonce)
+        await store.send(.create(name: "Hill Street", members: [ada.identity])) {
+            $0.book = CircleBook(circles: [id: expected])
+            $0.memberSince = [id: [me.identity: GroupsTestKit.nowMillis, ada.identity: GroupsTestKit.nowMillis]]
+            $0.groups = [expected]
+        }
+        let roster = try #require(await receivePublish(store))
+        await store.receive(\.delegate.groupsChanged, [expected])
+        #expect(roster.decode(RosterBody.self)?.body.kind == .group)
+        #expect(store.state.cards.pointers(of: me.identity).isEmpty)
+    }
+
+    @Test func theNewGroupSwitchHidesThePickerAndCreatesAPublicGroup() async throws {
+        var sheet = NewGroupFeature.State(name: "Town square", friends: [ada.identity])
+        #expect(!sheet.isPublic)
+        #expect(!sheet.canCreate)
+        sheet.isPublic = true
+        #expect(sheet.canCreate)
+        #expect(NewGroupFeature.State.publicTitle == "Public group")
+        #expect(NewGroupFeature.State.publicFootnote == "Anyone can join, read and post. This cannot be changed later.")
+
+        let store = makeStore(GroupsFeature.State(me: me.identity, friends: [ada.identity]))
+        store.exhaustivity = .off
+        await store.send(.newGroupTapped)
+        await store.send(.newGroup(.presented(.binding(.set(\.name, "Town square")))))
+        await store.send(\.newGroup.friendToggled, ada.identity)
+        await store.send(.newGroup(.presented(.binding(.set(\.isPublic, true)))))
+        await store.send(\.newGroup.createTapped)
+        await store.receive(\.newGroup.delegate.create)
+        await store.skipReceivedActions(strict: false)
+        #expect(store.state.newGroup == nil)
+        #expect(store.state.groups.first?.kind == .open)
+        #expect(store.state.groups.first?.members == [me.identity])
+    }
+
+    // MARK: Join
+
+    @Test func joinPullsTheCharterFirstAndPublishesTheJoinOnlyWhenItArrives() async throws {
+        let (id, nonce) = CircleID.mint(owner: ada.identity)
+        let roster = try GroupsTestKit.openRoster(ada, id, nonce: nonce, moderators: [ada.identity], revision: 1)
+        let pointer = GroupPointer(circle: id, owner: ada.identity, nonce: nonce, name: "Town square")
+        let store = makeStore(GroupsFeature.State(me: me.identity, friends: [ada.identity]))
+
+        // Exhaustive: no join is published before the charter is here.
+        await store.send(.joinTapped(pointer, via: ada.identity)) {
+            $0.joining = [id: GroupsFeature.Joining(pointer: pointer, via: ada.identity)]
+        }
+        await store.receive(\.delegate.joinStarted, id)
+        await store.receive(\.delegate.pull) // the charter, bans and recent posts, from Ada
+        #expect(store.state.groups.isEmpty)
+        #expect(store.state.joiningList.map(\.pointer.name) == ["Town square"])
+        // Still exhaustive: this send fails if anything else (a join) was received meanwhile.
+        await store.send(.peerReachable(bea.identity))
+
+        store.exhaustivity = .off
+        await store.send(.recordsStored([try GroupsTestKit.received(roster)]))
+        let join = try #require(await receivePublish(store))
+        let card = try #require(await receivePublish(store))
+        await store.receive(\.delegate.groupsChanged)
+        #expect(join.kind == .join)
+        #expect(join.scope == .circle(id))
+        #expect(join.decode(JoinBody.self)?.body.circle == id)
+        #expect(card.kind == .groupCard)
+        #expect(card.decode(GroupPointer.self)?.body == pointer)
+        #expect(store.state.joining.isEmpty)
+        #expect(store.state.groups.ids == [id])
+        #expect(store.state.book.isParticipant(me.identity, in: id))
+    }
+
+    @Test func thePullAsksTheViaForTheGroupsScope() async throws {
+        let (id, _, pointer, _) = try adasPublicGroup(joined: false)
+        let store = makeStore(GroupsFeature.State(me: me.identity))
+        store.exhaustivity = .off
+        await store.send(.joinTapped(pointer, via: bea.identity))
+        await store.receive(\.delegate.joinStarted, id)
+        await store.receive({ action in
+            guard case let .delegate(.pull(scope, from: server)) = action else { return false }
+            return scope == .circle(id) && server == bea.identity
+        })
+    }
+
+    @Test func joinWithAMismatchedPointerDoesNothing() async throws {
+        let (id, nonce) = CircleID.mint(owner: ada.identity)
+        let store = makeStore(GroupsFeature.State(me: me.identity, friends: [ada.identity]))
+        // The id does not derive from this owner and nonce.
+        let wrongOwner = GroupPointer(circle: id, owner: bea.identity, nonce: nonce, name: "Town square")
+        let wrongNonce = GroupPointer(circle: id, owner: ada.identity, nonce: CircleNonce.random(), name: "Town square")
+        let blankName = GroupPointer(circle: id, owner: ada.identity, nonce: nonce, name: "   ")
+        for pointer in [wrongOwner, wrongNonce, blankName] {
+            #expect(!pointer.isValid)
+            await store.send(.joinTapped(pointer, via: ada.identity))
+        }
+    }
+
+    @Test func joinSurvivesARelaunch() async throws {
+        let (id, roster, pointer, _) = try adasPublicGroup(joined: false)
+        let saved = GroupAcceptances.inMemory()
+        func store(_ state: GroupsFeature.State) -> TestStoreOf<GroupsFeature> {
+            TestStore(initialState: state) { GroupsFeature() } withDependencies: { [me] in
+                $0.signer = me
+                $0.date.now = GroupsTestKit.now
+                $0.groupAcceptances = saved
+            }
+        }
+        let first = store(GroupsFeature.State(me: me.identity))
+        first.exhaustivity = .off
+        await first.send(.joinTapped(pointer, via: ada.identity))
+        await first.skipReceivedActions(strict: false)
+        await first.finish()
+        let entry = GroupsFeature.Joining(pointer: pointer, via: ada.identity)
+        #expect(saved.loadMarks().joining == [entry])
+
+        // Relaunch: a fresh state with nothing in it; the marks are loaded back.
+        let second = store(GroupsFeature.State(me: me.identity))
+        await second.send(.joiningRestored(saved.loadMarks().joining)) {
+            $0.joining = [id: entry]
+        }
+        await second.receive(\.delegate.joinStarted, id)
+        await second.receive(\.delegate.pull)
+        #expect(second.state.joiningList.first?.pointer.name == "Town square")
+
+        second.exhaustivity = .off
+        await second.send(.recordsStored([try GroupsTestKit.received(roster)]))
+        let join = try #require(await receivePublish(second))
+        #expect(join.kind == .join)
+        await second.skipReceivedActions(strict: false)
+        await second.finish()
+        #expect(saved.loadMarks().joining.isEmpty)
+    }
+
+    @Test func joinRetriesWhenViaBecomesReachable() async throws {
+        let (id, _, pointer, _) = try adasPublicGroup(joined: false)
+        let store = makeStore(GroupsFeature.State(me: me.identity))
+        await store.send(.joinTapped(pointer, via: ada.identity)) {
+            $0.joining = [id: GroupsFeature.Joining(pointer: pointer, via: ada.identity)]
+        }
+        await store.receive(\.delegate.joinStarted, id)
+        await store.receive(\.delegate.pull)
+        // Someone else coming into reach changes nothing.
+        await store.send(.peerReachable(bea.identity))
+        await store.send(.peerReachable(ada.identity))
+        await store.receive({ action in
+            guard case let .delegate(.pull(scope, from: server)) = action else { return false }
+            return scope == .circle(id) && server == ada.identity
+        })
+    }
+
+    @Test func joiningAGroupIAmBannedFromDoesNothing() async throws {
+        let (id, _, pointer, base) = try adasPublicGroup(joined: false)
+        var state = base
+        state.book.applyMembership(try GroupsTestKit.ban(ada, me.identity, in: id))
+        #expect(state.book.isBanned(me.identity, in: id))
+        let store = makeStore(state)
+        await store.send(.joinTapped(pointer, via: ada.identity))
+    }
+
+    @Test func aCharterArrivingWithMyBanEndsTheJoinWithoutAJoin() async throws {
+        let (id, roster, pointer, _) = try adasPublicGroup(joined: false)
+        let ban = try GroupsTestKit.ban(ada, me.identity, in: id)
+        let store = makeStore(GroupsFeature.State(me: me.identity))
+        await store.send(.joinTapped(pointer, via: ada.identity)) {
+            $0.joining = [id: GroupsFeature.Joining(pointer: pointer, via: ada.identity)]
+        }
+        await store.receive(\.delegate.joinStarted, id)
+        await store.receive(\.delegate.pull)
+        var book = GroupsTestKit.book([roster])
+        book.applyMembership(ban)
+        // Exhaustive: the wait ends, the ban is handed up, and nothing is published.
+        await store.send(.recordsStored([try GroupsTestKit.received(roster),
+                                         ReceivedRecord(ban, receivedAt: GroupsTestKit.nowMillis)])) {
+            $0.book = book
+            $0.joining = [:]
+        }
+        await store.receive(\.delegate.bansChanged, [id: [me.identity]])
+        #expect(store.state.groups.isEmpty)
+    }
+
+    @Test func joiningAGroupIAmAlreadyInDoesNothing() async throws {
+        let (_, _, pointer, state) = try adasPublicGroup(joined: true)
+        let store = makeStore(state)
+        await store.send(.joinTapped(pointer, via: ada.identity))
+    }
+
+    // MARK: Leave and delete
+
+    @Test func leavingAPublicGroupRetractsMyCard() async throws {
+        let (id, _, pointer, state) = try adasPublicGroup(joined: true)
+        #expect(state.groups.ids == [id])
+        let cardID = try #require(state.cards.cardIDs(of: me.identity, circle: id).first)
+        let store = makeStore(state)
+        store.exhaustivity = .off
+        await store.send(.leave(id))
+        let leave = try #require(await receivePublish(store))
+        let retract = try #require(await receivePublish(store))
+        await store.receive(\.delegate.groupsChanged, [])
+        #expect(leave.kind == .leave)
+        #expect(leave.scope == .circle(id))
+        #expect(retract.kind == .retract)
+        #expect(retract.scope == .publicLog(me.identity))
+        #expect(retract.decode(RetractBody.self)?.body.target == cardID)
+        #expect(store.state.cards.pointers(of: me.identity).isEmpty)
+        #expect(!store.state.cards.pointers(of: ada.identity).contains(pointer))
+        #expect(!store.state.book.isParticipant(me.identity, in: id))
+        // Not the private-group "left" mark: joining again later works.
+        #expect(store.state.left.isEmpty)
+    }
+
+    @Test func theOwnerOfAPublicGroupCannotLeave() async throws {
+        let created = makeStore(GroupsFeature.State(me: me.identity))
+        created.exhaustivity = .off
+        await created.send(.create(name: "Town square", members: [], isPublic: true))
+        await created.skipReceivedActions(strict: false)
+        let id = try #require(created.state.groups.first?.id)
+        #expect(created.state.cards.pointers(of: me.identity).map(\.circle) == [id])
+
+        let store = makeStore(created.state)
+        await store.send(.leave(id)) {
+            $0.refusal = GroupsFeature.ownerCannotLeaveMessage
+        }
+        // The owner deletes it instead: an empty charter, and the card goes.
+        store.exhaustivity = .off
+        await store.send(.delete(id))
+        let roster = try #require(await receivePublish(store))
+        #expect(roster.decode(RosterBody.self)?.body.members == [])
+        #expect(roster.decode(RosterBody.self)?.body.kind == .open)
+        await store.skipReceivedActions(strict: false)
+        #expect(store.state.groups.isEmpty)
+        #expect(store.state.cards.pointers(of: me.identity).isEmpty)
+    }
+
+    // MARK: Invitations and codes (task 6)
+
+    func invite(from signer: Signer, _ pointer: GroupPointer, at issuedAt: UInt64 = 1_764_000_300_000) throws -> ReceivedRecord {
+        ReceivedRecord(try GroupsTestKit.envelope(signer, pointer, kind: .invite, scope: .direct(signer.identity, me.identity),
+                                                  at: issuedAt),
+                       receivedAt: GroupsTestKit.nowMillis)
+    }
+
+    @Test func anInvitationShowsWithItsSendersName() async throws {
+        let (id, _, pointer, _) = try adasPublicGroup(joined: false)
+        let store = makeStore(GroupsFeature.State(me: me.identity))
+        store.exhaustivity = .off
+        await store.send(.recordsStored([try invite(from: bea, pointer)]))
+        let invitation = try #require(store.state.invitations[id: id])
+        #expect(invitation.from == bea.identity)
+        #expect(invitation.pointer == pointer)
+        #expect(store.state.invitationLine(for: invitation) == "\(People.shortID(bea.identity)) invited you to Town square")
+        // A second, newer invitation to the same group replaces it: one row per group.
+        await store.send(.recordsStored([try invite(from: stranger, pointer, at: 1_764_000_400_000)]))
+        #expect(store.state.invitations.count == 1)
+        #expect(store.state.invitations.first?.from == stranger.identity)
+    }
+
+    @Test func anInvitationWithAMismatchedIdIsNotShown() async throws {
+        let (_, _, pointer, _) = try adasPublicGroup(joined: false)
+        var forged = pointer
+        forged.owner = bea.identity
+        let store = makeStore(GroupsFeature.State(me: me.identity))
+        store.exhaustivity = .off
+        await store.send(.recordsStored([try invite(from: bea, forged)]))
+        #expect(store.state.invitations.isEmpty)
+    }
+
+    @Test func anInvitationFromABlockedPersonIsHidden() async throws {
+        let (id, _, pointer, _) = try adasPublicGroup(joined: false)
+        let store = makeStore(GroupsFeature.State(me: me.identity))
+        store.exhaustivity = .off
+        await store.send(.blockedChanged([bea.identity]))
+        await store.send(.recordsStored([try invite(from: bea, pointer)]))
+        #expect(store.state.invitations.isEmpty)
+        // Unblocked: it shows.
+        await store.send(.blockedChanged([]))
+        #expect(store.state.invitations.ids == [id])
+    }
+
+    @Test func anInvitationToAGroupIAmInIsHidden() async throws {
+        let (_, _, pointer, state) = try adasPublicGroup(joined: true)
+        let store = makeStore(state)
+        store.exhaustivity = .off
+        await store.send(.recordsStored([try invite(from: bea, pointer)]))
+        #expect(store.state.invitations.isEmpty)
+    }
+
+    @Test func declineHidesItAndSendsNothing() async throws {
+        let (id, _, pointer, _) = try adasPublicGroup(joined: false)
+        let saved = GroupAcceptances.inMemory()
+        let store = TestStore(initialState: GroupsFeature.State(me: me.identity)) { GroupsFeature() } withDependencies: { [me] in
+            $0.signer = me
+            $0.date.now = GroupsTestKit.now
+            $0.groupAcceptances = saved
+        }
+        let record = try invite(from: bea, pointer)
+        await store.send(.recordsStored([record])) {
+            $0.inviteRecords = [record.envelope.id: record.envelope]
+            $0.invitations = [GroupsFeature.Invitation(pointer: pointer, from: bea.identity)]
+        }
+        // Exhaustive: no action follows (nothing is published).
+        await store.send(.declineInvitationTapped(id)) {
+            $0.declined = [id]
+            $0.invitations = []
+        }
+        await store.finish()
+        #expect(saved.loadMarks().declined == [id])
+        // A relaunch with the mark loaded: still hidden.
+        var relaunched = GroupsFeature.State(me: me.identity)
+        relaunched.declined = saved.loadMarks().declined
+        let again = makeStore(relaunched)
+        again.exhaustivity = .off
+        await again.send(.recordsStored([record]))
+        #expect(again.state.invitations.isEmpty)
+    }
+
+    @Test func joinFromAnInvitationUsesTheSenderAsVia() async throws {
+        let (id, _, pointer, _) = try adasPublicGroup(joined: false)
+        let store = makeStore(GroupsFeature.State(me: me.identity))
+        store.exhaustivity = .off
+        await store.send(.recordsStored([try invite(from: bea, pointer)]))
+        let invitation = try #require(store.state.invitations.first)
+        // The row's Join.
+        await store.send(.joinTapped(invitation.pointer, via: invitation.from))
+        await store.receive(\.delegate.joinStarted, id)
+        await store.receive({ action in
+            guard case let .delegate(.pull(scope, from: server)) = action else { return false }
+            return scope == .circle(id) && server == bea.identity
+        })
+        #expect(store.state.invitations.isEmpty)
+        #expect(store.state.joining[id]?.via == bea.identity)
+    }
+
+    @Test func aScannedGroupCodeBecomesAnInvitation() async throws {
+        let (id, _, pointer, _) = try adasPublicGroup(joined: false)
+        let via = try #require(ContactID(publicKey: bea.publicKey))
+        let link = GroupLink(pointer: pointer, via: via)
+
+        // The Friends tab's scanner accepts the code and hands it up; a contact code still does
+        // what it did.
+        #expect(FriendsFeature.scanCheck(link.uri, me: me.identity) == nil)
+        let friends = TestStore(initialState: FriendsFeature.State(me: me.identity, isShowingScanner: true)) {
+            FriendsFeature()
+        } withDependencies: { [me] in
+            $0.signer = me
+            $0.date.now = GroupsTestKit.now
+        }
+        await friends.send(.codeScanned(link.uri)) {
+            $0.isShowingScanner = false
+        }
+        await friends.receive(\.delegate.groupLinkScanned, link)
+        var forged = link
+        forged.pointer.circle = CircleID.random()
+        #expect(FriendsFeature.scanCheck(forged.uri, me: me.identity) != nil)
+
+        let store = makeStore(GroupsFeature.State(me: me.identity))
+        await store.send(.linkScanned(link)) {
+            $0.scanned = [id: GroupsFeature.Invitation(pointer: pointer, from: bea.identity)]
+            $0.invitations = [GroupsFeature.Invitation(pointer: pointer, from: bea.identity)]
+        }
+    }
+
+    @Test func beingBannedRemovesTheGroupAndRetractsMyCard() async throws {
+        let (id, _, _, state) = try adasPublicGroup(joined: true)
+        let cardID = try #require(state.cards.cardIDs(of: me.identity, circle: id).first)
+        let store = makeStore(state)
+        store.exhaustivity = .off
+        await store.send(.recordsStored([ReceivedRecord(try GroupsTestKit.ban(ada, me.identity, in: id),
+                                                        receivedAt: GroupsTestKit.nowMillis)]))
+        await store.receive(\.delegate.bansChanged, [id: [me.identity]])
+        let retract = try #require(await receivePublish(store))
+        await store.receive(\.delegate.groupsChanged, [])
+        #expect(retract.kind == .retract)
+        #expect(retract.decode(RetractBody.self)?.body.target == cardID)
+        #expect(store.state.groups.isEmpty)
+        #expect(store.state.cards.pointers(of: me.identity).isEmpty)
+    }
+
+    @Test func aPublicGroupShowsItsParticipantsNotItsModerators() async throws {
+        let (id, _, _, base) = try adasPublicGroup(joined: true)
+        var book = base.book
+        book.applyMembership(try GroupsTestKit.join(bea, id))
+        let state = GroupsFeature.State(me: me.identity, friends: [ada.identity], book: book)
+        let circle = try #require(state.groups[id: id])
+        #expect(circle.members == [ada.identity])
+        #expect(state.memberCount(of: circle) == 3)
+        #expect(state.pending.isEmpty)
+    }
+}

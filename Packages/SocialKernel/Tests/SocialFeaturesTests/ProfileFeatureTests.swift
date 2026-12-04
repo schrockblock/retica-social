@@ -170,6 +170,110 @@ private func profileEnvelope(_ body: ProfileBody, at: UInt64) throws -> RecordEn
         await store.send(.saveTapped)
     }
 
+    // MARK: - Groups on a profile (public groups, plan 10 task 5)
+
+    /// A valid pointer to a public group owned by `owner`.
+    func pointer(_ name: String, owner: IdentityHash = Signer.ephemeral().identity) -> GroupPointer {
+        let (id, nonce) = CircleID.mint(owner: owner)
+        return GroupPointer(circle: id, owner: owner, nonce: nonce, name: name)
+    }
+
+    func card(_ pointer: GroupPointer, by signer: Signer = themSigner, at: UInt64 = 5_000) throws -> RecordEnvelope {
+        try #require(RecordEnvelope(signer.sign(pointer, kind: .groupCard, scope: .publicLog(signer.identity), issuedAt: at)))
+    }
+
+    func retract(_ target: RecordID, by signer: Signer = themSigner, at: UInt64 = 6_000) throws -> RecordEnvelope {
+        try #require(RecordEnvelope(signer.sign(RetractBody(target: target), kind: .retract,
+                                                scope: .publicLog(signer.identity), issuedAt: at)))
+    }
+
+    @Test func cardsAppearSortedByName() throws {
+        let cards = GroupCards([try card(pointer("Zebra club")), try card(pointer("allotment")),
+                                try card(pointer("Book swap"))])
+        #expect(cards.pointers(of: them).map(\.name) == ["allotment", "Book swap", "Zebra club"])
+        // Only theirs: nobody else's profile shows them.
+        #expect(cards.pointers(of: me).isEmpty)
+    }
+
+    @Test func theNewestCardForAGroupWins() throws {
+        let old = pointer("Old name")
+        var renamed = old
+        renamed.name = "New name"
+        let cards = GroupCards([try card(old, at: 5_000), try card(renamed, at: 7_000)])
+        #expect(cards.pointers(of: them) == [renamed])
+    }
+
+    @Test func aRetractedCardIsGone() throws {
+        let kept = pointer("Kept")
+        let gone = try card(pointer("Gone"))
+        var cards = GroupCards([try card(kept), gone])
+        #expect(cards.pointers(of: them).count == 2)
+        cards.add([try retract(gone.id)])
+        #expect(cards.pointers(of: them) == [kept])
+    }
+
+    @Test func aCardWithAMismatchedIdIsNotShown() throws {
+        var forged = pointer("Forged")
+        forged.circle = CircleID.random()
+        #expect(!forged.isValid)
+        let good = pointer("Good")
+        let cards = GroupCards([try card(forged), try card(good)])
+        #expect(cards.pointers(of: them) == [good])
+    }
+
+    @Test func aCardRetractedBySomeoneElseStays() throws {
+        let theirs = try card(pointer("Theirs"))
+        // I retract their card in my own log: only its author's retract counts.
+        let cards = GroupCards([theirs, try retract(theirs.id, by: meSigner)])
+        #expect(cards.pointers(of: them).map(\.name) == ["Theirs"])
+    }
+
+    @Test func aCardInSomeoneElsesLogIsNotTheirs() throws {
+        // A card about them signed into my log is my card, not theirs.
+        let cards = GroupCards([try card(pointer("Mine"), by: meSigner)])
+        #expect(cards.pointers(of: them).isEmpty)
+        #expect(cards.pointers(of: me).map(\.name) == ["Mine"])
+    }
+
+    @Test func joinFromAProfileNamesThatPersonAsVia() async throws {
+        let group = pointer("Town square")
+        var state = ProfileFeature.State(person: them, me: me)
+        state.groupCards = [group]
+        let store = makeStore(state)
+        await store.send(.joinGroupTapped(group))
+        await store.receive({ action in
+            guard case let .delegate(.joinGroup(pointer, via)) = action else { return false }
+            return pointer == group && via == them
+        })
+    }
+
+    @Test func aGroupIAmInOrJoiningOffersNoJoin() async throws {
+        let joined = pointer("Joined")
+        let joining = pointer("Joining")
+        var forged = pointer("Forged")
+        forged.circle = CircleID.random()
+        var state = ProfileFeature.State(person: them, me: me)
+        state.groupCards = [joined, joining, forged]
+        state.joinedGroups = [joined.circle]
+        state.joiningGroups = [joining.circle]
+        #expect(state.cardStatus(joined) == .joined)
+        #expect(state.cardStatus(joining) == .joining)
+        #expect(ProfileFeature.GroupCardStatus.joining.title == "Joining…")
+        let store = makeStore(state)
+        await store.send(.joinGroupTapped(joined))
+        await store.send(.joinGroupTapped(joining))
+        await store.send(.joinGroupTapped(forged))
+        // A pointer not among their cards.
+        await store.send(.joinGroupTapped(pointer("Elsewhere")))
+    }
+
+    @Test func aBlockedPersonsCardsAreHidden() {
+        var state = ProfileFeature.State(person: them, me: me)
+        state.groupCards = [pointer("Town square")]
+        state.refresh(profile: nil, profileIssuedAt: nil, status: .none, friends: nil, people: People(), isBlocked: true)
+        #expect(state.groupCards.isEmpty)
+    }
+
     @Test func cancellingAnEditKeepsTheProfile() async {
         let store = makeStore(ProfileFeature.State(
             person: me, me: me, profile: ProfileBody(displayName: "Ada"), isEditing: true, draftName: "Bob"))

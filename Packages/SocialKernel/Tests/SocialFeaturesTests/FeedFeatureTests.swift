@@ -86,6 +86,40 @@ import SocialKernel
         #expect(store.state.items.count == 2)
     }
 
+    // MARK: - Bans in public groups (plan 10, task 5)
+
+    @Test func aBannedAuthorsPostsInThatGroupAreHidden() async throws {
+        let square = CircleID(unchecked: Data(repeating: 9, count: CircleID.length))
+        let store = makeStore(FeedFeature.State(me: me, readable: [.circle(square)]))
+        let adas = try post("Ada in the square", by: ada, in: .circle(square), issuedAt: now - 2_000)
+        let bobs = try post("Bob in the square", by: bob, in: .circle(square), issuedAt: now - 1_000)
+        await store.send(.recordsStored([ReceivedRecord(adas, receivedAt: now - 2_000),
+                                         ReceivedRecord(bobs, receivedAt: now - 1_000)]))
+        #expect(store.state.items.map(\.text) == ["Bob in the square", "Ada in the square"])
+        await store.send(.bannedChanged([square: [ada.identity]]))
+        #expect(store.state.items.map(\.text) == ["Bob in the square"])
+        // Lifted: back again.
+        await store.send(.bannedChanged([:]))
+        #expect(store.state.items.map(\.text) == ["Bob in the square", "Ada in the square"])
+    }
+
+    @Test func theirPostsElsewhereStillShow() async throws {
+        let square = CircleID(unchecked: Data(repeating: 9, count: CircleID.length))
+        let other = CircleID(unchecked: Data(repeating: 10, count: CircleID.length))
+        var state = feedState()
+        state.readable.formUnion([.circle(square), .circle(other)])
+        let store = makeStore(state)
+        await store.send(.bannedChanged([square: [ada.identity]]))
+        await store.send(.recordsStored([
+            ReceivedRecord(try post("In the square", by: ada, in: .circle(square), issuedAt: now - 4_000), receivedAt: now - 4_000),
+            ReceivedRecord(try post("Friends post", by: ada, issuedAt: now - 3_000), receivedAt: now - 3_000),
+            ReceivedRecord(try post("Public post", by: ada, in: .publicLog(ada.identity), issuedAt: now - 2_000),
+                           receivedAt: now - 2_000),
+            ReceivedRecord(try post("Other group", by: ada, in: .circle(other), issuedAt: now - 1_000), receivedAt: now - 1_000),
+        ]))
+        #expect(store.state.items.map(\.text) == ["Other group", "Public post", "Friends post"])
+    }
+
     @Test func losingAScopeRemovesItsPosts() async throws {
         let store = makeStore(feedState())
         let adas = try post("Ada's", by: ada, issuedAt: now - 2_000)
