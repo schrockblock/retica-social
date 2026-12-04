@@ -142,6 +142,50 @@ private func people(_ n: Int) -> [IdentityHash] {
         #expect(!json.contains("nonce"))
     }
 
+    // MARK: - Open circles beside private ones
+
+    @Test func joinInAPrivateGroupChangesNothing() throws {
+        var book = CircleBook()
+        book.apply(try ownerRoster(members: [owner.identity, member.identity], revision: 1))
+        let before = book
+        let join = try #require(RecordEnvelope(try stranger.sign(JoinBody(circle: circle), kind: .join,
+                                                                 scope: .circle(circle), issuedAt: 5)))
+        do { let changed = book.applyMembership(join); #expect(!changed) }
+        #expect(book == before)
+        #expect(book.participants(of: circle) == [owner.identity, member.identity])
+        #expect(book.circles(containing: stranger.identity).isEmpty)
+    }
+
+    @Test func openRosterAboveSixtyFourModeratorsIsRefused() throws {
+        var book = CircleBook()
+        do { let changed = book.apply(try roster(owner, circle, kind: .open, members: [owner.identity] + people(63),
+                                                 revision: 1, nonce: nonce)); #expect(changed) }
+        #expect(book.circles[circle]?.members.count == 64)
+        do { let changed = book.apply(try roster(owner, circle, kind: .open, members: [owner.identity] + people(64),
+                                                 revision: 2, nonce: nonce)); #expect(!changed) }
+        #expect(book.circles[circle]?.revision == 1)
+    }
+
+    @Test func dissolvedOpenCircleHasNoParticipants() throws {
+        let group = OpenGroup()
+        var book = try group.book()
+        book.applyMembership(try group.join(group.alice, at: 10))
+        #expect(book.participants(of: group.id) == [group.owner.identity, group.alice.identity])
+        do { let changed = book.apply(try group.charter([], revision: 2)); #expect(changed) }
+        #expect(book.participants(of: group.id).isEmpty)
+        #expect(book.circles(containing: group.alice.identity).isEmpty)
+        #expect(book.circles(containing: group.owner.identity).isEmpty)
+        do { let changed = book.applyMembership(try group.join(group.bob, at: 11)); #expect(!changed) }
+    }
+
+    @Test func privateCirclesParticipantsAreTheirMembers() throws {
+        var book = CircleBook()
+        book.apply(try ownerRoster(members: [owner.identity, member.identity], revision: 1))
+        #expect(book.participants(of: circle) == book.circles[circle]?.members)
+        #expect(!book.isBanned(member.identity, in: circle))
+        #expect(book.participants(of: CircleID.random()).isEmpty)
+    }
+
     // MARK: - The owner check from the id, as the first roster seen
 
     @Test(arguments: RosterIDCase.allCases)
@@ -161,6 +205,7 @@ enum RosterIDCase: String, CaseIterable, Sendable, CustomTestStringConvertible {
     case validGroup
     case validPersonal
     case validFriends
+    case validOpen
     /// The other person signs a roster for an id derived from the owner (with the right nonce).
     case nonOwnerForDerivedID
     /// The owner signs, but the nonce is not the one the id came from.
@@ -176,7 +221,7 @@ enum RosterIDCase: String, CaseIterable, Sendable, CustomTestStringConvertible {
 
     var accepted: Bool {
         switch self {
-        case .validGroup, .validPersonal, .validFriends: true
+        case .validGroup, .validPersonal, .validFriends, .validOpen: true
         default: false
         }
     }
@@ -190,6 +235,7 @@ enum RosterIDCase: String, CaseIterable, Sendable, CustomTestStringConvertible {
         case .validGroup: (owner, derived, .group, nonce)
         case .validPersonal: (owner, derived, .personal, nonce)
         case .validFriends: (owner, friends, .friends, nil)
+        case .validOpen: (owner, derived, .open, nonce)
         case .nonOwnerForDerivedID: (other, derived, .group, nonce)
         case .wrongNonce: (owner, derived, .group, CircleNonce.random())
         case .groupWithoutNonce: (owner, derived, .group, nil)

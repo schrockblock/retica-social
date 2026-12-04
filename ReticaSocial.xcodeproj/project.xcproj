@@ -108,6 +108,7 @@
         },
       ],
       "build-settings": {
+        "ASSETCATALOG_COMPILER_APPICON_NAME": "AppIcon",
         "CODE_SIGN_ENTITLEMENTS": "ReticaSocial/ReticaSocial.entitlements",
         "CODE_SIGN_ENTITLEMENTS[sdk=macosx*]": "ReticaSocial/ReticaSocial-macOS.entitlements",
         "CODE_SIGN_STYLE": "Automatic",

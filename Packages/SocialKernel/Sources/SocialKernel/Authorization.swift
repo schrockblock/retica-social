@@ -10,6 +10,7 @@ public enum Authorization {
     ///
     /// - `publicLog`: anyone, including an unidentified (`nil`) reader.
     /// - `circle`: an identified reader listed in the newest roster I hold for it (owner included).
+    ///   An `open` circle (a public group): anyone, including `nil`.
     ///   An unknown or dissolved circle is readable by no one.
     /// - `direct`: one of its two parties.
     public static func mayRead(_ scope: Scope, reader: IdentityHash?, book: CircleBook) -> Bool {
@@ -17,7 +18,9 @@ public enum Authorization {
         case .publicLog:
             return true
         case let .circle(id):
-            guard let reader, let circle = book.circles[id], !circle.dissolved else { return false }
+            guard let circle = book.circles[id], !circle.dissolved else { return false }
+            if circle.kind == .open { return true }
+            guard let reader else { return false }
             return circle.members.contains(reader)
         case .direct:
             guard let reader, let parties = scope.parties else { return false }
@@ -43,8 +46,11 @@ public enum Authorization {
 
     /// Whether `record`'s author may write to its scope. The envelope was verified when it was made.
     ///
-    /// - `publicLog(a)`: only `a`.
-    /// - `direct(a, b)`: `a` or `b`.
+    /// - `publicLog(a)`: only `a`. A `groupCard` only with a valid `GroupPointer` body.
+    /// - `direct(a, b)`: `a` or `b`. An `invite` only with a valid `GroupPointer` body.
+    /// - `groupCard` anywhere but a public log, `invite` anywhere but a direct scope, and `join`
+    ///   or `ban` anywhere but an `open` circle: refused.
+    /// - `circle` of kind `open`: see `mayWriteOpen`.
     /// - `circle`, kind `roster`: only a body that decodes as `RosterBody`, names this circle, and
     ///   whose id belongs to its author (`RosterBody.idBelongs(to:)`), so a forged roster is not
     ///   stored even for a circle I have not seen yet. For a known circle the author must also be
@@ -58,13 +64,28 @@ public enum Authorization {
     /// - `circle` of kind `group`, any other kind: any current member.
     ///   Unknown or dissolved circle: refused (the caller may hold the record until a roster arrives).
     public static func mayWrite(_ record: RecordEnvelope, book: CircleBook) -> Bool {
+        if circleOnlyKinds.contains(record.kind) {
+            guard case .circle = record.scope else { return false }
+        }
         switch record.scope {
         case let .publicLog(owner):
-            return record.author == owner
+            guard record.author == owner else { return false }
+            switch record.kind {
+            case .groupCard: return hasValidPointer(record)
+            case .invite: return false
+            default: return true
+            }
         case .direct:
-            guard let parties = record.scope.parties else { return false }
-            return record.author == parties.low || record.author == parties.high
+            guard let parties = record.scope.parties,
+                  record.author == parties.low || record.author == parties.high
+            else { return false }
+            switch record.kind {
+            case .invite: return hasValidPointer(record)
+            case .groupCard: return false
+            default: return true
+            }
         case let .circle(id):
+            if record.kind == .groupCard || record.kind == .invite { return false }
             if record.kind == .roster {
                 guard let roster = record.decode(RosterBody.self),
                       roster.body.circle == id,
@@ -75,6 +96,8 @@ public enum Authorization {
             }
             guard let circle = book.circles[id] else { return false }
             guard !circle.dissolved else { return false }
+            if circle.kind == .open { return mayWriteOpen(record, circle: circle, book: book) }
+            if circleOnlyKinds.contains(record.kind) { return false }
             if record.kind == .leave { return circle.members.contains(record.author) }
             switch circle.kind {
             case .friends, .personal:
@@ -82,7 +105,38 @@ public enum Authorization {
                 return circle.members.contains(record.author) && memberAnswerKinds.contains(record.kind)
             case .group:
                 return circle.members.contains(record.author)
+            case .open:
+                return false   // handled above
             }
         }
+    }
+
+    /// Kinds that only mean something in an `open` circle.
+    static let circleOnlyKinds: Set<RecordKind> = [.join, .ban]
+
+    /// `mayWrite` in a known, undissolved `open` circle (`roster` is checked before this):
+    /// - `join`: the body names this circle and the author is not banned;
+    /// - `leave`: the author is a participant;
+    /// - `ban`: the author is a moderator (`Circle.members`), the body names this circle, and its
+    ///   target is not the owner;
+    /// - any other kind: the author is a participant.
+    private static func mayWriteOpen(_ record: RecordEnvelope, circle: Circle, book: CircleBook) -> Bool {
+        switch record.kind {
+        case .join:
+            guard let body = record.decode(JoinBody.self)?.body, body.circle == circle.id else { return false }
+            return !book.isBanned(record.author, in: circle.id)
+        case .ban:
+            guard circle.members.contains(record.author),
+                  let body = record.decode(BanBody.self)?.body, body.circle == circle.id
+            else { return false }
+            return body.member != circle.owner
+        default:
+            return book.isParticipant(record.author, in: circle.id)
+        }
+    }
+
+    /// Whether a `groupCard` or `invite` record's body decodes as a valid `GroupPointer`.
+    private static func hasValidPointer(_ record: RecordEnvelope) -> Bool {
+        record.decode(GroupPointer.self)?.body.isValid ?? false
     }
 }

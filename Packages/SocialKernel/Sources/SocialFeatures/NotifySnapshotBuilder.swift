@@ -35,11 +35,15 @@ public enum NotifySnapshotBuilder {
         var members: Set<IdentityHash> = []
         var coMembers: Set<IdentityHash> = []
         for circle in book.circles.values where !circle.dissolved && !hidden.contains(circle.id) {
-            guard let kind = NotifySnapshot.CircleKind(rawValue: circle.kind.rawValue) else { continue }
+            // Task 7 replaces this: a public (`open`) circle is listed as a group of its
+            // participants until NotifySnapshot learns the `open` kind and "large".
+            let kernelKind = circle.kind == .open ? CircleKind.group : circle.kind
+            guard let kind = NotifySnapshot.CircleKind(rawValue: kernelKind.rawValue) else { continue }
+            let participants = book.participants(of: circle.id)
             circles[circle.id.hex] = NotifySnapshot.CircleInfo(
-                name: circle.name, kind: kind, members: circle.members.sorted().map(\.bytes))
-            members.formUnion(circle.members)
-            if circle.members.contains(me) { coMembers.formUnion(circle.members) }
+                name: circle.name, kind: kind, members: participants.sorted().map(\.bytes))
+            members.formUnion(participants)
+            if participants.contains(me) { coMembers.formUnion(participants) }
         }
 
         var names: [String: String] = [:]

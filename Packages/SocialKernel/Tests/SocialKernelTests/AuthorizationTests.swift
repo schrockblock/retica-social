@@ -233,3 +233,175 @@ let writeTable: [WriteRow] = [
         #expect(!Authorization.mayWrite(try world.envelope(by: world.owner, scope: .circle(world.group)), book: world.book))
     }
 }
+
+/// Public groups: `open` circles, `join`, `ban`, `groupCard` and `invite`. Each rule's accepting
+/// case sits beside its refusing one.
+@Suite struct OpenAuthorizationTests {
+    let g = OpenGroup()
+    let stranger = Signer.ephemeral()
+    let banned = Signer.ephemeral()
+    var book: CircleBook
+
+    /// alice and bob joined; `banned` joined and was banned by the moderator.
+    init() throws {
+        book = try g.book()
+        book.applyMembership(try g.join(g.alice, at: 10))
+        book.applyMembership(try g.join(g.bob, at: 10))
+        book.applyMembership(try g.join(banned, at: 10))
+        book.applyMembership(try g.ban(banned.identity, by: g.moderator, at: 11))
+    }
+
+    private func post(_ signer: Signer, kind: RecordKind = .post) throws -> RecordEnvelope {
+        try #require(RecordEnvelope(try signer.sign(["text": "hi"], kind: kind, scope: .circle(g.id), issuedAt: 20)))
+    }
+
+    private func pointer(name: String = "Hill Street Walkers", owner: IdentityHash? = nil) -> GroupPointer {
+        GroupPointer(circle: g.id, owner: owner ?? g.owner.identity, nonce: g.nonce, name: name)
+    }
+
+    private func pointerRecord(_ kind: RecordKind, by signer: Signer, scope: Scope,
+                               pointer: GroupPointer) throws -> RecordEnvelope {
+        try #require(RecordEnvelope(try signer.sign(pointer, kind: kind, scope: scope, issuedAt: 20)))
+    }
+
+    // MARK: Reading
+
+    @Test func anyoneReadsAnOpenCircle() {
+        #expect(Authorization.mayRead(.circle(g.id), reader: g.alice.identity, book: book))
+        #expect(Authorization.mayRead(.circle(g.id), reader: stranger.identity, book: book))
+        #expect(Authorization.mayRead(.circle(g.id), reader: banned.identity, book: book))
+        #expect(Authorization.mayRead(.circle(g.id), reader: nil, book: book))
+    }
+
+    @Test func aDissolvedOrUnknownOpenCircleIsReadByNoOne() throws {
+        var book = book
+        book.apply(try g.charter([], revision: 2))
+        #expect(!Authorization.mayRead(.circle(g.id), reader: g.alice.identity, book: book))
+        #expect(!Authorization.mayRead(.circle(g.id), reader: nil, book: CircleBook()))
+    }
+
+    @Test func aStrangerStillCannotReadAPrivateGroup() throws {
+        let world = try World()
+        #expect(!Authorization.mayRead(.circle(world.group), reader: stranger.identity, book: world.book))
+        #expect(!Authorization.mayRead(.circle(world.group), reader: nil, book: world.book))
+        #expect(Authorization.mayRead(.circle(world.group), reader: world.member.identity, book: world.book))
+    }
+
+    // MARK: Writing in an open circle
+
+    @Test func onlyTheOwnerWritesTheCharter() throws {
+        let owners = try #require(RecordEnvelope(try g.charter([g.owner, g.moderator, g.alice], revision: 2)))
+        #expect(Authorization.mayWrite(owners, book: book))
+        let forged = try #require(RecordEnvelope(try g.moderator.sign(
+            RosterBody(circle: g.id, kind: .open, name: "x", members: [g.moderator.identity], revision: 9, nonce: g.nonce),
+            kind: .roster, scope: .circle(g.id), issuedAt: 20)))
+        #expect(!Authorization.mayWrite(forged, book: book))
+    }
+
+    @Test func aJoinNamingThisCircleIsAccepted() throws {
+        #expect(Authorization.mayWrite(try g.join(stranger, at: 20), book: book))
+        #expect(!Authorization.mayWrite(try g.join(stranger, at: 20, circle: CircleID.random()), book: book))
+    }
+
+    @Test func aBannedPersonsJoinIsRefused() throws {
+        #expect(!Authorization.mayWrite(try g.join(banned, at: 20), book: book))
+        #expect(Authorization.mayWrite(try g.join(g.alice, at: 20), book: book))
+    }
+
+    @Test func aParticipantMayLeave() throws {
+        #expect(Authorization.mayWrite(try g.leave(g.alice, at: 20), book: book))
+        #expect(!Authorization.mayWrite(try g.leave(stranger, at: 20), book: book))
+    }
+
+    @Test func aModeratorMayBan() throws {
+        #expect(Authorization.mayWrite(try g.ban(g.alice.identity, by: g.moderator, at: 20), book: book))
+        #expect(Authorization.mayWrite(try g.ban(g.alice.identity, by: g.owner, at: 20), book: book))
+        #expect(!Authorization.mayWrite(try g.ban(g.alice.identity, by: g.bob, at: 20), book: book))
+    }
+
+    @Test func nobodyMayBanTheOwner() throws {
+        #expect(!Authorization.mayWrite(try g.ban(g.owner.identity, by: g.moderator, at: 20), book: book))
+        #expect(Authorization.mayWrite(try g.ban(g.moderator.identity, by: g.owner, at: 20), book: book))
+    }
+
+    @Test func aParticipantWritesAnyOtherKind() throws {
+        #expect(Authorization.mayWrite(try post(g.alice), book: book))
+        #expect(Authorization.mayWrite(try post(g.bob, kind: .comment), book: book))
+        #expect(Authorization.mayWrite(try post(g.owner), book: book))
+        #expect(!Authorization.mayWrite(try post(stranger), book: book))
+        #expect(!Authorization.mayWrite(try post(banned), book: book))
+        // A moderator who has not joined is not a participant.
+        #expect(!Authorization.mayWrite(try post(g.moderator), book: book))
+    }
+
+    @Test func joinAndBanInAPrivateGroupAreRefused() throws {
+        let world = try World()
+        let join = try #require(RecordEnvelope(try world.nonMember.sign(
+            JoinBody(circle: world.group), kind: .join, scope: .circle(world.group), issuedAt: 20)))
+        let ban = try #require(RecordEnvelope(try world.owner.sign(
+            BanBody(circle: world.group, member: world.member.identity), kind: .ban, scope: .circle(world.group),
+            issuedAt: 20)))
+        #expect(!Authorization.mayWrite(join, book: world.book))
+        #expect(!Authorization.mayWrite(ban, book: world.book))
+        // The same records in the open circle are accepted.
+        #expect(Authorization.mayWrite(try g.join(world.nonMember, at: 20), book: book))
+        #expect(Authorization.mayWrite(try g.ban(g.alice.identity, by: g.owner, at: 20), book: book))
+    }
+
+    // MARK: Group cards and invitations
+
+    @Test func aGroupCardBelongsInMyPublicLog() throws {
+        let mine = Scope.publicLog(g.alice.identity)
+        #expect(Authorization.mayWrite(try pointerRecord(.groupCard, by: g.alice, scope: mine, pointer: pointer()), book: book))
+        #expect(!Authorization.mayWrite(try pointerRecord(.groupCard, by: g.alice, scope: .direct(g.alice.identity, g.bob.identity),
+                                                          pointer: pointer()), book: book))
+        #expect(!Authorization.mayWrite(try pointerRecord(.groupCard, by: g.alice, scope: .circle(g.id), pointer: pointer()),
+                                        book: book))
+        #expect(!Authorization.mayWrite(try pointerRecord(.groupCard, by: g.bob, scope: mine, pointer: pointer()), book: book))
+    }
+
+    @Test func anInviteBelongsInADirectScope() throws {
+        let direct = Scope.direct(g.alice.identity, stranger.identity)
+        #expect(Authorization.mayWrite(try pointerRecord(.invite, by: g.alice, scope: direct, pointer: pointer()), book: book))
+        #expect(!Authorization.mayWrite(try pointerRecord(.invite, by: g.alice, scope: .publicLog(g.alice.identity),
+                                                          pointer: pointer()), book: book))
+        #expect(!Authorization.mayWrite(try pointerRecord(.invite, by: g.alice, scope: .circle(g.id), pointer: pointer()),
+                                        book: book))
+    }
+
+    @Test func aPointerWhoseIdDoesNotMatchIsRefused() throws {
+        let wrongOwner = pointer(owner: g.alice.identity)
+        #expect(!wrongOwner.isValid)
+        #expect(!Authorization.mayWrite(try pointerRecord(.groupCard, by: g.alice, scope: .publicLog(g.alice.identity),
+                                                          pointer: wrongOwner), book: book))
+        #expect(!Authorization.mayWrite(try pointerRecord(.invite, by: g.alice, scope: .direct(g.alice.identity, g.bob.identity),
+                                                          pointer: wrongOwner), book: book))
+        #expect(pointer().isValid)
+    }
+
+    @Test func aPointerWithABlankNameIsRefused() throws {
+        let blank = pointer(name: " \n ")
+        #expect(!blank.isValid)
+        #expect(!Authorization.mayWrite(try pointerRecord(.groupCard, by: g.alice, scope: .publicLog(g.alice.identity),
+                                                          pointer: blank), book: book))
+    }
+
+    @Test func aCardWhoseBodyIsNotAPointerIsRefused() throws {
+        let junk = try #require(RecordEnvelope(try g.alice.sign(["text": "hi"], kind: .groupCard,
+                                                                scope: .publicLog(g.alice.identity), issuedAt: 20)))
+        #expect(!Authorization.mayWrite(junk, book: book))
+    }
+
+    @Test func joinAndBanOutsideACircleAreRefused() throws {
+        let join = try #require(RecordEnvelope(try g.alice.sign(JoinBody(circle: g.id), kind: .join,
+                                                                scope: .publicLog(g.alice.identity), issuedAt: 20)))
+        let ban = try #require(RecordEnvelope(try g.owner.sign(BanBody(circle: g.id, member: g.alice.identity), kind: .ban,
+                                                               scope: .direct(g.owner.identity, g.alice.identity), issuedAt: 20)))
+        #expect(!Authorization.mayWrite(join, book: book))
+        #expect(!Authorization.mayWrite(ban, book: book))
+        // An ordinary post in the same public log is still accepted.
+        let post = try #require(RecordEnvelope(try g.alice.sign(["text": "hi"], kind: .post,
+                                                                scope: .publicLog(g.alice.identity), issuedAt: 20)))
+        #expect(Authorization.mayWrite(post, book: book))
+    }
+}

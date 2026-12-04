@@ -8,6 +8,9 @@ public enum CircleKind: String, Codable, Sendable, CaseIterable {
     case group
     /// A hand-picked subset (later plan). Only the owner posts.
     case personal
+    /// A public group: anyone may read; members are whoever signed their own `join` and is not
+    /// banned. Its rosters (the charter) list the moderators, owner included, at most 64.
+    case open
 }
 
 /// A `roster` record's body: the circle's whole membership at one revision. Its scope is
@@ -41,5 +44,50 @@ public struct LeaveBody: Codable, Equatable, Sendable {
 
     public init(circle: CircleID) {
         self.circle = circle
+    }
+}
+
+/// A `join` record's body: its author joins the `open` circle `circle`. Scope `.circle(circle)`.
+public struct JoinBody: Codable, Equatable, Sendable {
+    public var circle: CircleID
+
+    public init(circle: CircleID) {
+        self.circle = circle
+    }
+}
+
+/// A `ban` record's body: a moderator of the `open` circle `circle` removes `member`, or with
+/// `lifted` restores them. Scope `.circle(circle)`. The newest counting ban per member decides.
+public struct BanBody: Codable, Equatable, Sendable {
+    public var circle: CircleID
+    public var member: IdentityHash
+    public var lifted: Bool
+
+    public init(circle: CircleID, member: IdentityHash, lifted: Bool = false) {
+        self.circle = circle
+        self.member = member
+        self.lifted = lifted
+    }
+}
+
+/// The body of both `groupCard` (my public log) and `invite` (a direct scope): enough to find and
+/// check a public group.
+public struct GroupPointer: Codable, Equatable, Hashable, Sendable {
+    public var circle: CircleID
+    public var owner: IdentityHash
+    public var nonce: CircleNonce
+    public var name: String
+
+    public init(circle: CircleID, owner: IdentityHash, nonce: CircleNonce, name: String) {
+        self.circle = circle
+        self.owner = owner
+        self.nonce = nonce
+        self.name = name
+    }
+
+    /// The id is the one `owner` and `nonce` derive, and the name is not blank.
+    public var isValid: Bool {
+        circle == CircleID.derived(owner: owner, nonce: nonce)
+            && !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 }

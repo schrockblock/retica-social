@@ -43,7 +43,7 @@ extension RosterBody {
         switch kind {
         case .friends:
             return nonce == nil && circle == FriendsCircle.id(of: author)
-        case .group, .personal:
+        case .group, .personal, .open:
             guard let nonce else { return false }
             return circle == CircleID.derived(owner: author, nonce: nonce)
         }
@@ -58,7 +58,8 @@ public struct Circle: Equatable, Sendable, Identifiable {
     /// (`RosterBody.idBelongs(to:)`). Never changes.
     public var owner: IdentityHash
     public var name: String
-    /// Owner included. Empty once dissolved.
+    /// Owner included. Empty once dissolved. For an `open` circle these are its moderators; its
+    /// participants are `CircleBook.participants(of:)`.
     public var members: Set<IdentityHash>
     public var revision: UInt64
     /// True once the owner publishes an empty roster. Final: later rosters are ignored.
@@ -94,9 +95,17 @@ public struct CircleBook: Equatable, Sendable {
     public static let maxMembers = 64
 
     public private(set) var circles: [CircleID: Circle]
+    /// The self-signed membership of every `open` circle in `circles`, by id. For an `open`
+    /// circle, `Circle.members` is its moderators (owner included).
+    public private(set) var open: [CircleID: OpenMembership]
 
     public init(circles: [CircleID: Circle] = [:]) {
         self.circles = circles
+        var open: [CircleID: OpenMembership] = [:]
+        for circle in circles.values where circle.kind == .open {
+            open[circle.id] = OpenMembership(circle: circle.id, owner: circle.owner, moderators: circle.members)
+        }
+        self.open = open
     }
 
     /// Applies `roster` if the rule allows it. Returns true if it changed anything.
@@ -123,13 +132,56 @@ public struct CircleBook: Equatable, Sendable {
         circles[body.circle] = Circle(
             id: body.circle, kind: body.kind, owner: owner, name: body.name,
             members: members, revision: body.revision, dissolved: dissolves, nonce: body.nonce)
+        if body.kind == .open {
+            // A new charter can promote or demote moderators: remembered bans are re-evaluated.
+            var membership = open[body.circle] ?? OpenMembership(circle: body.circle, owner: owner)
+            membership.setModerators(members)
+            open[body.circle] = membership
+        }
         return true
     }
 
-    /// Circles (not dissolved) that list `identity`, by id.
+    /// Applies a `join`, `leave` or `ban` record to its `open` circle's membership. Records for
+    /// circles that are unknown, dissolved or not `open` are ignored. Returns true if the circle's
+    /// participants or bans changed.
+    @discardableResult
+    public mutating func applyMembership(_ record: RecordEnvelope) -> Bool {
+        guard [.join, .leave, .ban].contains(record.kind), case let .circle(id) = record.scope,
+              let circle = circles[id], circle.kind == .open, !circle.dissolved,
+              var membership = open[id]
+        else { return false }
+        let changed = membership.apply(record, moderators: circle.members)
+        open[id] = membership
+        return changed
+    }
+
+    /// Who takes part in circle `id`: `Circle.members` for `friends`, `group` and `personal`; for
+    /// `open`, everyone joined and not banned, plus the owner. Empty when unknown or dissolved.
+    public func participants(of id: CircleID) -> Set<IdentityHash> {
+        guard let circle = circles[id], !circle.dissolved else { return [] }
+        guard circle.kind == .open else { return circle.members }
+        var participants = open[id]?.participants ?? []
+        participants.insert(circle.owner)
+        return participants
+    }
+
+    /// Whether `person`'s ban stands in the `open` circle `id`. False for any other circle.
+    public func isBanned(_ person: IdentityHash, in id: CircleID) -> Bool {
+        guard circles[id]?.kind == .open else { return false }
+        return open[id]?.banned.contains(person) ?? false
+    }
+
+    /// Whether `person` takes part in circle `id` (`participants(of:)` without building the set).
+    public func isParticipant(_ person: IdentityHash, in id: CircleID) -> Bool {
+        guard let circle = circles[id], !circle.dissolved else { return false }
+        guard circle.kind == .open else { return circle.members.contains(person) }
+        return person == circle.owner || (open[id]?.participants.contains(person) ?? false)
+    }
+
+    /// Circles (not dissolved) that `identity` takes part in (`participants(of:)`), by id.
     public func circles(containing identity: IdentityHash) -> [Circle] {
         circles.values
-            .filter { !$0.dissolved && $0.members.contains(identity) }
+            .filter { isParticipant(identity, in: $0.id) }
             .sorted { $0.id < $1.id }
     }
 
@@ -143,9 +195,19 @@ public struct CircleBook: Equatable, Sendable {
     /// The book folded from `rosters` in `issuedAt` order (ties by id), so a rebuild does not
     /// depend on the order a store returns them in.
     public static func rebuild(from rosters: [SignedRecord<RosterBody>]) -> CircleBook {
+        rebuild(from: rosters, membership: [])
+    }
+
+    /// The book folded from `rosters` (as `rebuild(from:)`), then the `join`, `leave` and `ban`
+    /// records in `membership`. The same records in any order give the same book.
+    public static func rebuild(from rosters: [SignedRecord<RosterBody>],
+                               membership: [RecordEnvelope]) -> CircleBook {
         var book = CircleBook()
         for roster in rosters.sorted(by: { ($0.issuedAt, $0.id) < ($1.issuedAt, $1.id) }) {
             book.apply(roster)
+        }
+        for record in membership {
+            book.applyMembership(record)
         }
         return book
     }
