@@ -35,7 +35,7 @@ public struct GroupDetailFeature {
         /// them under "Removed people".
         public var banned: Set<IdentityHash>
         /// False while a public group's member list is still being fetched in pages: the count
-        /// says "known". Nothing sets it yet (the member paging store is the sync lane's).
+        /// says "known". Set by `AppFeature` from `SyncFeature.State.pagingUnfinished`.
         public var memberPagingDone = true
         /// My contact, for "Share code" (the code names me as the member to fetch from).
         public var myContact: ContactID?

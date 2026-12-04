@@ -24,6 +24,12 @@ import SocialPush
 /// and the SwiftUI views. Each phone has a real durable outbox and block list, kept across
 /// `relaunch()`; by default the fabric queues for offline phones both ways, and
 /// `offlinePackets = .lostUnlessResent` models the live client's short in-memory path wait.
+///
+/// Public groups (`PublicGroupScenarios`): every phone reads the world's `limits` (`\.spreadLimits`)
+/// and has a real in-memory `MemberPagingStore` kept across `relaunch`; the shared `TestClock` drives
+/// the reconcile timer (`advance(minutes:)`). A phone relaunched while asleep stays asleep, and the
+/// hub keeps what it held for it (`InMemoryFabric.register`). Not modelled: real hub timing, radio
+/// loss, and more than a dozen phones.
 @MainActor
 final class AppWorld {
     let fabric = InMemoryFabric()
@@ -31,6 +37,12 @@ final class AppWorld {
     /// The wall clock every phone reads; it moves 500 ms with each settle step.
     let wallClock = LockIsolated(Date(timeIntervalSince1970: 1_800_000_000))
     private(set) var phones: [AppPhone] = []
+    /// The spread limits every phone reads (`\.spreadLimits`); the public-group scenarios shrink them.
+    let limits: SpreadLimits
+
+    init(limits: SpreadLimits = .standard) {
+        self.limits = limits
+    }
 
     /// A phone that has been through onboarding with `name`.
     func phone(_ name: String) async -> AppPhone {
@@ -64,11 +76,19 @@ final class AppWorld {
         for _ in 0..<(seconds * 2) { await step() }
     }
 
-    private func step() async {
+    /// Lets `minutes` of virtual time pass in 5-second steps (the reconcile timer fires on the
+    /// shared clock), then settles.
+    func advance(minutes: Int) async {
+        for _ in 0..<(minutes * 12) { await step(by: 5) }
+        await settle()
+    }
+
+    private func step(by seconds: Int = 0) async {
         for _ in 0..<5 { await Task.yield() }
         try? await Task.sleep(for: .milliseconds(2))
-        wallClock.withValue { $0 = $0.addingTimeInterval(0.5) }
-        await clock.advance(by: .milliseconds(500))
+        let interval: Duration = seconds > 0 ? .seconds(seconds) : .milliseconds(500)
+        wallClock.withValue { $0 = $0.addingTimeInterval(seconds > 0 ? TimeInterval(seconds) : 0.5) }
+        await clock.advance(by: interval)
         for _ in 0..<5 { await Task.yield() }
         try? await Task.sleep(for: .milliseconds(2))
     }
@@ -83,6 +103,11 @@ final class AppWorld {
             out.append(phone.store.withState { $0.feed.items.count + $0.friends.friendshipRecords.all.count })
             out.append(phone.store.withState {
                 $0.groups.groups.count + $0.groups.pending.count + $0.groups.book.circles.count + $0.groups.records.count
+            })
+            out.append(phone.store.withState {
+                $0.groups.joining.count + $0.groups.invitations.count + $0.sync.paging.count + $0.sync.membersAsked.count
+                    + $0.groups.book.open.values.reduce(0) { $0 + $1.participants.count + $1.banned.count }
+                    + $0.sync.book.open.values.reduce(0) { $0 + $1.participants.count + $1.banned.count }
             })
         }
         return out
@@ -101,6 +126,17 @@ final class AppWorld {
         let outbox = try! OutboxStore.inMemory()
         outboxes[id] = outbox
         return outbox
+    }
+
+    /// Each phone's member paging store (a real in-memory SQLite `MemberPagingStore`), kept across
+    /// `relaunch` like its record store.
+    private var pagingStores: [IdentityHash: MemberPagingStore] = [:]
+
+    func pagingStore(of id: IdentityHash) -> MemberPagingStore {
+        if let store = pagingStores[id] { return store }
+        let store = try! MemberPagingStore.inMemory()
+        pagingStores[id] = store
+        return store
     }
 
     /// Moves the wall clock alone (no timers fire): days passing between scenes.
@@ -158,6 +194,8 @@ final class AppPhone {
                                   world: AppWorld) -> StoreOf<AppFeature> {
         let mesh = world.fabric.register(signer.identity)
         let outboxStore = world.outbox(of: signer.identity)
+        let pagingStore = world.pagingStore(of: signer.identity)
+        let limits = world.limits
         let wallClock = world.wallClock
         // As `AppRuntime`: one blocked set per launch, read by the mesh decorator, filled by the app
         // from the block store (a fresh one on relaunch, so a kept block must be reloaded).
@@ -171,6 +209,8 @@ final class AppPhone {
             $0.blockedPeople = blockedPeople
             $0.recordStore = recordStore
             $0.outboxStore = outboxStore
+            $0.memberPagingStore = pagingStore
+            $0.spreadLimits = limits
             $0.continuousClock = clock
             $0.date = DateGenerator { wallClock.value }
             $0.groupAcceptances = acceptances
@@ -432,5 +472,138 @@ final class AppPhone {
 
     func stores(_ id: RecordID) async -> Bool {
         ((try? await recordStore.record(id)) ?? nil) != nil
+    }
+}
+
+// MARK: - Public groups (`PublicGroupScenarios`, `docs/testing/public-group-scenarios.md`)
+
+extension AppPhone {
+    /// Groups tab > New group: a name, "Public group" on, Create. Returns the new group's id.
+    @discardableResult
+    func createPublicGroup(_ name: String) -> CircleID {
+        store.send(.groups(.newGroupTapped))
+        store.send(.groups(.newGroup(.presented(.binding(.set(\.name, name))))))
+        store.send(.groups(.newGroup(.presented(.binding(.set(\.isPublic, true))))))
+        store.send(.groups(.newGroup(.presented(.createTapped))))
+        guard let id = store.withState({
+            $0.groups.book.circles.values.first { $0.name == name && $0.owner == me && $0.kind == .open }?.id
+        }) else {
+            Issue.record("public group \(name) was not created")
+            return CircleID(unchecked: Data(count: CircleID.length))
+        }
+        return id
+    }
+
+    /// The names of the groups on `person`'s profile (presented over the tabs, as a tap on their
+    /// name does: `openProfile(_:)`), once opening it has fetched their public log.
+    func profileGroups(of person: AppPhone) async -> [String] {
+        openProfile(person)
+        await world.settle()
+        return presentedProfile?.groupCards.map(\.name) ?? []
+    }
+
+    /// The button on group `group`'s card in the presented profile ("Join", "Joined", "Joining…").
+    func cardButton(_ group: CircleID) -> String? {
+        guard let profile = presentedProfile, let pointer = profile.groupCards.first(where: { $0.circle == group })
+        else { return nil }
+        return profile.cardStatus(pointer).title
+    }
+
+    /// Join on group `group`'s card in the presented profile.
+    func tapJoinInPresentedProfile(_ group: CircleID) {
+        guard let pointer = presentedProfile?.groupCards.first(where: { $0.circle == group }) else {
+            Issue.record("\(name) sees no card for that group on the presented profile")
+            return
+        }
+        store.send(.profile(.presented(.joinGroupTapped(pointer))))
+    }
+
+    /// Open `person`'s profile, wait for their cards, tap Join on `group`'s.
+    func joinFromProfile(of person: AppPhone, group: CircleID) async {
+        openProfile(person)
+        await world.settle()
+        tapJoinInPresentedProfile(group)
+    }
+
+    /// The group page > Members > Invite friends, these picked.
+    func invite(_ people: [AppPhone], to group: CircleID) { inMemberList(of: group, .inviteTapped(Set(people.map(\.me)))) }
+
+    /// The Groups tab's invitation lines ("<Sender> invited you to <Name>").
+    var invitationLines: [String] {
+        store.withState { state in state.groups.invitations.map { state.groups.invitationLine(for: $0) } }
+    }
+
+    /// Join on the invitation to `group` in the Groups tab.
+    func joinInvitation(_ group: CircleID) {
+        guard let invitation = store.withState({ $0.groups.invitations[id: group] }) else {
+            Issue.record("\(name) has no invitation to that group")
+            return
+        }
+        store.send(.groups(.joinTapped(invitation.pointer, via: invitation.from)))
+    }
+
+    /// Decline on the invitation to `group`.
+    func declineInvitation(_ group: CircleID) { store.send(.groups(.declineInvitationTapped(group))) }
+
+    /// The "Share code" on group `group`'s page: the code's text (nil for a private group).
+    func shareCode(_ group: CircleID) -> String? {
+        openGroup(group)
+        return store.withState { $0.groups.detail?.shareLink?.uri }
+    }
+
+    /// Friends tab > Scan, then `other`'s Share code for `group`.
+    func scanGroupCode(of other: AppPhone, group: CircleID) {
+        guard let uri = other.shareCode(group) else {
+            Issue.record("\(other.name) has no share code for that group")
+            return
+        }
+        store.send(.friends(.scanTapped))
+        store.send(.friends(.codeScanned(uri)))
+    }
+
+    /// Members > a row > "Remove from group".
+    func ban(_ person: AppPhone, in group: CircleID) { inMemberList(of: group, .banTapped(person.me)) }
+    /// Members > Removed people > Restore.
+    func restore(_ person: AppPhone, in group: CircleID) { inMemberList(of: group, .restoreTapped(person.me)) }
+    /// Members > a row > "Make moderator" (or "Remove as moderator").
+    func makeModerator(_ person: AppPhone, in group: CircleID, _ isModerator: Bool = true) {
+        inMemberList(of: group, .setModerator(person.me, isModerator))
+    }
+
+    /// The names in the Groups tab's "Joining…" rows.
+    var joiningNames: [String] { store.withState { $0.groups.joiningList.map(\.pointer.name) } }
+
+    /// The group page's header count ("3 members", "3 members known").
+    func memberCountText(_ group: CircleID) -> String? {
+        openGroup(group)
+        return store.withState { $0.groups.detail?.memberCountText }
+    }
+
+    /// Who the group page's member list shows as taking part (moderators and members).
+    func pageParticipants(_ group: CircleID) -> Set<IdentityHash>? {
+        openGroup(group)
+        return store.withState { $0.groups.detail?.participants }
+    }
+
+    /// Who the group page's member list shows under "Removed people".
+    func pageRemoved(_ group: CircleID) -> Set<IdentityHash>? {
+        openGroup(group)
+        return store.withState { $0.groups.detail?.banned }
+    }
+
+    /// Who the sync layer sends to and accepts from in `group` (its own fold of membership).
+    func syncParticipants(_ group: CircleID) -> Set<IdentityHash> {
+        store.withState { $0.sync.book.participants(of: group) }
+    }
+
+    /// The phone sleeps: off the air, packets for it held by the hub until it wakes.
+    func sleep() { goOffline() }
+    /// The phone wakes: back on the air, the hub hands over what it held.
+    func wake() { comeOnline() }
+
+    /// My newest stored record of `kind` in `scope`, if any.
+    func newestRecord(_ kind: RecordKind, in scope: SocialKernel.Scope) async -> RecordEnvelope? {
+        let records = (try? await recordStore.records(scope)) ?? []
+        return records.filter { $0.kind == kind && $0.author == me }.max { ($0.issuedAt, $0.id) < ($1.issuedAt, $1.id) }
     }
 }

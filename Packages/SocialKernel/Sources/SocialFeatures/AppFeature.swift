@@ -171,8 +171,17 @@ public struct AppFeature {
     @Dependency(\.notifySnapshotWriter) var notifySnapshotWriter
     @Dependency(\.blockStore) var blockStore
     @Dependency(\.blockedPeople) var blockedPeople
+    @Dependency(\.spreadLimits) var spreadLimits
 
     public init() {}
+
+    /// The open group page says "N members known" while that public group's member list is still
+    /// being paged (`SyncFeature.State.pagingUnfinished`).
+    static func showPagingOnGroupPage(_ state: inout State) {
+        guard let id = state.groups.detail?.circle.id else { return }
+        let done = !state.sync.pagingUnfinished.contains(id)
+        if state.groups.detail?.memberPagingDone != done { state.groups.detail?.memberPagingDone = done }
+    }
 
     public var body: some ReducerOf<Self> {
         ComposableArchitecture.Scope(state: \.sync, action: \.sync) { SyncFeature() }
@@ -184,6 +193,7 @@ public struct AppFeature {
         ComposableArchitecture.Scope(state: \.blocked, action: \.blocked) { BlockedFeature() }
         Reduce { state, action in
             let effect = reduceRoot(&state, action)
+            Self.showPagingOnGroupPage(&state)
             guard Self.mayChangeSnapshot(action) else { return effect }
             return .merge(effect, writeSnapshot(&state))
         }
@@ -291,6 +301,14 @@ public struct AppFeature {
         case let .sync(.mesh(.peerReachable(peer))):
             // A join waiting on this person pulls again.
             return run(GroupsFeature(), &state.groups, .peerReachable(peer), Action.groups)
+
+        case let .sync(.delegate(.membershipChanged(id))):
+            // A public group I am in grew past the large limit while the app runs: start the
+            // reconcile timer (launch and reconnecting start it only for groups large by then).
+            guard !state.sync.reconcileTimerRunning, state.sync.book.isParticipant(state.me, in: id),
+                  SyncFeature.isLargeOpen(.circle(id), book: state.sync.book, limits: spreadLimits)
+            else { return .none }
+            return run(SyncFeature(), &state.sync, .reconcile, Action.sync)
 
         case let .sync(.delegate(.stored(records))):
             let receivedAt = UInt64(max(0, now.timeIntervalSince1970 * 1000))

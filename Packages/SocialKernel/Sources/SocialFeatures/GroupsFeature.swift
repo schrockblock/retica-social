@@ -605,8 +605,12 @@ public struct GroupsFeature {
     private func publishRoster(_ state: inout State, circle: Circle, name: String,
                                members: Set<IdentityHash>) -> Effect<Action> {
         let before = state.groups
+        let bansBefore = state.bans
         let publish = signAndFold(&state, circle: circle, name: name, members: members)
-        return publish.concatenate(with: refresh(&state, before: before))
+        // A public group's new moderator list can revive or void bans: the feed must hear of it.
+        let bans = state.bans
+        let bansChanged: Effect<Action> = bans == bansBefore ? .none : .send(.delegate(.bansChanged(bans)))
+        return .concatenate(publish, bansChanged, refresh(&state, before: before))
     }
 
     /// Signs the next roster of `circle` (revision + 1) and folds it in; the effect publishes it.
@@ -897,10 +901,8 @@ public struct GroupsFeature {
                 effects.append(retractMyCards(&state, id))
             }
         }
-        if let open = state.detail?.circle.id {
-            let forOpen = records.filter { $0.envelope.scope == .circle(open) }
-            if !forOpen.isEmpty { effects.append(.send(.detail(.presented(.recordsStored(forOpen))))) }
-        }
+        // The open page's records are handed down at the end, once `refresh` has said whether the
+        // page is still open (being banned closes it).
         // As owner, answer each group's leaves with one roster without the leavers (revision + 1).
         // A leaver re-added by a roster issued after their leave (later in this same batch, as a
         // launch replays everything) stays.
@@ -913,6 +915,10 @@ public struct GroupsFeature {
             effects.append(signAndFold(&state, circle: circle, name: circle.name, members: remaining))
         }
         effects.append(refresh(&state, before: before))
+        if let open = state.detail?.circle.id {
+            let forOpen = records.filter { $0.envelope.scope == .circle(open) }
+            if !forOpen.isEmpty { effects.append(.send(.detail(.presented(.recordsStored(forOpen))))) }
+        }
         return .concatenate(effects)
     }
 

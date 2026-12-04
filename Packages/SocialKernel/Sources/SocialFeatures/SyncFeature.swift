@@ -29,6 +29,19 @@ public enum Recipients {
             if record.kind == .roster, let roster = record.decode(RosterBody.self) {
                 out.formUnion(roster.body.members)
             }
+            var interested = interested
+            if book.circles[id]?.kind == .open, record.kind == .roster || record.kind == .ban {
+                // A charter or ban can let someone back in (a lifted ban; a demoted moderator's bans
+                // stop counting): they are not participants in `book`, but must hear of it. In a
+                // large circle they are seeded first. A ban also reaches the person it names.
+                var after = book
+                if let roster = record.decode(RosterBody.self) { after.apply(roster) } else { after.applyMembership(record) }
+                var back = after.participants(of: id).subtracting(out)
+                if record.kind == .ban, let target = record.decode(BanBody.self)?.body.member { back.insert(target) }
+                back.remove(me)
+                out.formUnion(back)
+                interested = back.sorted() + interested.filter { !back.contains($0) }
+            }
             if book.circles[id]?.kind == .open, Spread.isLarge(out.count, limits: limits) {
                 return Spread.seeds(record: record.id, kind: record.kind, participants: out,
                                     interested: interested, me: me, limits: limits)
@@ -100,6 +113,9 @@ public struct SyncFeature {
         public var membersAsked: Set<ForwardKey> = []
         /// Open circles whose member list is being paged right now.
         public var paging: Set<CircleID> = []
+        /// Open circles whose member list paging started and has not reached the end (it resumes at
+        /// the next launch): the group page counts their members as "known".
+        public var pagingUnfinished: Set<CircleID> = []
         /// Whether the reconcile timer runs (from the first reconcile that finds a large circle).
         public var reconcileTimerRunning = false
 
@@ -187,8 +203,8 @@ public struct SyncFeature {
         /// Page through an open circle's member list from `from` (nil: a reachable participant),
         /// resuming at the saved cursor (`MemberPagingStore`).
         case pageMembers(CircleID, from: IdentityHash?)
-        /// Paging `circle` stopped: done, or its server became unreachable.
-        case pagingStopped(CircleID)
+        /// Paging `circle` stopped: `done` (read to the end), or its server became unreachable.
+        case pagingStopped(CircleID, done: Bool)
 
         @CasePathable
         public enum Delegate: Equatable, Sendable {
@@ -507,13 +523,14 @@ public struct SyncFeature {
 
             case let .pageMembers(id, server):
                 guard state.book.circles[id]?.kind == .open, state.paging.insert(id).inserted else { return .none }
+                state.pagingUnfinished.insert(id)
                 let candidates = server.map { [$0] } ?? Self.servers(of: .circle(id), state: state)
                 let book = state.book
                 let receivedAt = Self.millis(now)
                 return .run { [mesh, paging, recordStore] send in
                     let saved = try? await paging.cursor(id)
                     if saved?.done == true {
-                        await send(.pagingStopped(id))
+                        await send(.pagingStopped(id, done: true))
                         return
                     }
                     if saved == nil { try? await paging.save(id, nil, false) }
@@ -527,6 +544,7 @@ public struct SyncFeature {
                         }
                     }
                     var after = saved?.after
+                    var finished = false
                     while let from = source {
                         let request = SyncRequest(scope: .circle(id), have: [], since: 0,
                                                   membersAfter: after, membersPage: true)
@@ -548,13 +566,17 @@ public struct SyncFeature {
                         if let next = reply.nextMember { after = next }
                         // Saved after each page, so a relaunch resumes here.
                         try? await paging.save(id, after, done)
-                        if done { break }
+                        if done {
+                            finished = true
+                            break
+                        }
                     }
-                    await send(.pagingStopped(id))
+                    await send(.pagingStopped(id, done: finished))
                 }
 
-            case let .pagingStopped(id):
+            case let .pagingStopped(id, done):
                 state.paging.remove(id)
+                if done { state.pagingUnfinished.remove(id) }
                 return .none
 
             case let .friendsChanged(friends):
@@ -711,6 +733,20 @@ public struct SyncFeature {
     private func fileHeld(_ state: inout State, circles: Set<CircleID>) -> [RecordEnvelope] {
         guard !circles.isEmpty, !state.held.isEmpty else { return [] }
         var filed: [RecordEnvelope] = []
+        // Held `join`, `leave` and `ban` records first, applied to the book as they are filed (in
+        // issue order): one that waited for its circle's roster (or for the launch's load) must
+        // count here as it does wherever else it is stored, and may admit its author's held posts.
+        let membership = state.held
+            .filter { record in
+                guard Self.membershipKinds.contains(record.kind), case let .circle(id) = record.scope else { return false }
+                return circles.contains(id) && state.book.circles[id] != nil
+            }
+            .sorted { ($0.issuedAt, $0.id) < ($1.issuedAt, $1.id) }
+        for record in membership where Authorization.mayWrite(record, book: state.book) {
+            state.book.applyMembership(record)
+            filed.append(record)
+            state.held.removeAll { $0.id == record.id }
+        }
         let book = state.book
         state.held.removeAll { record in
             guard case let .circle(id) = record.scope, circles.contains(id), book.circles[id] != nil

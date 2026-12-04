@@ -24,6 +24,11 @@ import SocialNotify
 /// ends are online; the sender re-registering (a relaunch) loses it. `dropNextPackets(to:)` loses
 /// packets in flight (no event, no proof).
 ///
+/// Re-registering an identity (an app relaunch) that is offline keeps it offline, and keeps what the
+/// hub held for it (`heldForRecipient`); a relaunch while online starts from an empty inbox, as
+/// before. `sent(of:from:)` counts every packet a sender transmitted for a record, those the hub
+/// held for a sleeper included; `refusePulls(to:when:)` makes a server drop off for chosen pulls.
+///
 /// What it does not model: real packet encryption and wire sizes beyond the inline check, path
 /// discovery (an online, registered node always has a path), Link timing, the hub, APNs, a proof
 /// lost on its way back while the packet arrived.
@@ -75,6 +80,11 @@ public final class InMemoryFabric: @unchecked Sendable {
     private var aired: [PairKey: Int] = [:]
     /// The same, per (record, sender).
     private var airedBy: [PairKey: Int] = [:]
+    /// Packets each sender transmitted per record: put on the air, or handed to the hub for an
+    /// offline recipient (`heldForRecipient`), per (record, sender).
+    private var sentBy: [PairKey: Int] = [:]
+    /// Pulls a node is refusing to answer: `refusePulls(to:when:)`.
+    private var pullRefusals: [IdentityHash: @Sendable (SyncRequest) -> Bool] = [:]
     private var proofsSent = 0
 
     public init(inlineLimit: Int = SyncPacket.maxPlaintext) {
@@ -110,6 +120,21 @@ public final class InMemoryFabric: @unchecked Sendable {
         locked { airedBy[PairKey(record: record, recipient: sender)] ?? 0 }
     }
 
+    /// Packets carrying `record` that `sender` transmitted, whether handed over at once, lost in
+    /// flight, or held by the hub for an offline recipient (`heldForRecipient`, counted when sent, not
+    /// when handed over). A packet still waiting in the sender's own memory (`lostUnlessResent`) is
+    /// counted when it goes. A phone's whole cost for one record, including to recipients asleep.
+    public func sent(of record: RecordID, from sender: IdentityHash) -> Int {
+        locked { sentBy[PairKey(record: record, recipient: sender)] ?? 0 }
+    }
+
+    /// From now on, pulls sent to `server` for which `refuse` returns true fail as if `server` were
+    /// unreachable (the requester sees a thrown error); nil answers every pull again. A fault
+    /// injector: a server that drops off partway through a series of pulls.
+    public func refusePulls(to server: IdentityHash, when refuse: (@Sendable (SyncRequest) -> Bool)?) {
+        locked { pullRefusals[server] = refuse }
+    }
+
     /// Packets for `recipient` waiting in `sender`'s memory (`lostUnlessResent`).
     public func waiting(from sender: IdentityHash, to recipient: IdentityHash) -> Int {
         locked { pathWait[sender]?[recipient]?.count ?? 0 }
@@ -129,6 +154,12 @@ public final class InMemoryFabric: @unchecked Sendable {
         let (stream, continuation) = AsyncStream<MeshEvent>.makeStream()
         locked {
             var node = Node(continuation: continuation, stream: stream)
+            if let old = nodes[id], !old.online {
+                // A relaunch while off the air: still off the air, and the hub still holds what it
+                // held for this identity (handed over when it comes online).
+                node.online = false
+                node.inbox = old.inbox
+            }
             for event in unregistered.removeValue(forKey: id) ?? [] {
                 continuation.yield(event)
                 node.delivered += 1
@@ -145,6 +176,7 @@ public final class InMemoryFabric: @unchecked Sendable {
                 guard let self else { throw Unreachable(peer: peer) }
                 let reachable: (Bool, (@Sendable (SyncRequest, IdentityHash?) async -> SyncReply)?) = self.locked {
                     guard self.nodes[id]?.online == true, self.nodes[peer]?.online == true else { return (false, nil) }
+                    if let refuse = self.pullRefusals[peer], refuse(request) { return (false, nil) }
                     self.nodes[id]?.pulls += 1
                     return (true, self.nodes[peer]?.responder)
                 }
@@ -260,6 +292,7 @@ public final class InMemoryFabric: @unchecked Sendable {
             for recipient in recipients where recipient != sender {
                 guard let node = nodes[recipient] else {
                     unregistered[recipient, default: []].append(event)
+                    sentBy[PairKey(record: record.id, recipient: sender), default: 0] += 1
                     continue
                 }
                 if node.online, senderOnline {
@@ -271,6 +304,7 @@ public final class InMemoryFabric: @unchecked Sendable {
                     pathWait[sender, default: [:]][recipient] = Array(queue.suffix(MeshClient.pathlessQueueDepth))
                 } else {
                     nodes[recipient]?.inbox.append(event)
+                    sentBy[PairKey(record: record.id, recipient: sender), default: 0] += 1
                 }
             }
         }
@@ -282,6 +316,7 @@ public final class InMemoryFabric: @unchecked Sendable {
     private func air(_ record: RecordEnvelope, from sender: IdentityHash, to recipient: IdentityHash) {
         aired[PairKey(record: record.id, recipient: recipient), default: 0] += 1
         airedBy[PairKey(record: record.id, recipient: sender), default: 0] += 1
+        sentBy[PairKey(record: record.id, recipient: sender), default: 0] += 1
         if let pending = toDrop[recipient], pending > 0 {
             toDrop[recipient] = pending - 1
             return
