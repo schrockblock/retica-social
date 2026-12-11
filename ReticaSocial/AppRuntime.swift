@@ -143,7 +143,9 @@ extension MeshClient {
         announce: { _ in },
         injectPushed: { _ in },
         hubRequest: { _, _, _ in throw MeshRuntimeError.stopped },
-        shutdown: {}
+        shutdown: {},
+        fetchBlob: { _, _, _, _, _ in throw BlobFetchError.notHeld },
+        serveBlobs: { _ in }
     )
 }
 
@@ -313,7 +315,10 @@ final class MeshHost {
                 guard let runtime = await self?.runtime else { throw MeshRuntimeError.stopped }
                 return try await runtime.hubRequest(destination: destination, path: path, data: data)
             },
-            shutdown: { [weak self] in await self?.runtime.shutdown() }
+            shutdown: { [weak self] in await self?.runtime.shutdown() },
+            // Blob transfer is not carried yet (photos plan, Task 2): nobody holds anything.
+            fetchBlob: { _, _, _, _, _ in throw BlobFetchError.notHeld },
+            serveBlobs: { _ in }
         )
     }
 

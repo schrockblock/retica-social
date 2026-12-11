@@ -18,7 +18,9 @@ extension MeshClient {
         announce: { _ in },
         injectPushed: { _ in },
         hubRequest: { _, _, _ in throw UnreachableForTests(peer: nil) },
-        shutdown: {}
+        shutdown: {},
+        fetchBlob: { _, _, _, _, _ in throw BlobFetchError.notHeld },
+        serveBlobs: { _ in }
     )
 }
 

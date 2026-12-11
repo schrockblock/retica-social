@@ -205,7 +205,10 @@ public final class InMemoryFabric: @unchecked Sendable {
             announce: { _ in },
             injectPushed: { _ in },
             hubRequest: { _, _, _ in throw Unreachable(peer: id) },
-            shutdown: {}
+            shutdown: {},
+            // Blob transfer is not carried yet (photos plan, Task 2): nobody holds anything.
+            fetchBlob: { _, _, _, _, _ in throw BlobFetchError.notHeld },
+            serveBlobs: { _ in }
         )
     }
 

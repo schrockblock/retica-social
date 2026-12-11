@@ -26,10 +26,14 @@ public struct SyncRequest: Codable, Equatable, Sendable {
     public var want: [RecordID]?
     public var membersAfter: IdentityHash?
     public var membersPage: Bool?
+    /// `true`: also send the `thumb` blobs you hold for the posts you return (`SyncReply.blobs`).
+    /// Goes with any form; a responder that does not know it ignores it.
+    public var thumbs: Bool?
 
     public init(scope: Scope, have: [RecordID], since: UInt64, membersOf: [IdentityHash]? = nil,
                 digest: [DayDigest]? = nil, governance: Data? = nil, want: [RecordID]? = nil,
-                membersAfter: IdentityHash? = nil, membersPage: Bool? = nil) {
+                membersAfter: IdentityHash? = nil, membersPage: Bool? = nil, thumbs: Bool? = nil) {
+        self.thumbs = thumbs
         self.scope = scope
         self.have = have
         self.since = since
@@ -48,16 +52,22 @@ public struct SyncRequest: Codable, Equatable, Sendable {
 ///
 /// The optional fields decode when absent and are left out of the JSON when nil:
 /// - `differing`: for a digest request, each day whose ids differ, with the responder's ids;
-/// - `nextMember`: for a member page, the cursor of the next page when more remain.
+/// - `nextMember`: for a member page, the cursor of the next page when more remain;
+/// - `blobs`: for a request with `thumbs`, the bytes of `thumb` blobs the responder holds for the
+///   posts in `records`. Each is named by its own SHA-256; the receiver matches it to a tier in a
+///   signed post and drops any it cannot match.
 public struct SyncReply: Codable, Equatable, Sendable {
     public var records: [Data]
     public var differing: [DayIDs]?
     public var nextMember: IdentityHash?
+    public var blobs: [Data]?
 
-    public init(records: [Data], differing: [DayIDs]? = nil, nextMember: IdentityHash? = nil) {
+    public init(records: [Data], differing: [DayIDs]? = nil, nextMember: IdentityHash? = nil,
+                blobs: [Data]? = nil) {
         self.records = records
         self.differing = differing
         self.nextMember = nextMember
+        self.blobs = blobs
     }
 
     public static let empty = SyncReply(records: [])
@@ -111,6 +121,36 @@ public struct MeshClient: Sendable {
     /// One request to a push hub over an identified Link to `destination`.
     public var hubRequest: @Sendable (_ destination: Data, _ path: String, _ data: Data) async throws -> Data
     public var shutdown: @Sendable () async -> Void
+    /// Fetch `blob`, which `record` refers to, from one peer over an identified Link. The peer's
+    /// offer and the bytes received are both refused above `maxBytes` (the tier's signed size), and
+    /// the bytes are returned only when their SHA-256 is `blob`. `progress` reports bytes received
+    /// and bytes expected. Throws a `BlobFetchError`, or the transport's error when the peer cannot
+    /// be reached.
+    public var fetchBlob: @Sendable (_ blob: BlobID, _ record: RecordID, _ from: IdentityHash, _ maxBytes: Int,
+                                     _ progress: @escaping @Sendable (Int, Int) -> Void) async throws -> Data
+        = { _, _, _, _, _ in throw BlobFetchError.notHeld }
+    /// Register the provider for inbound blob requests. `requester` is the identified caller, nil
+    /// when the Link did not identify. Re-registering replaces it. The provider decides what is
+    /// served; this facade does not authorize.
+    public var serveBlobs: @Sendable (_ provider: @escaping @Sendable (_ blob: BlobID, _ record: RecordID,
+                                      _ requester: IdentityHash?) async -> BlobAnswer) async -> Void
+        = { _ in }
+}
+
+/// A provider's answer to one blob request. `refused` covers every reason not to serve (not held,
+/// not allowed, retracted), so a refusal reveals nothing.
+public enum BlobAnswer: Equatable, Sendable {
+    case bytes(Data)
+    case busy
+    case refused
+}
+
+/// Why a blob fetch gave nothing. `notHeld` is the peer's refusal, whatever its reason.
+public enum BlobFetchError: Error, Equatable, Sendable {
+    case notHeld
+    case busy
+    case hashMismatch
+    case tooLarge
 }
 
 extension MeshClient: DependencyKey {

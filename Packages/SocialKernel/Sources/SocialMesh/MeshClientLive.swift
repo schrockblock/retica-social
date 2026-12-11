@@ -35,7 +35,10 @@ extension MeshClient {
             hubRequest: { destination, path, data in
                 try await runtime.hubRequest(destination: destination, path: path, data: data)
             },
-            shutdown: { await runtime.shutdown() }
+            shutdown: { await runtime.shutdown() },
+            // Blob transfer is not carried yet (photos plan, Task 2): nobody holds anything.
+            fetchBlob: { _, _, _, _, _ in throw BlobFetchError.notHeld },
+            serveBlobs: { _ in }
         )
     }
 }
