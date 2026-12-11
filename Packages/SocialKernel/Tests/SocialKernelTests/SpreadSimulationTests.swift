@@ -32,6 +32,26 @@ struct SpreadSimulation {
         var limits = SpreadLimits.standard
         /// Members each phone knows (forward targets are chosen from these). nil: everyone.
         var knownMembers: Int? = nil
+        /// Photos: whoever hands the post on hands on the thumbnail it holds (the pull's
+        /// `thumbs`). False: a harness mutation, for checking the guard that counts on it.
+        var thumbsTravelWithThePost = true
+    }
+
+    /// What the photo pass (`PhotoViewing`) needs from one run of the spread.
+    struct Trace {
+        var ids: [IdentityHash]
+        /// Each member's sessions `[start, end)` in minutes, in order.
+        var sessions: [[(Int, Int)]]
+        /// The minute each member got the post (while online), nil if never.
+        var gotAt: [Int?]
+        /// Whom each member got it from (the author for itself).
+        var source: [Int]
+        var postMinute: Int
+        var horizon: Int
+        var record: RecordID
+        /// Members who hold the post but were handed no thumbnail with it: each would have to
+        /// fetch its thumbnail on its own.
+        var separateThumbFetches: Int
     }
 
     struct Result {
@@ -82,6 +102,11 @@ struct SpreadSimulation {
     }
 
     static func run(_ config: Config, seed: UInt64) -> Result {
+        trace(config, seed: seed).result
+    }
+
+    /// One run, with what the photo pass needs.
+    static func trace(_ config: Config, seed: UInt64) -> (result: Result, trace: Trace) {
         let n = config.members
         let horizon = config.days * day
         let limits = config.limits
@@ -118,6 +143,9 @@ struct SpreadSimulation {
         var sent = [Int](repeating: 0, count: n)
         var online = [Bool](repeating: false, count: n)
         var pulled = 0
+        var source = [Int](repeating: 0, count: n)
+        var hasThumb = [Bool](repeating: false, count: n)
+        hasThumb[author] = true
         let forwardMinutes = Int(limits.forwardMaxAgeMilliseconds / 60_000)
 
         // Forward targets come from what each phone knows: everyone, or (`knownMembers`) one of
@@ -138,6 +166,8 @@ struct SpreadSimulation {
                 guard !holder[i] else { continue }
                 holder[i] = true
                 gotAt[i] = t
+                source[i] = sender
+                hasThumb[i] = config.thumbsTravelWithThePost && hasThumb[sender]
                 guard config.forwarding, i != author, t - config.postMinute <= forwardMinutes else { continue }
                 let targets = Spread.forwardTargets(
                     record: record, kind: .post, participants: known(by: i), me: ids[i],
@@ -195,7 +225,7 @@ struct SpreadSimulation {
                 if let got = gotAt[i], got < later[1].1 { second += 1 }
             }
         }
-        return Result(
+        let result = Result(
             firstLook: Double(first) / Double(max(1, looked1)),
             secondLook: Double(second) / Double(max(1, looked2)),
             heldAtEnd: Double(holder.filter { $0 }.count) / Double(n),
@@ -203,6 +233,10 @@ struct SpreadSimulation {
             maxOtherPackets: sent.dropFirst().max() ?? 0,
             totalPackets: sent.reduce(0, +),
             pulledTransfers: pulled)
+        let thumbless = (0..<n).filter { holder[$0] && !hasThumb[$0] }.count
+        return (result, Trace(ids: ids, sessions: sessions, gotAt: gotAt, source: source,
+                              postMinute: config.postMinute, horizon: horizon, record: record,
+                              separateThumbFetches: thumbless))
     }
 
     /// The mean of `trials` runs (seeds `seed`, `seed + 1`, ...); packet maxima are the maxima.
@@ -345,6 +379,382 @@ struct SpreadSimulation {
                              r.totalPackets, Double(r.totalPackets) / Double(members), r.authorPackets,
                              r.maxOtherPackets, r.pulledTransfers, joinText,
                              Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18))
+            }
+        }
+    }
+}
+
+// MARK: - Photos: who serves the screen size
+
+/// After a photo post has spread (`SpreadSimulation.trace`), the members who got it look at it and
+/// their phones fetch its `screen` tier, driving the real `BlobRules.candidates`. In seconds.
+///
+/// - Each member who got the post views it with probability `viewChance`, at a random second of
+///   the minute it arrived (it was online then). The thumbnail came with the post.
+/// - The viewer's phone walks its candidates in order (the phone the post came from, 6 others, the
+///   author: the scope is above 64). A candidate that is offline is skipped (no path); one that
+///   does not hold the tier refuses at once; one already serving `maxServing` says busy; otherwise
+///   it serves, which takes `transferSeconds`, and the viewer then holds the tier and serves it.
+/// - Nobody gave it and someone was busy: the walk is repeated after 2, 5 and 15 seconds
+///   (`MediaFeature.busyBackoffs`), then it has failed.
+/// - A failed fetch is tried again when one of its candidates comes online while the viewer still
+///   is (`peerReachable`), and when the viewer next opens the app (`transportOnline`).
+/// - Only the author holds the tier at the start. With `authorAlwaysOn` the author's phone never
+///   leaves (a Mac left running, or an author who keeps the app open): the worst case for it.
+///
+/// What it leaves out: a transfer cut off by either phone leaving; a viewer scrolling past before
+/// the fetch starts; `full` fetches; more than one photo; prefetching for posts below; a push
+/// waking an offline candidate; everything `SpreadSimulation` leaves out.
+struct PhotoViewing {
+    struct Config {
+        var viewChance = 0.5
+        var transferSeconds = 2
+        var limits = MediaLimits.standard
+        /// `MediaFeature.busyBackoffs`, in seconds.
+        var busyBackoffs = [2, 5, 15]
+        var authorAlwaysOn = false
+    }
+
+    struct Result {
+        var viewers = 0
+        /// Viewers who had the screen size by the end of the three days.
+        var served = 0
+        var servedByAuthor = 0
+        /// Viewers who had it before the session they first looked in ended.
+        var servedWhileLooking = 0
+        /// Viewers whose phone asked the author's at least once.
+        var askedAuthor = 0
+        /// Seconds from first look to having it, for the viewers served.
+        var waits: [Int] = []
+        /// Requests that reached the author's phone, and those it answered "busy".
+        var authorRequests = 0
+        var authorBusy = 0
+        /// The most transfers the author started, and the most requests it got, in one minute.
+        var authorBusiestMinuteServed = 0
+        var authorBusiestMinuteAsked = 0
+        /// Times the author's phone served a viewer while another of that viewer's candidates was
+        /// online, held the photo and had a free slot (viewers the author itself sent the post to
+        /// are not counted: for them the author is the source). The order of asking makes this
+        /// impossible.
+        var authorServedNeedlessly = 0
+
+        var shareServedByAuthor: Double { Double(servedByAuthor) / Double(max(1, viewers)) }
+        var shareAskedAuthor: Double { Double(askedAuthor) / Double(max(1, viewers)) }
+        var shareServed: Double { Double(served) / Double(max(1, viewers)) }
+        var shareServedWhileLooking: Double { Double(servedWhileLooking) / Double(max(1, viewers)) }
+
+        func wait(percentile: Double) -> Int? {
+            guard !waits.isEmpty else { return nil }
+            let sorted = waits.sorted()
+            return sorted[min(sorted.count - 1, Int((Double(sorted.count) * percentile).rounded(.down)))]
+        }
+
+        mutating func add(_ other: Result) {
+            viewers += other.viewers
+            served += other.served
+            servedByAuthor += other.servedByAuthor
+            servedWhileLooking += other.servedWhileLooking
+            askedAuthor += other.askedAuthor
+            waits += other.waits
+            authorRequests += other.authorRequests
+            authorBusy += other.authorBusy
+            authorServedNeedlessly += other.authorServedNeedlessly
+            authorBusiestMinuteServed = max(authorBusiestMinuteServed, other.authorBusiestMinuteServed)
+            authorBusiestMinuteAsked = max(authorBusiestMinuteAsked, other.authorBusiestMinuteAsked)
+        }
+    }
+
+    private enum Kind {
+        case attempt
+        case done(server: Int)
+    }
+
+    private struct Event {
+        var time: Int
+        var order: Int
+        var viewer: Int
+        var kind: Kind
+    }
+
+    /// A binary heap of events, earliest first (ties in the order they were scheduled).
+    private struct Queue {
+        var heap: [Event] = []
+        var count = 0
+
+        mutating func push(_ time: Int, _ viewer: Int, _ kind: Kind) {
+            count += 1
+            heap.append(Event(time: time, order: count, viewer: viewer, kind: kind))
+            var child = heap.count - 1
+            while child > 0 {
+                let parent = (child - 1) / 2
+                guard Self.before(heap[child], heap[parent]) else { break }
+                heap.swapAt(child, parent)
+                child = parent
+            }
+        }
+
+        mutating func pop() -> Event? {
+            guard !heap.isEmpty else { return nil }
+            heap.swapAt(0, heap.count - 1)
+            let first = heap.removeLast()
+            var parent = 0
+            while true {
+                let left = 2 * parent + 1, right = left + 1
+                var least = parent
+                if left < heap.count, Self.before(heap[left], heap[least]) { least = left }
+                if right < heap.count, Self.before(heap[right], heap[least]) { least = right }
+                guard least != parent else { break }
+                heap.swapAt(parent, least)
+                parent = least
+            }
+            return first
+        }
+
+        static func before(_ a: Event, _ b: Event) -> Bool {
+            a.time != b.time ? a.time < b.time : a.order < b.order
+        }
+    }
+
+    static func run(_ trace: SpreadSimulation.Trace, config: Config = Config(), seed: UInt64) -> Result {
+        let n = trace.ids.count
+        let author = 0
+        let horizon = trace.horizon * 60
+        var rng = SeededGenerator(seed: seed &* 131 &+ 17)
+        var index: [IdentityHash: Int] = [:]
+        for (i, id) in trace.ids.enumerated() { index[id] = i }
+        let everyone = Set(trace.ids)
+        let blob = trace.record.bytes
+
+        /// The session of `i` that contains second `t`, as `[start, end)` in seconds.
+        func session(_ i: Int, at t: Int) -> (Int, Int)? {
+            if config.authorAlwaysOn, i == author { return (0, horizon) }
+            let minute = t / 60
+            let list = trace.sessions[i]
+            var low = 0, high = list.count
+            while low < high {
+                let mid = (low + high) / 2
+                if list[mid].1 <= minute { low = mid + 1 } else { high = mid }
+            }
+            guard low < list.count, list[low].0 <= minute else { return nil }
+            return (list[low].0 * 60, list[low].1 * 60)
+        }
+        /// The second `i` next comes online after `t`.
+        func nextStart(_ i: Int, after t: Int) -> Int? {
+            if config.authorAlwaysOn, i == author { return nil }
+            let minute = t / 60
+            let list = trace.sessions[i]
+            var low = 0, high = list.count
+            while low < high {
+                let mid = (low + high) / 2
+                if list[mid].0 <= minute { low = mid + 1 } else { high = mid }
+            }
+            guard low < list.count, list[low].0 * 60 < horizon else { return nil }
+            return list[low].0 * 60
+        }
+
+        var holds = [Bool](repeating: false, count: n)
+        holds[author] = true
+        var active = [Int](repeating: 0, count: n)
+        var firstLook = [Int](repeating: -1, count: n)
+        var lookingUntil = [Int](repeating: 0, count: n)
+        var rounds = [Int](repeating: 0, count: n)
+        var asked = [Bool](repeating: false, count: n)
+        var candidates = [[Int]?](repeating: nil, count: n)
+        var servedPerMinute: [Int: Int] = [:]
+        var askedPerMinute: [Int: Int] = [:]
+        var result = Result()
+        var queue = Queue()
+
+        for i in 1..<n {
+            guard let got = trace.gotAt[i] else { continue }
+            guard Double.random(in: 0..<1, using: &rng) < config.viewChance else { continue }
+            let t = got * 60 + Int.random(in: 0..<60, using: &rng)
+            firstLook[i] = t
+            lookingUntil[i] = session(i, at: t)?.1 ?? t
+            result.viewers += 1
+            queue.push(t, i, .attempt)
+        }
+
+        while let event = queue.pop(), event.time < horizon {
+            let t = event.time
+            let viewer = event.viewer
+            switch event.kind {
+            case let .done(server):
+                active[server] -= 1
+                holds[viewer] = true
+                result.served += 1
+                result.waits.append(t - firstLook[viewer])
+                if server == author { result.servedByAuthor += 1 }
+                if t <= lookingUntil[viewer] { result.servedWhileLooking += 1 }
+
+            case .attempt:
+                guard !holds[viewer] else { continue }
+                guard let mySession = session(viewer, at: t) else {
+                    // Not open: asked again when the app next opens.
+                    if let next = nextStart(viewer, after: t) { queue.push(next, viewer, .attempt) }
+                    continue
+                }
+                if candidates[viewer] == nil {
+                    candidates[viewer] = BlobRules.candidates(
+                        blob: blob, source: trace.ids[trace.source[viewer]], author: trace.ids[author],
+                        readers: everyone, me: trace.ids[viewer], blocked: [], limits: config.limits
+                    ).compactMap { index[$0] }
+                }
+                let list = candidates[viewer] ?? []
+                var busy = false
+                var started = false
+                for candidate in list where session(candidate, at: t) != nil {
+                    if candidate == author {
+                        result.authorRequests += 1
+                        askedPerMinute[t / 60, default: 0] += 1
+                        if !asked[viewer] {
+                            asked[viewer] = true
+                            result.askedAuthor += 1
+                        }
+                    }
+                    guard holds[candidate] else { continue }
+                    guard active[candidate] < config.limits.maxServing else {
+                        busy = true
+                        if candidate == author { result.authorBusy += 1 }
+                        continue
+                    }
+                    active[candidate] += 1
+                    if candidate == author {
+                        servedPerMinute[t / 60, default: 0] += 1
+                        // (A viewer the author itself sent the post to asks the author first: by design.)
+                        let another = trace.source[viewer] != author && list.contains { other in
+                            other != author && session(other, at: t) != nil && holds[other]
+                                && active[other] < config.limits.maxServing
+                        }
+                        if another { result.authorServedNeedlessly += 1 }
+                    }
+                    queue.push(t + config.transferSeconds, viewer, .done(server: candidate))
+                    started = true
+                    break
+                }
+                if started { continue }
+                if busy, rounds[viewer] < config.busyBackoffs.count {
+                    queue.push(t + config.busyBackoffs[rounds[viewer]], viewer, .attempt)
+                    rounds[viewer] += 1
+                    continue
+                }
+                // Failed: again when a candidate comes online while I still am, else when I next open.
+                rounds[viewer] = 0
+                let reachable = list.compactMap { nextStart($0, after: t) }.min()
+                if let reachable, reachable < mySession.1 {
+                    queue.push(reachable, viewer, .attempt)
+                } else if let next = nextStart(viewer, after: t) {
+                    queue.push(next, viewer, .attempt)
+                }
+            }
+        }
+        result.authorBusiestMinuteServed = servedPerMinute.values.max() ?? 0
+        result.authorBusiestMinuteAsked = askedPerMinute.values.max() ?? 0
+        return result
+    }
+
+    /// `trials` runs of the spread and the viewing after it (seeds `seed`, `seed + 1`, ...), added up.
+    static func total(_ spread: SpreadSimulation.Config, _ config: Config = Config(), trials: Int, seed: UInt64) -> Result {
+        final class Box: @unchecked Sendable {
+            let lock = NSLock()
+            var runs: [Int: Result] = [:]
+        }
+        let box = Box()
+        DispatchQueue.concurrentPerform(iterations: trials) { trial in
+            let trace = SpreadSimulation.trace(spread, seed: seed &+ UInt64(trial)).trace
+            let result = run(trace, config: config, seed: seed &+ UInt64(trial))
+            box.lock.lock()
+            box.runs[trial] = result
+            box.lock.unlock()
+        }
+        var sum = Result()
+        for trial in 0..<trials { if let run = box.runs[trial] { sum.add(run) } }
+        return sum
+    }
+}
+
+/// The guards on photos in a large group, and the table for `docs/testing/spread-limits.md`.
+@Suite struct PhotoViewingSimulationTests {
+    static let busy = SpreadSimulationTests.busy
+    static let quiet = SpreadSimulationTests.quiet
+
+    static func spread(_ members: Int, _ schedule: (opens: Int, minutes: Int)) -> SpreadSimulation.Config {
+        .init(members: members, opens: schedule.opens, sessionMinutes: schedule.minutes)
+    }
+
+    /// Every phone that hands the post on hands on its thumbnail, so nobody fetches one on its own.
+    @Test func thumbsCostNoExtraFetches() {
+        for (label, schedule) in [("busy", Self.busy), ("quiet", Self.quiet)] {
+            let (result, trace) = SpreadSimulation.trace(Self.spread(1_000, schedule), seed: 4_100)
+            print("PHOTO-GUARD thumbs \(label) 1000: held at end \(result.heldAtEnd), separate thumbnail fetches \(trace.separateThumbFetches)")
+            #expect(result.heldAtEnd >= 0.95, "\(label): the post spread (\(result.heldAtEnd))")
+            #expect(trace.separateThumbFetches == 0, "\(label)")
+        }
+    }
+
+    /// One busy group of 1,000, 4 runs: the author's phone open as any member's is, or always on.
+    static func thousand(authorAlwaysOn: Bool) -> PhotoViewing.Result {
+        var config = PhotoViewing.Config()
+        config.authorAlwaysOn = authorAlwaysOn
+        return PhotoViewing.total(spread(1_000, busy), config, trials: 4, seed: 4_200)
+    }
+
+    /// The plan's guard, in a busy group of 1,000.
+    ///
+    /// With the author's phone open as often as any member's (the plan's model) the figure holds,
+    /// but for a reason that has nothing to do with whom a phone asks first: the author's phone is
+    /// online about 2% of the day, so few viewers ever find it. So the same question is asked with
+    /// the author's phone on throughout (a Mac left running, or an author who keeps the app open),
+    /// where the order of asking is all that stands between the viewers and the author's phone.
+    /// There the order does what it can (nobody is served by the author while another candidate of
+    /// theirs could have served), and the figure still fails: recorded below, not loosened.
+    @Test func theAuthorIsNeverAskedByMoreThanHalfTheViewersAtAThousand() {
+        let ordinary = Self.thousand(authorAlwaysOn: false)
+        print("PHOTO-GUARD busy 1000, author as any member: viewers \(ordinary.viewers), asked the author "
+              + "\(ordinary.askedAuthor) (\(ordinary.shareAskedAuthor)), served by the author \(ordinary.servedByAuthor), "
+              + "served \(ordinary.served), while looking \(ordinary.servedWhileLooking)")
+        #expect(ordinary.viewers >= 1_500, "about half of 4,000 members looked (\(ordinary.viewers))")
+        #expect(ordinary.shareAskedAuthor <= 0.5, "asked the author: \(ordinary.shareAskedAuthor)")
+
+        let alwaysOn = Self.thousand(authorAlwaysOn: true)
+        let byOthers = alwaysOn.served - alwaysOn.servedByAuthor
+        print("PHOTO-GUARD busy 1000, author always on: viewers \(alwaysOn.viewers), asked the author "
+              + "\(alwaysOn.askedAuthor) (\(alwaysOn.shareAskedAuthor)), served by others \(byOthers), "
+              + "served by the author while another candidate could \(alwaysOn.authorServedNeedlessly)")
+        #expect(alwaysOn.served == alwaysOn.viewers, "with the author on, everyone gets it")
+        #expect(alwaysOn.authorServedNeedlessly == 0)
+        #expect(byOthers >= 300, "the phone the post came from serves those it can (\(byOthers))")
+        withKnownIssue("In a busy group of 1,000 whose author's phone stays on, about three viewers in four are served by the author's phone (spec anti-goal: one photo making every member's phone ask the author's). The candidates are the phone the post came from, 6 others and the author (BlobRules.candidates); about 2% of phones are online at a time and only a phone that looked at the photo holds its screen size, so the 7 before the author rarely can serve. The author's phone does not saturate at this size. Not fixed: the spec's next step (seeds fetch the screen size on receipt) needs a design decision.") {
+            #expect(alwaysOn.shareAskedAuthor <= 0.5, "asked the author: \(alwaysOn.shareAskedAuthor)")
+        }
+    }
+
+    /// Prints the photo table for `docs/testing/spread-limits.md`. Off unless SPREAD_REPORT is set.
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["SPREAD_REPORT"] != nil))
+    func publishPhotoTable() {
+        func seconds(_ value: Int?) -> String {
+            guard let value else { return "none" }
+            if value < 120 { return "\(value) s" }
+            if value < 7_200 { return "\(value / 60) min" }
+            return String(format: "%.1f h", Double(value) / 3_600)
+        }
+        print("PHOTO | Members | Group | Author's phone | Runs | Viewers | Got it while looking | Got it within 3 days | Served by the author | Asked the author | Median wait | 95th percentile wait | Author's busiest minute: served | asked | Author said busy |")
+        print("PHOTO |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+        for members in [100, 1_000, 10_000] {
+            for (label, schedule) in [("busy", Self.busy), ("quiet", Self.quiet)] {
+                for alwaysOn in [false, true] {
+                    var config = PhotoViewing.Config()
+                    config.authorAlwaysOn = alwaysOn
+                    let trials = members <= 100 ? 40 : (members <= 1_000 ? 4 : 1)
+                    let r = PhotoViewing.total(Self.spread(members, schedule), config, trials: trials,
+                                               seed: UInt64(members) &* 5 &+ 3)
+                    print(String(format: "PHOTO | %d | %@ | %@ | %d | %d | %.1f%% | %.1f%% | %.1f%% | %.1f%% | %@ | %@ | %d | %d | %d |",
+                                 members, label, alwaysOn ? "always on" : "as any member's", trials, r.viewers,
+                                 100 * r.shareServedWhileLooking, 100 * r.shareServed, 100 * r.shareServedByAuthor,
+                                 100 * r.shareAskedAuthor, seconds(r.wait(percentile: 0.5)),
+                                 seconds(r.wait(percentile: 0.95)), r.authorBusiestMinuteServed,
+                                 r.authorBusiestMinuteAsked, r.authorBusy))
+                }
             }
         }
     }

@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import Testing
 import ComposableArchitecture
 import SocialKernel
@@ -30,6 +31,18 @@ import SocialPush
 /// the reconcile timer (`advance(minutes:)`). A phone relaunched while asleep stays asleep, and the
 /// hub keeps what it held for it (`InMemoryFabric.register`). Not modelled: real hub timing, radio
 /// loss, and more than a dozen phones.
+///
+/// Photos (`PhotoScenarios`, `docs/testing/photo-scenarios.md`): every phone reads the world's
+/// `media` limits (`\.mediaLimits`; one phone can be given its own), has its OWN in-memory
+/// `BlobStore` and `PhotoReader` kept across `relaunch`, and a fake `PhotoEncoder` that turns a
+/// `Picture` into tiers of the byte counts it names (nothing here is a real image). Blobs cross the
+/// fabric at once. `lockPhone()` models the app target's `MeshHost` (`setActive(false)`,
+/// `holdAfterPhotoPost`, `stopIfIdle`): the same few lines, on the shared clock, started by the
+/// `holdForPhotoPost` delegate the real `AppFeature` emits. Not modelled: the time a blob takes, a
+/// transfer failing part-way, the live runtime's own limit on sends at once, an unidentified blob
+/// requester, real JPEG encoding and decoding, the views (what a tile shows is `PhotoTiers.choose`
+/// over the app's state, with the bytes read back through the phone's `PhotoReader` and hashed),
+/// iOS ending a background task early, `MeshHost` itself, and a push waking a locked author's phone.
 @MainActor
 final class AppWorld {
     let fabric = InMemoryFabric()
@@ -39,18 +52,27 @@ final class AppWorld {
     private(set) var phones: [AppPhone] = []
     /// The spread limits every phone reads (`\.spreadLimits`); the public-group scenarios shrink them.
     let limits: SpreadLimits
+    /// The photo limits every phone reads (`\.mediaLimits`) unless it was given its own.
+    let media: MediaLimits
 
-    init(limits: SpreadLimits = .standard) {
+    init(limits: SpreadLimits = .standard, media: MediaLimits = .standard) {
         self.limits = limits
+        self.media = media
     }
 
-    /// A phone that has been through onboarding with `name`.
-    func phone(_ name: String) async -> AppPhone {
-        let phone = AppPhone(name: name, world: self)
+    /// A phone that has been through onboarding with `name`. `media`: photo limits for this phone
+    /// alone (a phone with a smaller cache, say).
+    func phone(_ name: String, media: MediaLimits? = nil) async -> AppPhone {
+        let phone = AppPhone(name: name, world: self, media: media ?? self.media)
         phones.append(phone)
         await phone.onboard()
         await settle()
         return phone
+    }
+
+    /// Lets `seconds` of virtual time pass in 500 ms steps, without waiting for quiet.
+    func advance(seconds: Int) async {
+        await wait(seconds: seconds)
     }
 
     /// Advances both clocks in 500 ms steps until nothing has changed for 5 virtual seconds (longer
@@ -83,6 +105,11 @@ final class AppWorld {
         await settle()
     }
 
+    /// One 500 ms step of virtual time.
+    func tick() async {
+        await step()
+    }
+
     private func step(by seconds: Int = 0) async {
         for _ in 0..<5 { await Task.yield() }
         try? await Task.sleep(for: .milliseconds(2))
@@ -109,7 +136,15 @@ final class AppWorld {
                     + $0.groups.book.open.values.reduce(0) { $0 + $1.participants.count + $1.banned.count }
                     + $0.sync.book.open.values.reduce(0) { $0 + $1.participants.count + $1.banned.count }
             })
+            // Photos: what is held, wanted, being fetched or failed, and the composer at work.
+            out.append(await phone.blobStore.held().count)
+            out.append(phone.store.withState {
+                $0.media.held.count + $0.media.fetching.count * 7 + $0.media.failed.count * 13
+                    + $0.media.wants.count * 17 + $0.media.queue.count * 19 + $0.media.thumbsStoring * 23
+                    + ($0.feed.composer.isPosting ? 29 : 0) + $0.feed.composer.encodingCount * 31
+            })
         }
+        out.append(fabric.blobRequests.count)
         return out
     }
 
@@ -178,20 +213,45 @@ final class AppPhone {
     /// This device's block list (a real in-memory SQLite `BlockStore`, kept across `relaunch`).
     let blockStore = try! BlockStore.inMemory()
     private(set) var store: StoreOf<AppFeature>
-    private unowned let world: AppWorld
+    unowned let world: AppWorld
+    /// The photo limits this phone reads.
+    let mediaLimits: MediaLimits
+    /// This device's photo files (its own in-memory `BlobStore`, kept across `relaunch`), as the
+    /// app reads them: through `readGate`.
+    let blobStore: BlobStore
+    /// Holds this phone's reads of photo bytes while closed (a slow disk): `BlobReadGate`.
+    let readGate = BlobReadGate()
+    /// What this phone's photo tiles read bytes through (the app installs the blob store on launch).
+    let photoReader = PhotoReader()
+    /// This launch's client on the fabric, undecorated: for asking another phone directly, as
+    /// someone with their own software could.
+    private(set) var mesh: MeshClient
+    /// This launch's radio: on the air or off, and the hold after a photo post.
+    private(set) var radio: PhoneRadio
 
-    init(name: String, world: AppWorld) {
+    init(name: String, world: AppWorld, media: MediaLimits) {
         self.name = name
         self.world = world
+        mediaLimits = media
         let recordStore = try! RecordStore.inMemory()
         self.recordStore = recordStore
-        store = Self.makeStore(signer: signer, recordStore: recordStore, acceptances: acceptances,
-                               snapshots: snapshots, blockStore: blockStore, world: world)
+        var blobs = BlobStore.inMemory()
+        let read = blobs.data
+        blobs.data = { [readGate] id in
+            await readGate.pass()
+            return await read(id)
+        }
+        blobStore = blobs
+        radio = PhoneRadio(me: signer.identity, world: world, hold: media.postHold)
+        (store, mesh) = Self.makeStore(signer: signer, recordStore: recordStore, acceptances: acceptances,
+                                       snapshots: snapshots, blockStore: blockStore, blobStore: blobs,
+                                       photoReader: photoReader, media: media, radio: radio, world: world)
     }
 
     private static func makeStore(signer: Signer, recordStore: RecordStore, acceptances: GroupAcceptances,
                                   snapshots: LockIsolated<[NotifySnapshot]>, blockStore: BlockStore,
-                                  world: AppWorld) -> StoreOf<AppFeature> {
+                                  blobStore: BlobStore, photoReader: PhotoReader, media: MediaLimits,
+                                  radio: PhoneRadio, world: AppWorld) -> (StoreOf<AppFeature>, MeshClient) {
         let mesh = world.fabric.register(signer.identity)
         let outboxStore = world.outbox(of: signer.identity)
         let pagingStore = world.pagingStore(of: signer.identity)
@@ -200,8 +260,13 @@ final class AppPhone {
         // As `AppRuntime`: one blocked set per launch, read by the mesh decorator, filled by the app
         // from the block store (a fresh one on relaunch, so a kept block must be reloaded).
         let blockedPeople = BlockedPeople()
-        return Store(initialState: AppFeature.State(me: signer.identity, myPublicKey: signer.publicKey)) {
+        let store = Store(initialState: AppFeature.State(me: signer.identity, myPublicKey: signer.publicKey)) {
             AppFeature()
+            // As `AppRuntime`: I published a photo post, so the radio holds for a while.
+            Reduce<AppFeature.State, AppFeature.Action> { _, action in
+                guard case .media(.delegate(.holdForPhotoPost)) = action else { return .none }
+                return .run { _ in await radio.holdAfterPhotoPost() }
+            }
         } withDependencies: { [clock = world.clock] in
             $0.signer = signer
             $0.meshClient = mesh.blocking(blockedPeople)
@@ -219,17 +284,26 @@ final class AppPhone {
             $0.notifySnapshotWriter = NotifySnapshotWriter { snapshot in
                 snapshots.withValue { $0.append(snapshot) }
             }
+            $0.mediaLimits = media
+            $0.blobStore = blobStore
+            $0.photoReader = photoReader
+            $0.photoEncoder = Picture.encoder
         }
+        return (store, mesh)
     }
 
     /// The notification snapshot as last written.
     var snapshot: NotifySnapshot? { snapshots.value.last }
 
     /// Quit and open the app again: a new `AppFeature` store over the same record store, keychain
-    /// identity and local settings, re-registered on the fabric (the old store hears nothing more).
+    /// identity, photo files and local settings, re-registered on the fabric (the old store hears
+    /// nothing more). A new process has a new radio: whatever hold the old one had is gone.
     func relaunch() async {
-        store = Self.makeStore(signer: signer, recordStore: recordStore, acceptances: acceptances,
-                               snapshots: snapshots, blockStore: blockStore, world: world)
+        radio.end()
+        radio = PhoneRadio(me: signer.identity, world: world, hold: mediaLimits.postHold)
+        (store, mesh) = Self.makeStore(signer: signer, recordStore: recordStore, acceptances: acceptances,
+                                       snapshots: snapshots, blockStore: blockStore, blobStore: blobStore,
+                                       photoReader: photoReader, media: mediaLimits, radio: radio, world: world)
         store.send(.task)
         _ = await poll { await MainActor.run { self.store.withState { $0.isLaunched } } }
     }
@@ -606,4 +680,271 @@ extension AppPhone {
         let records = (try? await recordStore.records(scope)) ?? []
         return records.filter { $0.kind == kind && $0.author == me }.max { ($0.issuedAt, $0.id) < ($1.issuedAt, $1.id) }
     }
+}
+
+// MARK: - Photos (`PhotoScenarios`, `docs/testing/photo-scenarios.md`)
+
+/// A picture in the photo library, for the fake encoder: its tiers are made-up bytes of the byte
+/// counts named here (`TestPhoto`), so the same picture always gives the same blobs. A nil tier is
+/// left out, as the real encoder leaves out a tier a small picture does not need. The counts are
+/// taken as given, even above a tier's cap: that is how a scenario signs a tier no honest phone
+/// would.
+struct Picture: Codable, Equatable, Sendable {
+    var seed: UInt8
+    var thumb = 200
+    var screen: Int? = 2_000
+    var full: Int? = 5_000
+
+    private static let marker = Data("PICTURE".utf8)
+
+    /// The picked file, as the photo picker hands it to the composer.
+    var source: Data { Self.marker + ((try? JSONEncoder().encode(self)) ?? Data()) }
+
+    /// A picked file that is not an image.
+    static let unreadable = Data("not a picture".utf8)
+
+    var photo: TestPhoto {
+        var tiers = [("thumb", thumb)]
+        if let screen { tiers.append(("screen", screen)) }
+        if let full { tiers.append(("full", full)) }
+        return TestPhoto(seed: seed, tiers: tiers)
+    }
+
+    func hash(_ tier: String) -> BlobID { photo.hash(tier) }
+
+    /// Every byte of this picture's tiers.
+    var totalBytes: Int { thumb + (screen ?? 0) + (full ?? 0) }
+
+    /// The fake `PhotoEncoder`: a `Picture`'s file becomes its tiers; anything else does not decode.
+    static let encoder = PhotoEncoder(encode: { source, _ in
+        guard source.starts(with: marker),
+              let picture = try? JSONDecoder().decode(Picture.self, from: source.dropFirst(marker.count))
+        else { return nil }
+        let photo = picture.photo
+        var blobs: [BlobID: Data] = [:]
+        for (name, bytes) in photo.bytes { blobs[photo.hash(name)] = bytes }
+        return EncodedPhoto(item: photo.item, blobs: blobs)
+    })
+}
+
+/// Holds a phone's reads of photo bytes while closed: a slow disk, so that answers to blob requests
+/// take time and "how many at once" can be counted where the bytes are read.
+final class BlobReadGate: Sendable {
+    private let closed = LockIsolated(false)
+    /// Reads waiting at the gate now, and the most at one moment.
+    let waiting = LockIsolated(0)
+    let peak = LockIsolated(0)
+
+    func pass() async {
+        guard closed.value else { return }
+        let now = waiting.withValue { count -> Int in
+            count += 1
+            return count
+        }
+        peak.withValue { $0 = max($0, now) }
+        while closed.value { try? await Task.sleep(for: .milliseconds(2)) }
+        waiting.withValue { $0 -= 1 }
+    }
+
+    func close() { closed.setValue(true) }
+    func open() { closed.setValue(false) }
+}
+
+/// One launch's radio, as the app target's `MeshHost` runs it (`AppRuntime.swift`: `setActive`,
+/// `holdAfterPhotoPost`, `stopIfIdle`), on the world's clock and fabric: going to the background
+/// takes the phone off the air unless a photo post's hold is running, in which case it goes off the
+/// air when the hold ends. This is a copy of that logic, not that code: a pass here says the app
+/// asked for the hold and what the hold then allows, not that `MeshHost` or iOS grants it.
+@MainActor
+final class PhoneRadio {
+    private let me: IdentityHash
+    private unowned let world: AppWorld
+    private let hold: Duration
+    private var isActive = true
+    private var photoHolds = 0
+    private var ended = false
+    /// How many times the app asked for the hold (`holdForPhotoPost`).
+    private(set) var holdsAsked = 0
+
+    init(me: IdentityHash, world: AppWorld, hold: Duration) {
+        self.me = me
+        self.world = world
+        self.hold = hold
+    }
+
+    func setActive(_ active: Bool) {
+        guard active != isActive else { return }
+        isActive = active
+        if active {
+            world.fabric.setOnline(me, true)
+        } else {
+            stopIfIdle()
+        }
+    }
+
+    func holdAfterPhotoPost() async {
+        guard hold > .zero else { return }
+        holdsAsked += 1
+        photoHolds += 1
+        try? await world.clock.sleep(for: hold)
+        photoHolds -= 1
+        stopIfIdle()
+    }
+
+    private func stopIfIdle() {
+        guard !ended, !isActive, photoHolds == 0 else { return }
+        world.fabric.setOnline(me, false)
+    }
+
+    /// The process quit: its holds end nothing.
+    func end() { ended = true }
+}
+
+extension AppPhone {
+    /// What another phone answered when asked for a blob directly.
+    enum Asked: Equatable {
+        case bytes(Data), refused, busy, unreachable
+    }
+
+    private func scope(of audience: Audience) -> SocialKernel.Scope {
+        switch audience {
+        case .friends: .circle(FriendsCircle.id(of: me))
+        case .everyone: .publicLog(me)
+        case let .group(id): .circle(id)
+        }
+    }
+
+    private var myPostIDs: Set<RecordID> {
+        store.withState { state in
+            Set(state.feed.records.values.map(\.envelope).filter { $0.author == me && $0.kind == .post }.map(\.id))
+        }
+    }
+
+    /// The composer: pick the audience, "Add photos" with these pictures, type, Post. Returns the
+    /// new post's id once the composer has handed it up.
+    @discardableResult
+    func post(photos: [Picture], text: String = "", to audience: Audience = .friends) async -> RecordID {
+        await post(picks: photos.map(\.source), text: text, to: audience)
+    }
+
+    /// The same with the picked files as given (one may not be an image).
+    @discardableResult
+    func post(picks: [Data], text: String = "", to audience: Audience = .friends) async -> RecordID {
+        store.send(.feed(.composer(.audienceSelected(scope(of: audience)))))
+        await pick(picks)
+        return await tapPost(text: text)
+    }
+
+    /// The composer's "Add photos": these files are picked, and the strip fills.
+    func pick(_ picks: [Data]) async {
+        store.send(.feed(.composer(.photosPicked(picks))))
+        _ = await poll { await MainActor.run { self.store.withState { $0.feed.composer.encodingCount == 0 } } }
+    }
+
+    /// Type (if anything) and tap Post on the composer as it stands. Returns the new post's id.
+    @discardableResult
+    func tapPost(text: String = "") async -> RecordID {
+        let before = myPostIDs
+        if !text.isEmpty { store.send(.feed(.composer(.binding(.set(\.text, text))))) }
+        store.send(.feed(.composer(.postTapped)))
+        _ = await poll { await MainActor.run { !self.myPostIDs.subtracting(before).isEmpty } }
+        guard let id = myPostIDs.subtracting(before).first else {
+            Issue.record("\(name)'s photo post was not published: \(composerError ?? composerPhotoError ?? "no error shown")")
+            return RecordID(unchecked: Data(count: RecordID.length))
+        }
+        return id
+    }
+
+    /// The line under the composer's photo strip, and under its text.
+    var composerPhotoError: String? { store.withState { $0.feed.composer.photoError } }
+    var composerError: String? { store.withState { $0.feed.composer.error } }
+
+    /// The feed scrolls so that these posts are on screen (the screen reports its photo posts).
+    func scrollTo(_ posts: RecordID...) {
+        store.send(.feed(.postsVisible(posts)))
+    }
+
+    /// Tap photo `photo` of `post` in the feed: the viewer opens on it.
+    func open(photo: Int = 0, of post: RecordID) {
+        store.send(.feed(.photoTapped(post, index: photo)))
+    }
+
+    func closeViewer() { store.send(.viewerClosed) }
+
+    /// A post's photos as some screen of mine shows them (the feed, else the open group page).
+    private func shownPhotos(of post: RecordID) -> [MediaItem]? {
+        store.withState { $0.feed.items[id: post]?.media ?? $0.groups.detail?.items[id: post]?.media }
+    }
+
+    private func choice(of post: RecordID, photo: Int) -> PhotoTiers.Choice? {
+        guard let items = shownPhotos(of: post), items.indices.contains(photo) else { return nil }
+        return store.withState { state in
+            let inViewer = state.viewer?.post == post && state.viewer?.index == photo
+            return PhotoTiers.choose(items[photo], for: inViewer ? .viewer : .tile,
+                                     held: state.media.held, failed: state.media.failed)
+        }
+    }
+
+    /// What I see for photo `photo` of `post`: nil when no screen of mine shows that photo;
+    /// "placeholder" when only the blur is drawn; else the tier drawn ("thumb", "screen", "full"):
+    /// what the tile chooses (`PhotoTiers.choose`, in the viewer when it is open on that photo),
+    /// with its bytes read back through this phone's `PhotoReader` and hashed. "unreadable" when the
+    /// app says it holds a tier whose bytes are not there or are not that tier's.
+    func shownTier(of post: RecordID, photo: Int = 0) async -> String? {
+        guard let choice = choice(of: post, photo: photo) else { return nil }
+        guard let tier = choice.show else { return "placeholder" }
+        guard let bytes = await photoReader.data(tier.hash), Data(SHA256.hash(data: bytes)) == tier.hash,
+              bytes.count == tier.size
+        else { return "unreadable" }
+        return tier.name
+    }
+
+    /// Whether the photo shows the small retry mark (a tier it wants failed).
+    func hasRetryMark(of post: RecordID, photo: Int = 0) -> Bool {
+        !(choice(of: post, photo: photo)?.retry.isEmpty ?? true)
+    }
+
+    /// Tap the retry mark.
+    func tapRetry(of post: RecordID, photo: Int = 0) {
+        for blob in choice(of: post, photo: photo)?.retry ?? [] { store.send(.media(.retryTapped(blob))) }
+    }
+
+    /// The photos of a post as my record store holds it (shown or not).
+    func photos(of post: RecordID) async -> [MediaItem] {
+        guard let record = try? await recordStore.record(post) else { return [] }
+        return record.decode(PostBody.self)?.body.media ?? []
+    }
+
+    /// Whether this device's photo files include `blob`.
+    func holds(_ blob: BlobID) async -> Bool {
+        (await blobStore.held()).contains(blob)
+    }
+
+    /// Asks `other`'s phone for a blob directly, as anyone on the network can.
+    func ask(_ other: AppPhone, for blob: BlobID, of record: RecordID, upTo maxBytes: Int = 1_000_000) async -> Asked {
+        do {
+            return .bytes(try await mesh.fetchBlob(blob, record, other.me, maxBytes) { _, _ in })
+        } catch let error as BlobFetchError {
+            return error == .busy ? .busy : .refused
+        } catch {
+            return .unreachable
+        }
+    }
+
+    /// Lock the phone: the app goes to the background. Off the air at once, unless a photo post's
+    /// hold is running (`PhoneRadio`), in which case off the air when it ends.
+    func lockPhone() { radio.setActive(false) }
+    /// Unlock: the app is in front again and on the air.
+    func unlockPhone() { radio.setActive(true) }
+
+    /// Whether the phone is on the air.
+    var isOnAir: Bool {
+        get async { await mesh.isOnline() }
+    }
+
+    /// How many times this launch asked for the hold after a photo post.
+    var holdsAsked: Int { radio.holdsAsked }
+
+    /// Blob requests I made that reached an online phone, whatever the answer.
+    var blobAsks: [InMemoryFabric.BlobAsk] { world.fabric.blobRequests.filter { $0.requester == me } }
 }

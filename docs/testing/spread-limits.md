@@ -125,3 +125,109 @@ And, specific to this model:
 - members never join or leave during the run, and every phone knows every member (except the
   100,000 rows, above);
 - what a real hub and real radios do at these sizes can only be learned on devices.
+
+## Photos
+
+A photo post spreads as any post does, and its thumbnail goes with it. The larger sizes are fetched
+by each phone that looks at the photo, from a phone that holds them. This section asks who that
+phone is in a large group, and whether the author's phone can carry it. The scenarios at a dozen
+phones are in `docs/testing/photo-scenarios.md`.
+
+### The model
+
+`PhotoViewing` in `SpreadSimulationTests.swift`, run after `SpreadSimulation` on the same members
+and sessions, in seconds. It drives the real `BlobRules.candidates` and reads the real
+`MediaLimits`; the rest is model.
+
+- Each member who got the post looks at its photo with probability one half, at a random second of
+  the minute the post arrived. The thumbnail came with the post.
+- The viewer's phone asks its candidates in order: the phone the post came from, six others chosen
+  by hash, the author last (the group is above 64). A candidate that is not open is skipped. One
+  that does not hold the screen size refuses. One already serving four says busy. Otherwise it
+  serves, which takes 2 seconds, and the viewer then holds the size and serves it in turn.
+- If nobody gave it and someone was busy, the phone asks again after 2, 5 and 15 seconds. After
+  that the fetch has failed. A failed fetch is tried again when one of its candidates opens while
+  the viewer is still open, and when the viewer next opens the app.
+- Only the author holds the screen size at the start. "Always on" keeps the author's phone open for
+  the whole three days (a Mac left running, or an author who keeps the app open).
+
+### The table
+
+Three days after the post. Print it again with `SPREAD_REPORT=1 swift test --filter
+publishPhotoTable` (about 6 minutes).
+
+| Members | Group | Author's phone | Runs | Viewers | Got it while looking | Got it within 3 days | Served by the author | Asked the author | Median wait | 95th percentile wait | Author's busiest minute: served | asked | Author said busy |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 100 | busy | as any member's | 40 | 2,026 | 5.9% | 61.0% | 32.2% | 32.2% | 26.9 h | 54.1 h | 5 | 6 | 1 |
+| 100 | busy | always on | 40 | 2,026 | 100.0% | 100.0% | 88.6% | 88.6% | 2 s | 2 s | 3 | 3 | 0 |
+| 100 | quiet | as any member's | 40 | 1,996 | 1.3% | 3.9% | 3.5% | 3.5% | 11.6 h | 48.3 h | 3 | 3 | 0 |
+| 100 | quiet | always on | 40 | 1,996 | 100.0% | 100.0% | 94.5% | 94.5% | 2 s | 2 s | 2 | 2 | 0 |
+| 1,000 | busy | as any member's | 4 | 2,047 | 6.0% | 56.1% | 28.0% | 28.3% | 26.2 h | 53.4 h | 14 | 32 | 195 |
+| 1,000 | busy | always on | 4 | 2,047 | 100.0% | 100.0% | 76.7% | 76.7% | 2 s | 2 s | 6 | 6 | 0 |
+| 1,000 | quiet | as any member's | 4 | 2,032 | 1.3% | 3.2% | 2.5% | 2.5% | 10.6 h | 45.0 h | 5 | 6 | 1 |
+| 1,000 | quiet | always on | 4 | 2,032 | 100.0% | 100.0% | 79.8% | 79.8% | 2 s | 2 s | 5 | 5 | 0 |
+| 10,000 | busy | as any member's | 1 | 5,005 | 6.6% | 32.0% | 10.3% | 22.2% | 28.2 h | 54.8 h | 38 | 326 | 3,266 |
+| 10,000 | busy | always on | 1 | 5,005 | 100.0% | 100.0% | 66.0% | 66.0% | 2 s | 2 s | 25 | 26 | 2 |
+| 10,000 | quiet | as any member's | 1 | 4,982 | 0.8% | 2.7% | 2.2% | 2.7% | 16.2 h | 43.7 h | 17 | 79 | 207 |
+| 10,000 | quiet | always on | 1 | 4,982 | 100.0% | 100.0% | 70.9% | 70.9% | 2 s | 2 s | 15 | 15 | 1 |
+
+"Viewers" is summed over the runs. The shares are of viewers. The waits are over the viewers who
+got it.
+
+### What it shows
+
+- **The thumbnail costs nothing extra.** In a group of 1,000, busy or quiet, every phone that got
+  the post got its thumbnail in the same exchange; no thumbnail was fetched on its own.
+- **When the author's phone is open as rarely as anyone's, most people who look see only the
+  thumbnail.** In a busy group about 6 viewers in 100 get the screen size while they are looking.
+  Within three days 56 to 61 in 100 have it at 100 and 1,000 members, and 32 in 100 at 10,000; the
+  typical wait is a day. In a quiet group about 1 in 100 get it while looking and 3 or 4 in 100
+  within three days. The cause is that only a phone that has looked at the photo holds the screen
+  size, and the eight phones a viewer asks are almost never open at the same moment as the viewer.
+  This is the spec's known limit (no holder reachable) at the size where it is the usual case, not
+  the rare one.
+- **When the author's phone stays on, everyone gets it in 2 seconds, and the author's phone serves
+  most of them:** 89 to 95 in 100 at 100 members, 77 to 80 at 1,000, 66 to 71 at 10,000. The order
+  of asking works as designed (nobody was served by the author while another of their candidates
+  could have served), but the candidates before the author can rarely serve.
+- **The author's phone is not overwhelmed when it stays on.** Its busiest minute at 10,000 members
+  was 25 transfers; four at once at 2 seconds each allows 120. It said "busy" twice.
+- **It is overwhelmed when it opens rarely in a busy group of 10,000.** Viewers pile up while it is
+  away. In its busiest minute 326 phones asked it and 38 were served; it said "busy" 3,266 times
+  over the three days, and fewer than half of the phones that asked it got the photo from it
+  (22.2% asked, 10.3% served). At 1,000 it said "busy" 195 times and nearly everyone who asked was
+  served.
+
+### The guards in the normal suite
+
+| Guard | Requirement | Measured |
+|---|---|---|
+| `thumbsCostNoExtraFetches` | 1,000 members, busy and quiet: no thumbnail fetched on its own, and the post reached at least 95% | 0 and 0; the post reached 100% and 99% |
+| `theAuthorIsNeverAskedByMoreThanHalfTheViewersAtAThousand`, author's phone as any member's | busy 1,000, 4 runs: at most half the viewers ask the author | 34.0% (675 of 1,988) |
+| the same, author's phone always on | everyone gets it; nobody is served by the author while another candidate could serve; at least 300 are served by others; at most half ask the author | all 1,988 got it; 0; 436; **78.1% (1,552 of 1,988): fails, recorded as a known issue** |
+
+The first row of the author guard is the plan's figure. It holds, but not because of whom a phone
+asks first: with the order of asking inverted in `BlobRules.candidates` it still measures 35.5%,
+because an author's phone that is open 2% of the day is rarely found by anyone. The always-on rows
+are the ones that depend on the order, and they fail when it is inverted (436 served needlessly by
+the author, 0 by others). The last figure fails as the code stands. It was not loosened: it is
+wrapped in `withKnownIssue` with the reason, and the remedy (the spec's next step: seeds fetch the
+screen size when they receive the post, so that the phones asked first can serve) is a design
+decision.
+
+`thumbsCostNoExtraFetches` checks a premise of the model (`thumbsTravelWithThePost`), which the
+real phones are held to by `PhotoScenarios.thumbsArriveWithTheForwardedPost`. With the premise
+switched off it counts 999 and 989 separate fetches.
+
+### What the photo model leaves out
+
+- A push waking a sleeping candidate. A request to a sleeping phone opens a Link, which the hub
+  pushes; the library does not act on a pushed link request, but the push may wake the app in time
+  for a later attempt. If it does, the "while looking" column is too low. This has to be measured
+  on devices before the second finding is taken as what people will see.
+- A transfer cut off when either phone closes; real transfer time (a screen size of 300,000 bytes
+  over a slow link takes longer than 2 seconds, which raises how many are being served at once).
+- A viewer who scrolls past before the fetch starts; the full size; more than one photo in a post;
+  the screen sizes fetched ahead for the next two posts.
+- Members who looked earlier and whose cache has since dropped the photo.
+- Everything the spread model leaves out, above.
