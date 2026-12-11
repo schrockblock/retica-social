@@ -334,6 +334,9 @@ public struct FriendsFeature {
                 case .joinGroup:
                     // The parent's Groups tab carries out a join from a profile's group card.
                     return .none
+                case .postsVisible, .openPhoto:
+                    // The parent owns photos (what to fetch, the viewer); it reads these here.
+                    return .none
                 }
 
             case .path:

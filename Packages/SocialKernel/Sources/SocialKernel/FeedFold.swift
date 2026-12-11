@@ -14,10 +14,14 @@ public struct FeedItem: Equatable, Sendable, Identifiable {
     public var reactions: [String: Int]
     /// My current reaction, if any.
     public var myReaction: String?
+    /// The post's photos, in the order the author picked them. Empty for a text post, and for a
+    /// post whose photos were not valid (see `FeedFold`).
+    public var media: [MediaItem]
 
     public init(
         id: RecordID, author: IdentityHash, scope: Scope, text: String, sortTime: UInt64,
-        comments: [FeedComment] = [], reactions: [String: Int] = [:], myReaction: String? = nil
+        comments: [FeedComment] = [], reactions: [String: Int] = [:], myReaction: String? = nil,
+        media: [MediaItem] = []
     ) {
         self.id = id
         self.author = author
@@ -27,6 +31,7 @@ public struct FeedItem: Equatable, Sendable, Identifiable {
         self.comments = comments
         self.reactions = reactions
         self.myReaction = myReaction
+        self.media = media
     }
 }
 
@@ -58,10 +63,14 @@ public struct FeedComment: Equatable, Sendable, Identifiable {
 /// - Order: descending `min(issuedAt, receivedAt)`, ties by descending record id. Comments
 ///   ascending by the same clamped time, ties by ascending id.
 /// - A record id seen twice counts once, with the earlier `receivedAt`.
+/// - Photos: a post carries its `media` when every photo is valid (`MediaItem.isValid`) and there
+///   are at most `maxPhotos`. Otherwise the photos are left out: the post shows as text when it
+///   has text, and is dropped when it has none.
 public enum FeedFold {
     public static func items(
         me: IdentityHash,
         records: [(RecordEnvelope, receivedAt: UInt64)],
+        maxPhotos: Int = MediaLimits.standard.maxPhotos,
         canRead: (Scope) -> Bool
     ) -> [FeedItem] {
         var byID: [RecordID: (envelope: RecordEnvelope, receivedAt: UInt64)] = [:]
@@ -92,9 +101,15 @@ public enum FeedFold {
             switch envelope.kind {
             case .post:
                 guard let record = envelope.decode(PostBody.self) else { continue }
+                var media = record.body.media
+                if media.count > maxPhotos || !media.allSatisfy(\.isValid) {
+                    // Photos I cannot trust: the words still count, a post of nothing else does not.
+                    guard !record.body.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+                    media = []
+                }
                 posts[envelope.id] = FeedItem(
                     id: envelope.id, author: envelope.author, scope: envelope.scope,
-                    text: record.body.text, sortTime: time)
+                    text: record.body.text, sortTime: time, media: media)
             case .comment:
                 guard let record = envelope.decode(CommentBody.self) else { continue }
                 comments.append((record.body.post, envelope.scope, FeedComment(
@@ -142,5 +157,23 @@ public enum FeedFold {
     /// The person's own posts, in feed order.
     public static func timeline(of person: IdentityHash, in items: [FeedItem]) -> [FeedItem] {
         items.filter { $0.author == person }
+    }
+
+    /// The posts whose screen-size photos a screen showing `visible` should have: the photo posts
+    /// among `visible`, in the order of `items`, then the next `prefetchBelow` photo posts below
+    /// the lowest of them. Text posts never count, and with no photo post visible nothing does.
+    public static func photoPosts(visible: Set<RecordID>, in items: [FeedItem], prefetchBelow: Int) -> [RecordID] {
+        var onScreen: [RecordID] = []
+        var ahead: [RecordID] = []
+        for item in items where !item.media.isEmpty {
+            if visible.contains(item.id) {
+                onScreen.append(item.id)
+                // Only what lies below the lowest visible photo post is fetched ahead.
+                ahead = []
+            } else if !onScreen.isEmpty, ahead.count < prefetchBelow {
+                ahead.append(item.id)
+            }
+        }
+        return onScreen + ahead
     }
 }

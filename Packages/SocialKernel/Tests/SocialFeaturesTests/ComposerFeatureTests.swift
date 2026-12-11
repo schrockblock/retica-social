@@ -1,8 +1,10 @@
 import Foundation
+import CryptoKit
 import Testing
 import ComposableArchitecture
 import SocialKernel
 import SocialNotify
+import SocialStore
 @testable import SocialFeatures
 
 /// Shared by the feed lane's reducer tests (Composer, PostDetail, Feed).
@@ -24,6 +26,73 @@ enum FeedUITestKit {
 
     static func friends(_ person: IdentityHash) -> SocialKernel.Scope {
         .circle(FriendsCircle.id(of: person))
+    }
+
+    /// A photo as the encoder would hand it back: one deterministic blob per tier, named by its
+    /// real SHA-256, so a blob store's `put` returns the id the post names.
+    static func encoded(_ seed: UInt8, tiers: [String] = ["thumb", "screen", "full"]) -> EncodedPhoto {
+        var blobs: [BlobID: Data] = [:]
+        var entries: [MediaTier] = []
+        for (index, name) in tiers.enumerated() {
+            let bytes = Data([seed, UInt8(index)] + Array(name.utf8))
+            let hash = Data(SHA256.hash(data: bytes))
+            blobs[hash] = bytes
+            entries.append(MediaTier(name: name, hash: hash, size: bytes.count, type: MediaTier.jpeg))
+        }
+        return EncodedPhoto(item: MediaItem(w: 40, h: 30, ph: Data([seed, 1, 2, 3, 4]), tiers: entries),
+                            blobs: blobs)
+    }
+
+    /// The picked file a fake encoder turns into `encoded(seed)`.
+    static func pick(_ seed: UInt8) -> Data { Data([seed]) }
+
+    /// A picked file no encoder can read.
+    static let unreadablePick = Data("not an image".utf8)
+
+    /// Encodes `pick(seed)` as `encoded(seed)` and anything else as nil. A seed in `held` waits
+    /// until its gate opens, so a test can make an earlier pick finish after a later one.
+    static func encoder(held: [UInt8: Gate] = [:]) -> PhotoEncoder {
+        PhotoEncoder(encode: { source, _ in
+            guard source.count == 1, let seed = source.first else { return nil }
+            if let gate = held[seed] { await gate.wait() }
+            return encoded(seed)
+        })
+    }
+}
+
+/// Runs `base` and shows every action to `watch` the moment the store processes it (before `base`
+/// reduces it), so a test can see what a feature handed up and what was true at that instant.
+struct Watched<Base: Reducer>: Reducer {
+    let base: Base
+    let watch: @Sendable (Base.Action) -> Void
+
+    init(base: Base, watch: @escaping @Sendable (Base.Action) -> Void) {
+        self.base = base
+        self.watch = watch
+    }
+
+    var body: some Reducer<Base.State, Base.Action> {
+        Reduce { _, action in
+            watch(action)
+            return .none
+        }
+        base
+    }
+}
+
+/// Holds a fake until the test opens it.
+final class Gate: Sendable {
+    private let stream: AsyncStream<Void>
+    private let continuation: AsyncStream<Void>.Continuation
+
+    init() {
+        (stream, continuation) = AsyncStream<Void>.makeStream()
+    }
+
+    func open() { continuation.finish() }
+
+    func wait() async {
+        for await _ in stream {}
     }
 }
 
@@ -211,6 +280,294 @@ enum FeedUITestKit {
         await store.send(.postTapped) { $0.text = "" }
         let envelope = try #require(await receivePublish(store))
         #expect(envelope.scope == group)
+    }
+
+    // MARK: - Photos (plan 11, task 4)
+
+    typealias Draft = ComposerFeature.Draft
+
+    /// One `put` a composer made.
+    struct Put: Equatable, Sendable {
+        var id: BlobID
+        var tier: String
+        var record: RecordID
+        var author: IdentityHash
+        var mine: Bool
+    }
+
+    /// A blob store that keeps its bytes in memory and writes down every `put`.
+    func recordingBlobs(_ puts: LockIsolated<[Put]>) -> BlobStore {
+        var blobs = BlobStore.inMemory()
+        let inner = blobs.put
+        blobs.put = { bytes, tier, record, author, mine in
+            let id = try await inner(bytes, tier, record, author, mine)
+            puts.withValue { $0.append(Put(id: id, tier: tier, record: record, author: author, mine: mine)) }
+            return id
+        }
+        return blobs
+    }
+
+    func makePhotoStore(
+        _ state: ComposerFeature.State? = nil,
+        encoder: PhotoEncoder = FeedUITestKit.encoder(),
+        blobs: BlobStore = .inMemory(),
+        limits: MediaLimits = .standard,
+        onPublish: @escaping @Sendable () -> Void = {}
+    ) -> TestStoreOf<ComposerFeature> {
+        TestStore(initialState: state ?? ComposerFeature.State(me: me)) {
+            // Runs the moment the composer hands the post up, so a test can see what was true then.
+            Watched(base: ComposerFeature()) { action in
+                if case .delegate(.publish) = action { onPublish() }
+            }
+        } withDependencies: { [signer] in
+            $0.signer = signer
+            $0.date.now = FeedUITestKit.now
+            $0.uuid = .incrementing
+            $0.photoEncoder = encoder
+            $0.blobStore = blobs
+            $0.mediaLimits = limits
+        }
+    }
+
+    func draft(_ id: Int, _ seed: UInt8) -> Draft {
+        Draft(id: UUID(id), encoded: FeedUITestKit.encoded(seed))
+    }
+
+    /// The first pick is still being read when two more are chosen and finish first: the strip
+    /// still shows them in the order I picked them.
+    @Test func pickedPhotosAppearInOrder() async {
+        let slow = Gate()
+        let store = makePhotoStore(encoder: FeedUITestKit.encoder(held: [1: slow]))
+        await store.send(.photosPicked([FeedUITestKit.pick(1)])) {
+            $0.photoOrder = [UUID(0)]
+        }
+        await store.send(.photosPicked([FeedUITestKit.pick(2), FeedUITestKit.pick(3)])) {
+            $0.photoOrder = [UUID(0), UUID(1), UUID(2)]
+        }
+        await store.receive(\.photoEncoded) {
+            $0.photos = [draft(1, 2)]
+            $0.fitsOnePacket = false
+        }
+        await store.receive(\.photoEncoded) {
+            $0.photos = [draft(1, 2), draft(2, 3)]
+        }
+        #expect(!store.state.canPost)   // one is still being read
+        slow.open()
+        await store.receive(\.photoEncoded) {
+            $0.photos = [draft(0, 1), draft(1, 2), draft(2, 3)]
+        }
+        #expect(store.state.canPost)
+    }
+
+    /// Ten are taken without a word; the eleventh is dropped and I am told why.
+    @Test func theEleventhIsDroppedWithAMessage() async {
+        let store = makePhotoStore()
+        let ten = (1...10).map { FeedUITestKit.pick(UInt8($0)) }
+        await store.send(.photosPicked(ten)) {
+            $0.photoOrder = (0..<10).map { UUID($0) }
+        }
+        for index in 0..<10 {
+            await store.receive(\.photoEncoded) {
+                $0.photos.append(draft(index, UInt8(index + 1)))
+                $0.fitsOnePacket = false
+            }
+        }
+        #expect(store.state.photoError == nil)
+        await store.send(.photosPicked([FeedUITestKit.pick(11)])) {
+            $0.photoError = "You can add up to 10 photos."
+        }
+        #expect(store.state.photos.count == 10)
+    }
+
+    /// Picking past the limit in one go keeps the first ones, in order, up to the limit.
+    @Test func aPickThatOverflowsKeepsTheFirstOnesUpToTheLimit() async {
+        var limits = MediaLimits.standard
+        limits.maxPhotos = 2
+        let store = makePhotoStore(limits: limits)
+        await store.send(.photosPicked([1, 2, 3].map(FeedUITestKit.pick))) {
+            $0.photoOrder = [UUID(0), UUID(1)]
+            $0.photoError = "You can add up to 2 photos."
+        }
+        await store.receive(\.photoEncoded) {
+            $0.photos = [draft(0, 1)]
+            $0.fitsOnePacket = false
+        }
+        await store.receive(\.photoEncoded) {
+            $0.photos = [draft(0, 1), draft(1, 2)]
+        }
+    }
+
+    @Test func anUnreadablePickIsDroppedAndTheRestKept() async {
+        let store = makePhotoStore()
+        await store.send(.photosPicked([FeedUITestKit.pick(1), FeedUITestKit.unreadablePick, FeedUITestKit.pick(2)])) {
+            $0.photoOrder = [UUID(0), UUID(1), UUID(2)]
+        }
+        await store.receive(\.photoEncoded) {
+            $0.photos = [draft(0, 1)]
+            $0.fitsOnePacket = false
+        }
+        await store.receive(\.photoEncoded) {
+            $0.photoOrder = [UUID(0), UUID(2)]
+            $0.photoError = "One photo couldn't be read."
+        }
+        await store.receive(\.photoEncoded) {
+            $0.photos = [draft(0, 1), draft(2, 2)]
+        }
+        #expect(store.state.canPost)
+    }
+
+    @Test func removeTakesOneOut() async {
+        var state = ComposerFeature.State(me: me)
+        state.photos = [draft(0, 1), draft(1, 2), draft(2, 3)]
+        state.photoOrder = [UUID(0), UUID(1), UUID(2)]
+        state.fitsOnePacket = false
+        let store = makePhotoStore(state)
+        await store.send(.removePhotoTapped(UUID(1))) {
+            $0.photos = [draft(0, 1), draft(2, 3)]
+            $0.photoOrder = [UUID(0), UUID(2)]
+        }
+        await store.send(.removePhotoTapped(UUID(0))) {
+            $0.photos = [draft(2, 3)]
+            $0.photoOrder = [UUID(2)]
+        }
+        // The last one out: an empty composer says the reassuring thing again, and cannot post.
+        await store.send(.removePhotoTapped(UUID(2))) {
+            $0.photos = []
+            $0.photoOrder = []
+            $0.fitsOnePacket = true
+        }
+        #expect(!store.state.canPost)
+    }
+
+    @Test func aPhotoAloneCanBePosted() async throws {
+        let store = makePhotoStore()
+        #expect(!store.state.canPost)
+        await store.send(.photosPicked([FeedUITestKit.pick(7)])) {
+            $0.photoOrder = [UUID(0)]
+        }
+        await store.receive(\.photoEncoded) {
+            $0.photos = [draft(0, 7)]
+            $0.fitsOnePacket = false
+        }
+        #expect(store.state.text.isEmpty)
+        #expect(store.state.canPost)
+        await store.send(.postTapped) {
+            $0.isPosting = true
+        }
+        await store.receive(\.posted) {
+            $0.isPosting = false
+            $0.photos = []
+            $0.photoOrder = []
+            $0.fitsOnePacket = true
+        }
+        let envelope = try #require(await receivePublish(store))
+        let body = try #require(envelope.decode(PostBody.self)).body
+        #expect(body.text == "")
+        #expect(body.media == [FeedUITestKit.encoded(7).item])
+        #expect(body.blobs.isEmpty)
+        #expect(envelope.kind == .post)
+        #expect(envelope.scope == FeedUITestKit.friends(me))
+    }
+
+    /// Every tier of every photo is in the blob store, marked mine and tied to the post, by the
+    /// time the post is handed up to be sent: a reader who pulls it at once can be served.
+    @Test func postingStoresEveryTierAsMineBeforePublishing() async throws {
+        let puts = LockIsolated<[Put]>([])
+        let putsAtPublish = LockIsolated<[Put]?>(nil)
+        let blobs = recordingBlobs(puts)
+        var state = ComposerFeature.State(me: me)
+        state.text = "Look"
+        state.photos = [draft(0, 1), draft(1, 2)]
+        state.photoOrder = [UUID(0), UUID(1)]
+        state.fitsOnePacket = false
+        let store = makePhotoStore(state, blobs: blobs, onPublish: { putsAtPublish.setValue(puts.value) })
+        store.exhaustivity = .off
+        await store.send(.postTapped)
+        let envelope = try #require(await receivePublish(store))
+        let media = try #require(envelope.decode(PostBody.self)).body.media
+        #expect(media == [FeedUITestKit.encoded(1).item, FeedUITestKit.encoded(2).item])
+
+        let expected = media.flatMap { item in
+            item.tiers.map { Put(id: $0.hash, tier: $0.name, record: envelope.id, author: me, mine: true) }
+        }
+        #expect(expected.count == 6)
+        #expect(putsAtPublish.value == expected)
+        #expect(await blobs.held() == Set(expected.map(\.id)))
+        #expect(await blobs.rows().allSatisfy(\.mine))
+        for tier in media.flatMap(\.tiers) {
+            #expect(await blobs.refs(tier.hash) == [envelope.id])
+        }
+    }
+
+    @Test func postingClearsTheDrafts() async throws {
+        var state = ComposerFeature.State(me: me)
+        state.text = "Two from today"
+        state.photos = [draft(0, 1), draft(1, 2)]
+        state.photoOrder = [UUID(0), UUID(1)]
+        state.photoError = "One photo couldn't be read."
+        state.fitsOnePacket = false
+        let store = makePhotoStore(state)
+        await store.send(.postTapped) {
+            $0.isPosting = true
+        }
+        await store.receive(\.posted) {
+            $0.isPosting = false
+            $0.text = ""
+            $0.photos = []
+            $0.photoOrder = []
+            $0.photoError = nil
+            $0.fitsOnePacket = true
+        }
+        _ = try #require(await receivePublish(store))
+        #expect(!store.state.canPost)
+    }
+
+    /// The blob store refuses: nothing is published, and the text and photos are still there.
+    @Test func aFailedStoreKeepsTheDraftsAndPublishesNothing() async {
+        struct Full: Error {}
+        var blobs = BlobStore.inMemory()
+        blobs.put = { _, _, _, _, _ in throw Full() }
+        var state = ComposerFeature.State(me: me)
+        state.text = "Look"
+        state.photos = [draft(0, 1)]
+        state.photoOrder = [UUID(0)]
+        state.fitsOnePacket = false
+        let store = makePhotoStore(state, blobs: blobs)
+        await store.send(.postTapped) {
+            $0.isPosting = true
+        }
+        await store.receive(\.postFailed) {
+            $0.isPosting = false
+            $0.error = ComposerFeature.photoStoreFailedMessage
+        }
+        #expect(store.state.photos.count == 1)
+        #expect(store.state.text == "Look")
+        // Exhaustive store: a published delegate would fail the test here.
+    }
+
+    /// A second tap while the tiers are being stored does not publish the post twice.
+    @Test func aSecondTapWhilePostingDoesNothing() async {
+        var state = ComposerFeature.State(me: me)
+        state.photos = [draft(0, 1)]
+        state.photoOrder = [UUID(0)]
+        state.fitsOnePacket = false
+        state.isPosting = true
+        let store = makePhotoStore(state)
+        #expect(!store.state.canPost)
+        await store.send(.postTapped)
+    }
+
+    /// With a photo the post is never one packet, whatever the text.
+    @Test func aPhotoPostNeverFitsOnePacket() async {
+        var state = ComposerFeature.State(me: me)
+        state.photos = [draft(0, 1)]
+        state.photoOrder = [UUID(0)]
+        state.fitsOnePacket = false
+        let store = makePhotoStore(state)
+        await store.send(.binding(.set(\.text, "hi"))) {
+            $0.text = "hi"
+        }
+        #expect(!store.state.fitsOnePacket)
     }
 
     @Test func losingTheChosenGroupFallsBackToFriends() async {

@@ -58,11 +58,28 @@ public struct AppFeature {
         case feed, friends, groups, me
     }
 
+    /// The full-screen photo viewer: one post's photos, and the one showing.
+    public struct PhotoViewer: Equatable, Sendable {
+        public var post: RecordID
+        public var items: [MediaItem]
+        public var index: Int
+
+        public init(post: RecordID, items: [MediaItem], index: Int) {
+            self.post = post
+            self.items = items
+            self.index = index
+        }
+    }
+
     @ObservableState
     public struct State: Equatable {
         public var me: IdentityHash
         /// nil until onboarding completes (or my profile record is found).
         public var displayName: String?
+        /// Which photo blobs are held, being fetched or failed: what every photo tile reads.
+        public var media = MediaFeature.State()
+        /// The photo viewer, when a photo is open. Presented over everything else.
+        public var viewer: PhotoViewer?
         public var tab: Tab = .feed
         /// True once the stored records were loaded and sync started.
         public var isLaunched = false
@@ -161,6 +178,16 @@ public struct AppFeature {
         case push(PushRouting.Action)
         case profile(PresentationAction<ProfileFeature.Action>)
         case profilePath(StackActionOf<ProfileFeature>)
+        case media(MediaFeature.Action)
+        /// A photo was tapped on a screen with no photo action of its own (the group page): open
+        /// the viewer on that post at that photo. Feed, profile and post pages send their own
+        /// `photoTapped`, which arrives here as a delegate and does the same.
+        case photoTapped(RecordID, index: Int)
+        /// The photo posts on screen on the open group page (any order).
+        case groupPostsVisible([RecordID])
+        /// The viewer settled on another of the post's photos.
+        case viewerPaged(Int)
+        case viewerClosed
     }
 
     @Dependency(\.recordStore) var recordStore
@@ -172,6 +199,7 @@ public struct AppFeature {
     @Dependency(\.blockStore) var blockStore
     @Dependency(\.blockedPeople) var blockedPeople
     @Dependency(\.spreadLimits) var spreadLimits
+    @Dependency(\.mediaLimits) var mediaLimits
 
     public init() {}
 
@@ -191,9 +219,11 @@ public struct AppFeature {
         ComposableArchitecture.Scope(state: \.meProfile, action: \.meProfile) { ProfileFeature() }
         ComposableArchitecture.Scope(state: \.relays, action: \.relays) { RelaySettingsFeature() }
         ComposableArchitecture.Scope(state: \.blocked, action: \.blocked) { BlockedFeature() }
+        ComposableArchitecture.Scope(state: \.media, action: \.media) { MediaFeature() }
         Reduce { state, action in
             let effect = reduceRoot(&state, action)
             Self.showPagingOnGroupPage(&state)
+            Self.closeViewerIfGone(&state)
             guard Self.mayChangeSnapshot(action) else { return effect }
             return .merge(effect, writeSnapshot(&state))
         }
@@ -271,6 +301,8 @@ public struct AppFeature {
             return .merge(
                 keys, friendsEffect, feedEffect, groupsFriends, groupsPeople, groupsEffect, readable, names,
                 friendsToSync,
+                // Media loads what it holds and starts serving photos as sync starts.
+                tellMedia(.start),
                 run(SyncFeature(), &state.sync, .start, Action.sync),
                 announce(state.displayName)
             )
@@ -299,8 +331,13 @@ public struct AppFeature {
             return .merge(catchUp, joins)
 
         case let .sync(.mesh(.peerReachable(peer))):
-            // A join waiting on this person pulls again.
-            return run(GroupsFeature(), &state.groups, .peerReachable(peer), Action.groups)
+            // A join waiting on this person pulls again; a photo that failed is asked for again.
+            return .merge(
+                run(GroupsFeature(), &state.groups, .peerReachable(peer), Action.groups),
+                tellMedia(.peerReachable(peer)))
+
+        case .sync(.mesh(.transportOnline)):
+            return tellMedia(.transportOnline)
 
         case let .sync(.delegate(.membershipChanged(id))):
             // A public group I am in grew past the large limit while the app runs: start the
@@ -328,7 +365,10 @@ public struct AppFeature {
                 nameEffect = announce(name)
             }
             refreshProfiles(&state)
-            return .merge(keys, friendsEffect, feedEffect, groupsPeople, groupsEffect, nameEffect)
+            // A photo post taken back: its photos go too.
+            let retracted = Effect<Action>.merge(
+                retractedPhotoPosts(in: records, state).map { tellMedia(.retracted($0)) })
+            return .merge(keys, friendsEffect, feedEffect, groupsPeople, groupsEffect, nameEffect, retracted)
 
         case .sync:
             return .none
@@ -344,6 +384,10 @@ public struct AppFeature {
                 return run(SyncFeature(), &state.sync, .catchUp, Action.sync)
             case let .openProfile(person):
                 return present(person, &state)
+            case let .postsVisible(posts):
+                return tellMedia(.postsVisible(posts))
+            case let .openPhoto(post, index):
+                return openPhoto(post, index: index, &state)
             }
 
         case .feed:
@@ -404,6 +448,12 @@ public struct AppFeature {
         case let .friends(.path(.element(id: _, action: .delegate(.joinGroup(pointer, via))))):
             return joinGroup(pointer, via: via, &state)
 
+        case let .friends(.path(.element(id: _, action: .delegate(.postsVisible(posts))))):
+            return tellMedia(.postsVisible(posts))
+
+        case let .friends(.path(.element(id: _, action: .delegate(.openPhoto(post, index))))):
+            return openPhoto(post, index: index, &state)
+
         case .friends:
             return .none
 
@@ -434,7 +484,40 @@ public struct AppFeature {
                 return present(person, &state)
             }
 
+        // The post open on a group page: its photo actions are read here, where they are sent,
+        // because the group features in between pass on only what they know.
+        case let .groups(.detail(.presented(.post(.presented(.delegate(.postsVisible(posts))))))):
+            return tellMedia(.postsVisible(posts))
+
+        case let .groups(.detail(.presented(.post(.presented(.delegate(.openPhoto(post, index))))))):
+            return openPhoto(post, index: index, &state)
+
         case .groups:
+            return .none
+
+        // MARK: Photos
+
+        case .media:
+            return .none
+
+        case let .photoTapped(post, index):
+            return openPhoto(post, index: index, &state)
+
+        case let .groupPostsVisible(visible):
+            guard let items = state.groups.detail?.items else { return .none }
+            let posts = FeedFold.photoPosts(visible: Set(visible), in: Array(items),
+                                            prefetchBelow: mediaLimits.prefetchBelow)
+            return posts.isEmpty ? .none : tellMedia(.postsVisible(posts))
+
+        case let .viewerPaged(index):
+            guard let viewer = state.viewer, viewer.items.indices.contains(index), index != viewer.index else {
+                return .none
+            }
+            state.viewer?.index = index
+            return tellMedia(.photoOpened(viewer.post, index: index))
+
+        case .viewerClosed:
+            state.viewer = nil
             return .none
 
         // MARK: Profiles
@@ -490,7 +573,53 @@ public struct AppFeature {
         state.blocked.rows.insert(BlockedPerson(person: person, blockedAt: at), at: 0)
         effects.append(applyBlocked(&state))
         effects.append(.run { [blockStore] _ in try await blockStore.block(person, at) })
+        effects.append(tellMedia(.blocked(person)))
         return .merge(effects)
+    }
+
+    // MARK: - Photos
+
+    /// Hands `action` to `MediaFeature`, as an action of its own so the app target (and a test)
+    /// can see what media was told.
+    private func tellMedia(_ action: MediaFeature.Action) -> Effect<Action> {
+        .send(.media(action))
+    }
+
+    /// The photos of a post some screen is showing: from the feed (which every profile timeline is
+    /// cut from), else from the open group page. nil when no screen shows the post.
+    private static func photos(of post: RecordID, _ state: State) -> [MediaItem]? {
+        state.feed.items[id: post]?.media ?? state.groups.detail?.items[id: post]?.media
+    }
+
+    /// Opens the viewer on `post` at photo `index` and asks media for that photo's full size.
+    /// Nothing for a post no screen shows or a photo it does not have.
+    private func openPhoto(_ post: RecordID, index: Int, _ state: inout State) -> Effect<Action> {
+        guard let items = Self.photos(of: post, state), items.indices.contains(index) else { return .none }
+        state.viewer = PhotoViewer(post: post, items: items, index: index)
+        return tellMedia(.photoOpened(post, index: index))
+    }
+
+    /// The viewer closes when its post leaves every screen (retracted, its author blocked, its
+    /// group left).
+    static func closeViewerIfGone(_ state: inout State) {
+        guard let viewer = state.viewer, photos(of: viewer.post, state) == nil else { return }
+        state.viewer = nil
+    }
+
+    /// The posts with photos that `records` retract: each retract by the post's own author, in the
+    /// post's scope (the rule the fold applies), of a post I hold.
+    private func retractedPhotoPosts(in records: [RecordEnvelope], _ state: State) -> [RecordID] {
+        var posts: [RecordID] = []
+        for record in records where record.kind == .retract {
+            guard let target = record.decode(RetractBody.self)?.body.target,
+                  let post = state.feed.records[target]?.envelope,
+                  post.kind == .post, post.author == record.author, post.scope == record.scope,
+                  let body = post.decode(PostBody.self)?.body, !body.media.isEmpty,
+                  !posts.contains(target)
+            else { continue }
+            posts.append(target)
+        }
+        return posts
     }
 
     /// Unblocks `person`: what was hidden shows again. Friendship is not restored.
@@ -580,6 +709,10 @@ public struct AppFeature {
             return unblock(person, &state)
         case let .joinGroup(pointer, via):
             return joinGroup(pointer, via: via, &state)
+        case let .postsVisible(posts):
+            return tellMedia(.postsVisible(posts))
+        case let .openPhoto(post, index):
+            return openPhoto(post, index: index, &state)
         }
     }
 

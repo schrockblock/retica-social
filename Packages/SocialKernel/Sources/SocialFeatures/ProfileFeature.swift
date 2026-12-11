@@ -172,6 +172,10 @@ public struct ProfileFeature {
         case unblockTapped
         /// Join on one of their group cards.
         case joinGroupTapped(GroupPointer)
+        /// The timeline posts on screen now (any order; the screen reports its photo posts).
+        case postsVisible([RecordID])
+        /// A photo in a timeline card was tapped: the post, and which of its photos.
+        case photoTapped(RecordID, index: Int)
         case delegate(Delegate)
 
         public enum Confirmation: Equatable, Sendable {
@@ -193,6 +197,11 @@ public struct ProfileFeature {
             case unblock(IdentityHash)
             /// Join this public group, fetching it from `via` (the profile's person).
             case joinGroup(GroupPointer, via: IdentityHash)
+            /// The timeline's photo posts on screen, in order, then the next
+            /// `MediaLimits.prefetchBelow` photo posts below them. Never empty.
+            case postsVisible([RecordID])
+            /// Open the photo viewer on this post at this photo.
+            case openPhoto(RecordID, index: Int)
         }
     }
 
@@ -226,6 +235,7 @@ public struct ProfileFeature {
 
     @Dependency(\.signer) var signer
     @Dependency(\.date.now) var now
+    @Dependency(\.mediaLimits) var mediaLimits
 
     public init() {}
 
@@ -316,6 +326,18 @@ public struct ProfileFeature {
                       state.cardStatus(pointer) == .join
                 else { return .none }
                 return .send(.delegate(.joinGroup(pointer, via: state.person)))
+
+            case let .postsVisible(visible):
+                guard !state.isBlocked else { return .none }
+                let posts = FeedFold.photoPosts(visible: Set(visible), in: state.timeline,
+                                                prefetchBelow: mediaLimits.prefetchBelow)
+                return posts.isEmpty ? .none : .send(.delegate(.postsVisible(posts)))
+
+            case let .photoTapped(post, index):
+                guard !state.isBlocked, let item = state.timeline.first(where: { $0.id == post }),
+                      item.media.indices.contains(index)
+                else { return .none }
+                return .send(.delegate(.openPhoto(post, index: index)))
 
             case .delegate:
                 return .none

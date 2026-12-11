@@ -147,6 +147,10 @@ public struct FeedFeature {
         case postTapped(RecordID)
         case authorTapped(IdentityHash)
         case refreshPulled
+        /// The posts on screen now (any order; the screen reports its photo posts).
+        case postsVisible([RecordID])
+        /// A photo in a feed card was tapped: the post, and which of its photos.
+        case photoTapped(RecordID, index: Int)
         case delegate(Delegate)
 
         @CasePathable
@@ -156,10 +160,16 @@ public struct FeedFeature {
             /// Pull to refresh: ask everyone reachable for what I am missing.
             case catchUp
             case openProfile(IdentityHash)
+            /// The photo posts on screen, in feed order, then the next `MediaLimits.prefetchBelow`
+            /// photo posts below them: their screen-size photos are wanted. Never empty.
+            case postsVisible([RecordID])
+            /// Open the photo viewer on this post at this photo.
+            case openPhoto(RecordID, index: Int)
         }
     }
 
     @Dependency(\.date.now) var now
+    @Dependency(\.mediaLimits) var mediaLimits
 
     public init() {}
 
@@ -178,8 +188,23 @@ public struct FeedFeature {
             case let .detail(.presented(.delegate(.openProfile(person)))):
                 return .send(.delegate(.openProfile(person)))
 
+            case let .detail(.presented(.delegate(.postsVisible(posts)))):
+                return .send(.delegate(.postsVisible(posts)))
+
+            case let .detail(.presented(.delegate(.openPhoto(post, index)))):
+                return .send(.delegate(.openPhoto(post, index: index)))
+
             case .composer, .detail:
                 return .none
+
+            case let .postsVisible(visible):
+                let posts = FeedFold.photoPosts(visible: Set(visible), in: Array(state.items),
+                                                prefetchBelow: mediaLimits.prefetchBelow)
+                return posts.isEmpty ? .none : .send(.delegate(.postsVisible(posts)))
+
+            case let .photoTapped(post, index):
+                guard let item = state.items[id: post], item.media.indices.contains(index) else { return .none }
+                return .send(.delegate(.openPhoto(post, index: index)))
 
             case let .recordsStored(records):
                 state.merge(records)

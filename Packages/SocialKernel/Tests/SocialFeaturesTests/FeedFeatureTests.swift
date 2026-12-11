@@ -216,6 +216,114 @@ import SocialKernel
         await store.receive(\.delegate.openProfile, bob.identity)
     }
 
+    // MARK: - Photos (plan 11, task 4)
+
+    /// A store that also writes down everything the feed hands up.
+    func makeLoggedStore(_ state: FeedFeature.State, limits: MediaLimits = .standard)
+        -> (TestStoreOf<FeedFeature>, ActionLog<FeedFeature.Action.Delegate>) {
+        let log = ActionLog<FeedFeature.Action.Delegate>()
+        let store = TestStore(initialState: state) {
+            Watched(base: FeedFeature()) { action in
+                if case let .delegate(delegate) = action { log.append(delegate) }
+            }
+        } withDependencies: { [signer] in
+            $0.signer = signer
+            $0.date.now = FeedUITestKit.now
+            $0.mediaLimits = limits
+        }
+        store.exhaustivity = .off(showSkippedAssertions: false)
+        return (store, log)
+    }
+
+    func photoPost(_ seeds: [UInt8], text: String = "", by author: Signer, issuedAt: UInt64) throws -> RecordEnvelope {
+        try FeedUITestKit.envelope(PostBody(text: text, media: seeds.map { FeedUITestKit.encoded($0).item }),
+                                   kind: .post, scope: FeedUITestKit.friends(author.identity),
+                                   issuedAt: issuedAt, by: author)
+    }
+
+    /// Newest first: photo, text, photo, photo, photo, photo.
+    func mixedFeed(_ store: TestStoreOf<FeedFeature>) async throws -> (photos: [RecordEnvelope], text: RecordEnvelope) {
+        let p1 = try photoPost([1], by: ada, issuedAt: now - 1_000)
+        let text = try post("Words", by: bob, issuedAt: now - 2_000)
+        let p2 = try photoPost([2], by: ada, issuedAt: now - 3_000)
+        let p3 = try photoPost([3], by: bob, issuedAt: now - 4_000)
+        let p4 = try photoPost([4], by: ada, issuedAt: now - 5_000)
+        let p5 = try photoPost([5], by: bob, issuedAt: now - 6_000)
+        let all = [p1, text, p2, p3, p4, p5]
+        await store.send(.recordsStored(all.map { ReceivedRecord($0, receivedAt: $0.issuedAt) }))
+        #expect(store.state.items.map(\.id) == all.map(\.id))
+        return ([p1, p2, p3, p4, p5], text)
+    }
+
+    @Test func aPhotoPostShowsItsPhotosInTheFeed() async throws {
+        let store = makeStore(feedState())
+        let withPhotos = try photoPost([1, 2], text: "Two", by: ada, issuedAt: now - 1_000)
+        await store.send(.recordsStored([ReceivedRecord(withPhotos, receivedAt: now - 1_000)]))
+        #expect(store.state.items.first?.media == [FeedUITestKit.encoded(1).item, FeedUITestKit.encoded(2).item])
+    }
+
+    @Test func visiblePostsAreReportedWithTheNextTwoPhotoPosts() async throws {
+        let (store, log) = makeLoggedStore(feedState())
+        let feed = try await mixedFeed(store)
+        // On screen: the second photo post (the screen reports them in no particular order).
+        await store.send(.postsVisible([feed.photos[1].id]))
+        #expect(log.value == [.postsVisible([feed.photos[1], feed.photos[2], feed.photos[3]].map(\.id))])
+
+        log.clear()
+        await store.send(.postsVisible([feed.photos[3].id, feed.photos[0].id]))
+        // Both visible ones in feed order, then the one photo post left below the lower of them.
+        #expect(log.value == [.postsVisible([feed.photos[0], feed.photos[3], feed.photos[4]].map(\.id))])
+    }
+
+    /// The number of posts fetched ahead is `MediaLimits.prefetchBelow`.
+    @Test func theLookAheadIsTheLimitsNumber() async throws {
+        var limits = MediaLimits.standard
+        limits.prefetchBelow = 1
+        let (store, log) = makeLoggedStore(feedState(), limits: limits)
+        let feed = try await mixedFeed(store)
+        await store.send(.postsVisible([feed.photos[0].id]))
+        #expect(log.value == [.postsVisible([feed.photos[0], feed.photos[1]].map(\.id))])
+    }
+
+    @Test func textPostsAreNotReported() async throws {
+        let (store, log) = makeLoggedStore(feedState())
+        let feed = try await mixedFeed(store)
+        // Only a text post on screen: nothing is asked for, not even the photo posts below it.
+        await store.send(.postsVisible([feed.text.id]))
+        #expect(log.value.isEmpty)
+        // A text post beside a photo post: only photo posts are named.
+        await store.send(.postsVisible([feed.text.id, feed.photos[0].id]))
+        #expect(log.value == [.postsVisible([feed.photos[0], feed.photos[1], feed.photos[2]].map(\.id))])
+    }
+
+    @Test func tappingAPhotoAsksForTheViewerAtThatPhoto() async throws {
+        let (store, log) = makeLoggedStore(feedState())
+        let withPhotos = try photoPost([1, 2, 3], by: ada, issuedAt: now - 1_000)
+        let plain = try post("Words", by: bob, issuedAt: now - 2_000)
+        await store.send(.recordsStored([withPhotos, plain].map { ReceivedRecord($0, receivedAt: $0.issuedAt) }))
+        await store.send(.photoTapped(withPhotos.id, index: 2))
+        #expect(log.value == [.openPhoto(withPhotos.id, index: 2)])
+
+        // No such photo, a text post, a post not in the feed: nothing opens.
+        log.clear()
+        await store.send(.photoTapped(withPhotos.id, index: 3))
+        await store.send(.photoTapped(withPhotos.id, index: -1))
+        await store.send(.photoTapped(plain.id, index: 0))
+        await store.send(.photoTapped(RecordID(unchecked: Data(repeating: 9, count: RecordID.length)), index: 0))
+        #expect(log.value.isEmpty)
+    }
+
+    /// The open post reports itself and its taps through the feed.
+    @Test func theOpenPostsPhotosGoThroughTheFeed() async throws {
+        let (store, log) = makeLoggedStore(feedState())
+        let withPhotos = try photoPost([1, 2], by: ada, issuedAt: now - 1_000)
+        await store.send(.recordsStored([ReceivedRecord(withPhotos, receivedAt: now - 1_000)]))
+        await store.send(.postTapped(withPhotos.id))
+        await store.send(.detail(.presented(.postsVisible([withPhotos.id]))))
+        await store.send(.detail(.presented(.photoTapped(withPhotos.id, index: 1))))
+        #expect(log.value == [.postsVisible([withPhotos.id]), .openPhoto(withPhotos.id, index: 1)])
+    }
+
     @Test func profilesInStoredRecordsNameThePrompt() async throws {
         let store = makeStore(feedState())
         #expect(store.state.prompt == "What's on your mind, \(People.shortID(me))?")

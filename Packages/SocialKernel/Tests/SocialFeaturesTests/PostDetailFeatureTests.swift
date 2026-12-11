@@ -177,6 +177,41 @@ import SocialKernel
         await store.receive(\.delegate.openProfile, commenter)
     }
 
+    // MARK: - Photos (plan 11, task 4)
+
+    func photoPost() -> FeedItem {
+        var item = friendsPost()
+        item.media = [FeedUITestKit.encoded(1).item, FeedUITestKit.encoded(2).item]
+        return item
+    }
+
+    @Test func theOpenPhotoPostReportsItselfVisible() async {
+        let item = photoPost()
+        let store = makeStore(PostDetailFeature.State(me: me, item: item))
+        await store.send(.postsVisible([item.id]))
+        await store.receive(\.delegate.postsVisible, [item.id])
+    }
+
+    @Test func aTextPostReportsNothingVisible() async {
+        let item = friendsPost()
+        let store = makeStore(PostDetailFeature.State(me: me, item: item))
+        await store.send(.postsVisible([item.id]))
+        // Exhaustive store: a delegate would fail the test here.
+    }
+
+    @Test func tappingAPhotoAsksForTheViewerAtThatPhoto() async {
+        let item = photoPost()
+        let store = makeStore(PostDetailFeature.State(me: me, item: item))
+        await store.send(.photoTapped(item.id, index: 1))
+        await store.receive({ action in
+            guard case let .delegate(.openPhoto(post, index)) = action else { return false }
+            return post == item.id && index == 1
+        })
+        // No such photo, or another post: nothing opens.
+        await store.send(.photoTapped(item.id, index: 2))
+        await store.send(.photoTapped(myPost().id, index: 0))
+    }
+
     @Test func theAudienceBadgeNamesTheAudience() {
         let group = CircleID(unchecked: Data(repeating: 4, count: CircleID.length))
         #expect(PostDetailFeature.State(me: me, item: friendsPost()).audienceLabel == "Friends")

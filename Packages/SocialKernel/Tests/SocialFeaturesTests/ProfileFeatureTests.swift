@@ -274,6 +274,48 @@ private func profileEnvelope(_ body: ProfileBody, at: UInt64) throws -> RecordEn
         #expect(state.groupCards.isEmpty)
     }
 
+    // MARK: - Photos (plan 11, task 4)
+
+    func timelineItem(_ byte: UInt8, photos: [UInt8]) -> FeedItem {
+        FeedItem(id: RecordID(unchecked: Data(repeating: byte, count: RecordID.length)), author: them,
+                 scope: .publicLog(them), text: photos.isEmpty ? "Words" : "", sortTime: UInt64(100 - Int(byte)),
+                 media: photos.map { FeedUITestKit.encoded($0).item })
+    }
+
+    /// Their timeline, newest first: photo, text, photo, photo, photo.
+    func photoTimeline() -> ProfileFeature.State {
+        var state = ProfileFeature.State(person: them, me: me)
+        state.timeline = [
+            timelineItem(1, photos: [1, 2]), timelineItem(2, photos: []), timelineItem(3, photos: [3]),
+            timelineItem(4, photos: [4]), timelineItem(5, photos: [5]),
+        ]
+        return state
+    }
+
+    @Test func visibleTimelinePostsAreReportedWithTheNextTwoPhotoPosts() async {
+        let state = photoTimeline()
+        let ids = state.timeline.map(\.id)
+        let store = makeStore(state)
+        await store.send(.postsVisible([ids[1], ids[0]]))
+        await store.receive(\.delegate.postsVisible, [ids[0], ids[2], ids[3]])
+        // Only the text post on screen: nothing is asked for.
+        await store.send(.postsVisible([ids[1]]))
+    }
+
+    @Test func tappingATimelinePhotoAsksForTheViewerAtThatPhoto() async {
+        let state = photoTimeline()
+        let ids = state.timeline.map(\.id)
+        let store = makeStore(state)
+        await store.send(.photoTapped(ids[0], index: 1))
+        await store.receive({ action in
+            guard case let .delegate(.openPhoto(post, index)) = action else { return false }
+            return post == ids[0] && index == 1
+        })
+        // No such photo, or a text post: nothing opens.
+        await store.send(.photoTapped(ids[0], index: 2))
+        await store.send(.photoTapped(ids[1], index: 0))
+    }
+
     @Test func cancellingAnEditKeepsTheProfile() async {
         let store = makeStore(ProfileFeature.State(
             person: me, me: me, profile: ProfileBody(displayName: "Ada"), isEditing: true, draftName: "Bob"))

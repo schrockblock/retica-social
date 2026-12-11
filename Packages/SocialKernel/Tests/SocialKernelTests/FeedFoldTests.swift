@@ -183,6 +183,83 @@ import Testing
         #expect(FeedFold.timeline(of: me.identity, in: items).isEmpty)
     }
 
+    // MARK: - Photos (plan 11, task 4)
+
+    func photo(_ seed: UInt8) -> MediaItem {
+        MediaItem(w: 40, h: 30, ph: Data([seed, 1, 2]), tiers: [
+            MediaTier(name: "thumb", hash: Data(repeating: seed, count: 32), size: 100, type: MediaTier.jpeg),
+        ])
+    }
+
+    /// A photo whose hash is too short: `MediaItem.isValid` refuses it.
+    func brokenPhoto() -> MediaItem {
+        MediaItem(w: 40, h: 30, ph: Data([1]), tiers: [
+            MediaTier(name: "thumb", hash: Data(repeating: 1, count: 31), size: 100, type: MediaTier.jpeg),
+        ])
+    }
+
+    func photoPost(_ signer: Signer, _ text: String, _ media: [MediaItem], at: UInt64) throws -> RecordEnvelope {
+        try env(signer, .post, PostBody(text: text, media: media), adaFriends, at: at)
+    }
+
+    @Test func aPostCarriesItsMedia() throws {
+        let media = [photo(1), photo(2)]
+        let withPhotos = try photoPost(ada, "", media, at: 20)
+        let plain = try post(ada, "words", at: 10)
+        let items = fold([withPhotos, plain])
+        #expect(items.map(\.media) == [media, []])
+        #expect(items.map(\.text) == ["", "words"])
+    }
+
+    @Test func invalidMediaWithTextShowsTheText() throws {
+        let p = try photoPost(ada, "still worth reading", [photo(1), brokenPhoto()], at: 10)
+        let items = fold([p])
+        #expect(items.map(\.text) == ["still worth reading"])
+        #expect(try first(items).media.isEmpty)
+    }
+
+    @Test func invalidMediaWithoutTextIsDropped() throws {
+        let broken = try photoPost(ada, "  ", [brokenPhoto()], at: 10)
+        let fine = try photoPost(ada, "", [photo(3)], at: 5)
+        #expect(fold([broken, fine]).map(\.id) == [fine.id])
+    }
+
+    /// Ten photos is a post; eleven is invalid media (text only, or dropped).
+    @Test func elevenPhotosAreInvalidMediaAndTenAreShown() throws {
+        let ten = (1...10).map { photo(UInt8($0)) }
+        let atLimit = try photoPost(ada, "ten", ten, at: 30)
+        let over = try photoPost(ada, "eleven", ten + [photo(11)], at: 20)
+        let overNoText = try photoPost(ada, "", ten + [photo(11)], at: 10)
+        let items = fold([atLimit, over, overNoText])
+        #expect(items.map(\.text) == ["ten", "eleven"])
+        #expect(items.map(\.media.count) == [10, 0])
+    }
+
+    /// What a screen asks to be fetched: the photo posts on screen, then the next two photo posts
+    /// below the lowest of them, in feed order. Text posts never count.
+    @Test func photoPostsToFetchAreTheVisibleOnesAndTheNextTwoBelow() throws {
+        let p1 = try photoPost(ada, "", [photo(1)], at: 60)
+        let text = try post(ada, "words", at: 50)
+        let p2 = try photoPost(ada, "", [photo(2)], at: 40)
+        let p3 = try photoPost(ada, "", [photo(3)], at: 30)
+        let p4 = try photoPost(ada, "", [photo(4)], at: 20)
+        let p5 = try photoPost(ada, "", [photo(5)], at: 10)
+        let items = fold([p1, text, p2, p3, p4, p5])
+        #expect(items.map(\.id) == [p1, text, p2, p3, p4, p5].map(\.id))
+
+        #expect(FeedFold.photoPosts(visible: [p1.id, text.id], in: items, prefetchBelow: 2) == [p1.id, p2.id, p3.id])
+        #expect(FeedFold.photoPosts(visible: [p3.id, p2.id], in: items, prefetchBelow: 2)
+                == [p2.id, p3.id, p4.id, p5.id])
+        #expect(FeedFold.photoPosts(visible: [p4.id], in: items, prefetchBelow: 2) == [p4.id, p5.id])
+        #expect(FeedFold.photoPosts(visible: [p5.id], in: items, prefetchBelow: 2) == [p5.id])
+        #expect(FeedFold.photoPosts(visible: [p1.id], in: items, prefetchBelow: 0) == [p1.id])
+        // Only text on screen, or nothing known: nothing is fetched, not even "the next two".
+        #expect(FeedFold.photoPosts(visible: [text.id], in: items, prefetchBelow: 2).isEmpty)
+        #expect(FeedFold.photoPosts(visible: [], in: items, prefetchBelow: 2).isEmpty)
+        let unknown = RecordID(unchecked: Data(repeating: 9, count: RecordID.length))
+        #expect(FeedFold.photoPosts(visible: [unknown], in: items, prefetchBelow: 2).isEmpty)
+    }
+
     @Test func textLimits() {
         #expect(PostBody.validText("  hi  ") == "hi")
         #expect(PostBody.validText("   ") == nil)

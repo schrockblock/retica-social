@@ -45,6 +45,10 @@ public struct PostDetailFeature {
         case deleteTapped(RecordID)
         case confirmDelete(PresentationAction<ConfirmDelete>)
         case authorTapped(IdentityHash)
+        /// The posts on screen now: this post, while its page is showing.
+        case postsVisible([RecordID])
+        /// One of this post's photos was tapped.
+        case photoTapped(RecordID, index: Int)
         case delegate(Delegate)
 
         public enum ConfirmDelete: Equatable, Sendable {
@@ -56,6 +60,10 @@ public struct PostDetailFeature {
             /// A signed `comment`, `reaction` or `retract` record in the post's scope.
             case publish(RecordEnvelope)
             case openProfile(IdentityHash)
+            /// This post has photos and is on screen: their screen-size versions are wanted.
+            case postsVisible([RecordID])
+            /// Open the photo viewer on this post at this photo.
+            case openPhoto(RecordID, index: Int)
         }
     }
 
@@ -132,6 +140,14 @@ public struct PostDetailFeature {
 
             case let .authorTapped(person):
                 return .send(.delegate(.openProfile(person)))
+
+            case let .postsVisible(visible):
+                guard visible.contains(state.item.id), !state.item.media.isEmpty else { return .none }
+                return .send(.delegate(.postsVisible([state.item.id])))
+
+            case let .photoTapped(post, index):
+                guard post == state.item.id, state.item.media.indices.contains(index) else { return .none }
+                return .send(.delegate(.openPhoto(post, index: index)))
 
             case .delegate:
                 return .none
