@@ -1,6 +1,6 @@
 # Photos design
 
-Status: draft for the owner's approval (2026-12-10). Items marked **(call)** are choices I made that the owner has not confirmed.
+Status: approved by the owner as written (2026-12-10). Items marked **(call)** were my choices, accepted with that approval.
 
 ## Intent
 
