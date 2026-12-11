@@ -171,4 +171,83 @@ import SocialKernel
         await mesh.deliver(post, [bob.identity])
         #expect(recorder.delivered.value.map(\.1) == [[bob.identity]])
     }
+
+    // MARK: - blobs
+    //
+    // | Peer                         | verb                 | expected                                      | test |
+    // |------------------------------|----------------------|-----------------------------------------------|------|
+    // | blocked                      | fetchBlob from them  | throws, the base client is never asked        | fetchingABlobFromABlockedPeerThrowsWithoutAsking |
+    // | not blocked                  | fetchBlob from them  | the bytes                                     | fetchingABlobFromABlockedPeerThrowsWithoutAsking |
+    // | blocked while the fetch runs | fetchBlob from them  | throws: the bytes are dropped                 | aBlobArrivingAfterTheBlockIsDropped |
+    // | blocked                      | they ask me          | `.refused`, the provider is never asked       | aBlockedRequesterIsRefusedABlobWithoutAskingTheProvider |
+    // | not blocked, or unidentified | they ask me          | the provider's answer                         | aBlockedRequesterIsRefusedABlobWithoutAskingTheProvider |
+    // | blocked while the provider runs | they ask me       | `.refused`                                    | aRequesterBlockedWhileTheProviderRunsIsRefused |
+
+    final class BlobRecorder: Sendable {
+        let fetched = LockIsolated<[IdentityHash]>([])
+        let provider = LockIsolated<(@Sendable (BlobID, RecordID, IdentityHash?) async -> BlobAnswer)?>(nil)
+    }
+
+    func blobBase(_ recorder: BlobRecorder, beforeBytes: @escaping @Sendable () async -> Void = {}) -> MeshClient {
+        var client = MeshClient()
+        client.fetchBlob = { _, _, peer, _, _ in
+            recorder.fetched.withValue { $0.append(peer) }
+            await beforeBytes()
+            return Data([9, 9, 9])
+        }
+        client.serveBlobs = { provider in recorder.provider.setValue(provider) }
+        return client
+    }
+
+    let blob = Data(repeating: 1, count: 32)
+    let record = RecordID(unchecked: Data(repeating: 2, count: 32))
+
+    @Test func fetchingABlobFromABlockedPeerThrowsWithoutAsking() async throws {
+        let recorder = BlobRecorder()
+        let mesh = blobBase(recorder).blocking(BlockedPeople([bob.identity]))
+        await #expect(throws: BlockedPeerError(peer: bob.identity)) {
+            try await mesh.fetchBlob(blob, record, bob.identity, 10) { _, _ in }
+        }
+        #expect(recorder.fetched.value.isEmpty)
+        #expect(try await mesh.fetchBlob(blob, record, cal.identity, 10) { _, _ in } == Data([9, 9, 9]))
+        #expect(recorder.fetched.value == [cal.identity])
+    }
+
+    @Test func aBlobArrivingAfterTheBlockIsDropped() async throws {
+        let recorder = BlobRecorder()
+        let blocked = BlockedPeople()
+        let mesh = blobBase(recorder, beforeBytes: { blocked.set([self.bob.identity]) }).blocking(blocked)
+        await #expect(throws: BlockedPeerError(peer: bob.identity)) {
+            try await mesh.fetchBlob(blob, record, bob.identity, 10) { _, _ in }
+        }
+        #expect(recorder.fetched.value == [bob.identity])
+    }
+
+    @Test func aBlockedRequesterIsRefusedABlobWithoutAskingTheProvider() async throws {
+        let recorder = BlobRecorder()
+        let mesh = blobBase(recorder).blocking(BlockedPeople([bob.identity]))
+        let asked = LockIsolated<[IdentityHash?]>([])
+        await mesh.serveBlobs { _, _, requester in
+            asked.withValue { $0.append(requester) }
+            return .bytes(Data([5]))
+        }
+        let provider = try #require(recorder.provider.value)
+        #expect(await provider(blob, record, bob.identity) == .refused)
+        #expect(asked.value.isEmpty)
+        #expect(await provider(blob, record, cal.identity) == .bytes(Data([5])))
+        #expect(await provider(blob, record, nil) == .bytes(Data([5])))
+        #expect(asked.value == [cal.identity, nil])
+    }
+
+    @Test func aRequesterBlockedWhileTheProviderRunsIsRefused() async throws {
+        let recorder = BlobRecorder()
+        let blocked = BlockedPeople()
+        let mesh = blobBase(recorder).blocking(blocked)
+        await mesh.serveBlobs { _, _, _ in
+            blocked.set([self.bob.identity])
+            return .bytes(Data([5]))
+        }
+        let provider = try #require(recorder.provider.value)
+        #expect(await provider(blob, record, bob.identity) == .refused)
+    }
 }

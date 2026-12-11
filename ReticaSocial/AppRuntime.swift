@@ -8,6 +8,9 @@ import SocialNotify
 import SocialPush
 import SocialStore
 import os
+#if os(iOS)
+import UIKit
+#endif
 
 /// The live composition: resolves the shared identity, opens the database, builds the mesh and the
 /// store. A store is built only for a ready identity; every other outcome is a plain explanatory
@@ -60,6 +63,11 @@ enum AppRuntime {
             let blobStore = photoFolder.map { BlobStore.live(db: db, directory: $0) } ?? .inMemory()
             let store = Store(initialState: initial) {
                 AppFeature()
+                // I published a photo post: keep the mesh up for a while if the app is backgrounded.
+                Reduce<AppFeature.State, AppFeature.Action> { _, action in
+                    guard case .media(.delegate(.holdForPhotoPost)) = action, let mesh else { return .none }
+                    return .run { _ in await mesh.holdAfterPhotoPost() }
+                }
             } withDependencies: {
                 $0.signer = signer
                 $0.recordStore = recordStore
@@ -168,7 +176,8 @@ extension MeshClient {
 /// survives the runtime being rebuilt (when the relay list changes).
 ///
 /// - Scene phase: `setActive(true)` starts the runtime, `setActive(false)` stops it (the hub sees
-///   the socket close and pushes from then on).
+///   the socket close and pushes from then on), unless a photo post's hold is running
+///   (`holdAfterPhotoPost`), in which case it stops when the hold ends.
 /// - `incoming()` is one stream for the app's lifetime, fed from whichever runtime is current.
 /// - The serve responder, the blob provider and the announced name are re-applied to a rebuilt runtime.
 /// - `keyFor` reads a lock-guarded snapshot of the public keys the app learned (record authors,
@@ -236,8 +245,8 @@ final class MeshHost {
             runtime.start()
             sendPush(.wake)
         } else {
-            runtime.stop()
-            store?.send(.connectionChanged(false))
+            // A photo post's hold keeps it running; `holdAfterPhotoPost` stops it when that ends.
+            stopIfIdle()
         }
     }
 
@@ -258,10 +267,48 @@ final class MeshHost {
         wakeHolds += 1
         try? await Task.sleep(for: hold)
         wakeHolds -= 1
-        if wakeHolds == 0, !isActive {
-            runtime.stop()
-            store?.send(.connectionChanged(false))
+        stopIfIdle()
+    }
+
+    /// Photo posts whose hold is still running.
+    private var photoHolds = 0
+
+    /// I just published a post with photos: for `hold`, going to the background does not stop the
+    /// mesh, so readers who are online (or woken by the push) can fetch the photos from this
+    /// phone, which is the only one that has them yet. On iOS a background task asks the system
+    /// for that time. When the hold ends and the app is in the background with no other hold
+    /// running, the mesh stops as it does after a push wake.
+    func holdAfterPhotoPost(_ hold: Duration = MediaLimits.standard.postHold) async {
+        guard hold > .zero else { return }
+        #if os(iOS)
+        let application = UIApplication.shared
+        let task = LockIsolated(UIBackgroundTaskIdentifier.invalid)
+        let end: @MainActor @Sendable () -> Void = {
+            let running = task.withValue { current -> UIBackgroundTaskIdentifier in
+                defer { current = .invalid }
+                return current
+            }
+            if running != .invalid { UIApplication.shared.endBackgroundTask(running) }
         }
+        // If the system's time runs out first, the task is given back and the app is suspended.
+        task.setValue(application.beginBackgroundTask(withName: "photo post") {
+            MainActor.assumeIsolated { end() }
+        })
+        #endif
+        photoHolds += 1
+        try? await Task.sleep(for: hold)
+        photoHolds -= 1
+        stopIfIdle()
+        #if os(iOS)
+        end()
+        #endif
+    }
+
+    /// Stops the mesh when the app is in the background and nothing holds it running.
+    private func stopIfIdle() {
+        guard !isActive, wakeHolds == 0, photoHolds == 0 else { return }
+        runtime.stop()
+        store?.send(.connectionChanged(false))
     }
 
     /// Sends `action` to the push child, if the app has one (iOS, not under the test host).

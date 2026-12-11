@@ -51,7 +51,10 @@ extension MeshClient {
     ///   a reply that arrives after the block is dropped;
     /// - the `serve` responder answers a blocked requester with nothing but what `deliver` would
     ///   still send them (a roster that drops them is usually a nudge, pulled from me); for any
-    ///   other request that is `SyncReply.empty`, as any refusal;
+    ///   other request that is `SyncReply.empty`, as any refusal (and never a thumbnail);
+    /// - `fetchBlob` from a blocked peer throws, before the call and again when it returns;
+    /// - the `serveBlobs` provider is not asked for a blocked requester: the answer is `.refused`,
+    ///   the same as for a photo this phone does not hold;
     /// - `incoming`: drops nudges from a blocked sender and inline records whose author is blocked,
     ///   except membership records (`roster`, `leave`), so a blocked owner's changes to a group I am
     ///   in still apply, and a blocked member's leave from a group I own is still answered;
@@ -81,6 +84,21 @@ extension MeshClient {
                 return SyncReply(records: reply.records.filter { bytes in
                     RecordEnvelope(storedBytes: bytes).map { Self.mayStillReach(requester, with: $0) } ?? false
                 })
+            }
+        }
+        client.fetchBlob = { blob, record, peer, maxBytes, progress in
+            guard !blocked.contains(peer) else { throw BlockedPeerError(peer: peer) }
+            let bytes = try await base.fetchBlob(blob, record, peer, maxBytes, progress)
+            guard !blocked.contains(peer) else { throw BlockedPeerError(peer: peer) }
+            return bytes
+        }
+        client.serveBlobs = { provider in
+            await base.serveBlobs { blob, record, requester in
+                if let requester, blocked.contains(requester) { return .refused }
+                let answer = await provider(blob, record, requester)
+                // Blocked while the provider read the file: still nothing.
+                if let requester, blocked.contains(requester) { return .refused }
+                return answer
             }
         }
         client.incoming = {

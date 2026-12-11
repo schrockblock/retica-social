@@ -12,18 +12,46 @@ public func encodeSyncReply(_ reply: SyncReply) -> Data {
     return (try? encoder.encode(reply)) ?? Data()
 }
 
-/// `reply` cut to its longest record PREFIX that encodes to strictly fewer than `maxBytes` bytes. A
-/// reply already under the cap is returned unchanged. The records left out are pulled next time
-/// (the requester's have-set grows by what it got). A first record that alone does not fit is never
-/// served; no transport could carry it anyway.
+/// `reply` cut so that it encodes to strictly fewer than `maxBytes` bytes. A reply already under
+/// the cap is returned unchanged.
+///
+/// Records come first: `blobs` (thumbnails sent along with the posts) never push a record out.
+/// - When the reply fits without its blobs, every record and every other field is kept, and then
+///   the longest PREFIX of `blobs` that still fits (nil when none does).
+/// - Otherwise it is cut to its longest record PREFIX that fits, alone (the other fields are
+///   dropped, as before blobs existed), and then the longest prefix of `blobs` that fits beside it.
+///
+/// The records left out are pulled next time (the requester's have-set grows by what it got); a
+/// blob left out is fetched on its own. A first record that alone does not fit is never served; no
+/// transport could carry it anyway.
 public func capSyncReply(_ reply: SyncReply, maxBytes: Int = maxSyncResponseBytes) -> SyncReply {
-    if encodeSyncReply(reply).count < maxBytes { return reply }
-    func prefix(_ k: Int) -> SyncReply { SyncReply(records: Array(reply.records.prefix(k))) }
-    var fits = 0
-    var tooBig = reply.records.count
-    while tooBig - fits > 1 {
-        let mid = (fits + tooBig) / 2
-        if encodeSyncReply(prefix(mid)).count < maxBytes { fits = mid } else { tooBig = mid }
+    func fits(_ candidate: SyncReply) -> Bool { encodeSyncReply(candidate).count < maxBytes }
+    if fits(reply) { return reply }
+
+    var capped = reply
+    capped.blobs = nil
+    if !fits(capped) {
+        func prefix(_ k: Int) -> SyncReply { SyncReply(records: Array(reply.records.prefix(k))) }
+        var fitting = 0
+        var tooBig = reply.records.count
+        while tooBig - fitting > 1 {
+            let mid = (fitting + tooBig) / 2
+            if fits(prefix(mid)) { fitting = mid } else { tooBig = mid }
+        }
+        capped = prefix(fitting)
     }
-    return prefix(fits)
+
+    guard let blobs = reply.blobs, !blobs.isEmpty else { return capped }
+    func with(_ k: Int) -> SyncReply {
+        var candidate = capped
+        candidate.blobs = k == 0 ? nil : Array(blobs.prefix(k))
+        return candidate
+    }
+    var fitting = 0
+    var tooBig = blobs.count + 1
+    while tooBig - fitting > 1 {
+        let mid = (fitting + tooBig) / 2
+        if fits(with(mid)) { fitting = mid } else { tooBig = mid }
+    }
+    return with(fitting)
 }

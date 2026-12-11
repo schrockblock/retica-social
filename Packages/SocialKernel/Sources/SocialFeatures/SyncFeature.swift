@@ -212,6 +212,12 @@ public struct SyncFeature {
             case stored([RecordEnvelope])
             /// The participants, bans or moderators of this open circle changed.
             case membershipChanged(CircleID)
+            /// Thumbnail bytes that came with a pull (`SyncReply.blobs`), unverified. Sent after
+            /// the `stored` for the records of the same reply, and before their `postStored`.
+            case thumbsArrived([Data])
+            /// A post with photos was newly stored; `from` is the peer it came from (nil: I
+            /// published it, or it waited here for its roster).
+            case postStored(RecordID, from: IdentityHash?)
         }
     }
 
@@ -222,6 +228,9 @@ public struct SyncFeature {
     @Dependency(\.date.now) var now
     @Dependency(\.spreadLimits) var limits
     @Dependency(\.memberPagingStore) var paging
+    @Dependency(\.blobStore) var blobStore
+    @Dependency(\.blockedPeople) var blockedPeople
+    @Dependency(\.mediaLimits) var mediaLimits
 
     /// Ids asked for in one `want` request, at most.
     public static let maxWant = 500
@@ -241,10 +250,11 @@ public struct SyncFeature {
                         let membership = try await recordStore.all(Array(Self.membershipKinds))
                         await send(.bookLoaded(CircleBook.rebuild(from: rosters, membership: membership)))
                     },
-                    .run { [mesh, recordStore, outbox, limits] _ in
+                    .run { [mesh, recordStore, outbox, limits, blobStore, blockedPeople, mediaLimits] _ in
                         await mesh.serve { request, requester in
                             await Self.respond(to: request, requester: requester, store: recordStore, outbox: outbox,
-                                               limits: limits)
+                                               limits: limits, blobs: blobStore, blocked: blockedPeople.current,
+                                               thumb: mediaLimits.thumb.name)
                         }
                     },
                     // A restart starts the reconcile timer afresh (at the launch reconcile).
@@ -441,7 +451,7 @@ public struct SyncFeature {
                     .filter { $0.scope == scope }
                 // Answered: whatever it held is in; nothing more to wait for from anyone.
                 state.awaitingRoster.removeAll { $0.scope == scope }
-                var effects = [accept(records, from: server, &state)]
+                var effects = [accept(records, from: server, thumbs: reply.blobs ?? [], &state)]
                 // A digest answer: fetch the ids of the differing days I lack.
                 if let differing = reply.differing, !differing.isEmpty {
                     effects.append(fetchDiffering(differing, scope: scope, from: server))
@@ -668,8 +678,10 @@ public struct SyncFeature {
     /// Authorizes `records` against the book, applies rosters, then `join`, `leave` and `ban`,
     /// holds what waits for a roster or (open circle) for its author's `join`, files held records a
     /// change admits, and stores the rest. `sender`: the peer they came from, when known; it is
-    /// asked for a missing `join` and is never a forward target.
-    private func accept(_ records: [RecordEnvelope], from sender: IdentityHash?, _ state: inout State) -> Effect<Action> {
+    /// asked for a missing `join` and is never a forward target. `thumbs`: the blobs that came in
+    /// the same reply; they are reported once these records are stored.
+    private func accept(_ records: [RecordEnvelope], from sender: IdentityHash?, thumbs: [Data] = [],
+                        _ state: inout State) -> Effect<Action> {
         var toStore: [RecordEnvelope] = []
         var changed: Set<CircleID> = []
         var membership: Set<CircleID> = []
@@ -715,7 +727,8 @@ public struct SyncFeature {
         // Joining a circle: fetch what it already holds from the owner who added me.
         let backfill: [Effect<Action>] = joined.map { .send(.pullScope(.circle($0.0), from: $0.1)) }
         let notices: [Effect<Action>] = membership.sorted().map { .send(.delegate(.membershipChanged($0))) }
-        return .merge([store(toStore, state, from: sender), store(filed, state), askMembers(asks, from: sender, &state)]
+        return .merge([store(toStore, state, from: sender, thumbs: thumbs), store(filed, state),
+                       askMembers(asks, from: sender, &state)]
                       + backfill + notices)
     }
 
@@ -812,8 +825,14 @@ public struct SyncFeature {
     /// Appends to the store and reports what was new. Of what was new, the records `state` says to
     /// forward (`isForwardable`) are passed on as `.forward`, so a record arriving from several
     /// peers is forwarded once: only the insertion that stored it forwards.
-    private func store(_ records: [RecordEnvelope], _ state: State, from sender: IdentityHash? = nil) -> Effect<Action> {
-        guard !records.isEmpty else { return .none }
+    ///
+    /// Photos: `thumbs` (the blobs of the reply these records came in) are reported as
+    /// `thumbsArrived` once the records are in the store, where their posts can be looked up; then
+    /// each newly stored post with photos is reported as `postStored`, so whoever fetches its
+    /// thumbnails first sees the ones that came along.
+    private func store(_ records: [RecordEnvelope], _ state: State, from sender: IdentityHash? = nil,
+                       thumbs: [Data] = []) -> Effect<Action> {
+        guard !records.isEmpty || !thumbs.isEmpty else { return .none }
         let receivedAt = Self.millis(now)
         let forwardable = Set(records.filter { isForwardable($0, state, now: receivedAt) }.map(\.id))
         return .run { [recordStore] send in
@@ -822,9 +841,19 @@ public struct SyncFeature {
                 stored.append(record)
             }
             if !stored.isEmpty { await send(.delegate(.stored(stored))) }
+            if !thumbs.isEmpty { await send(.delegate(.thumbsArrived(thumbs))) }
+            for record in stored where Self.hasPhotos(record) {
+                await send(.delegate(.postStored(record.id, from: sender)))
+            }
             let onward = stored.filter { forwardable.contains($0.id) }
             if !onward.isEmpty { await send(.forward(onward, from: sender)) }
         }
+    }
+
+    /// Whether `record` is a post that names at least one photo.
+    static func hasPhotos(_ record: RecordEnvelope) -> Bool {
+        guard record.kind == .post, let body = record.decode(PostBody.self)?.body else { return false }
+        return !body.media.isEmpty
     }
 
     // MARK: - Forwarding
@@ -891,21 +920,24 @@ public struct SyncFeature {
     /// is empty and `digest` (per day) and `governance` (every `roster` and `ban`, any age) are set.
     /// In an open circle's `have` form, `have` also lists my older rosters and bans, since the
     /// responder serves those whatever their age.
+    ///
+    /// Every form sets `thumbs`: the responder sends the thumbnails it holds for the posts it
+    /// returns (a digest answer returns no posts; the `want` requests that follow it ask again).
     static func pullRequest(scope: SocialKernel.Scope, since: UInt64, digests: Bool, limits: SpreadLimits,
                             store: RecordStore) async -> SyncRequest {
         guard digests else {
             let have = (try? await store.recordIDs(scope, since)) ?? []
-            return SyncRequest(scope: scope, have: have, since: since)
+            return SyncRequest(scope: scope, have: have, since: since, thumbs: true)
         }
         let all = (try? await store.stamps(scope, 0)) ?? []
         let window = all.filter { $0.issuedAt >= since }
         let governance = all.filter { $0.kind == .roster || $0.kind == .ban }
         guard window.count > limits.digestAbove else {
             let older = governance.filter { $0.issuedAt < since }
-            return SyncRequest(scope: scope, have: (older + window).map(\.id), since: since)
+            return SyncRequest(scope: scope, have: (older + window).map(\.id), since: since, thumbs: true)
         }
         return SyncRequest(scope: scope, have: [], since: since, digest: ScopeDigest.days(window),
-                           governance: ScopeDigest.governance(governance.map(\.id)))
+                           governance: ScopeDigest.governance(governance.map(\.id)), thumbs: true)
     }
 
     /// Asks `server` for the ids in `differing` that I lack, at most `maxWant` per request; what
@@ -921,9 +953,9 @@ public struct SyncFeature {
             }
             for start in stride(from: 0, to: lacking.count, by: Self.maxWant) {
                 let batch = Array(lacking[start..<min(start + Self.maxWant, lacking.count)])
-                let request = SyncRequest(scope: scope, have: [], since: 0, want: batch)
+                let request = SyncRequest(scope: scope, have: [], since: 0, want: batch, thumbs: true)
                 guard let answer = try? await mesh.pull(request, server) else { return }
-                await send(.pulled(SyncReply(records: answer.records), scope: scope, from: server))
+                await send(.pulled(SyncReply(records: answer.records, blobs: answer.blobs), scope: scope, from: server))
             }
         }
     }
@@ -963,15 +995,67 @@ public struct SyncFeature {
     ///
     /// An identified requester settles my outbox rows for every record it names in `have` and every
     /// record the reply serves it: either way it has them.
+    ///
+    /// Photos: a request with `thumbs` gets, after the records and within the cap, the `thumb`
+    /// (the tier named `thumb`) of each post in the reply that `blobs` holds (`withThumbs`). No
+    /// `blobs` store, or a request without `thumbs` (an older peer), gets records only.
     static func respond(to request: SyncRequest, requester: IdentityHash?, store: RecordStore,
-                        outbox: OutboxStore = .disabled, limits: SpreadLimits = .standard) async -> SyncReply {
-        let reply = await reply(to: request, requester: requester, store: store, limits: limits)
+                        outbox: OutboxStore = .disabled, limits: SpreadLimits = .standard,
+                        blobs: BlobStore? = nil, blocked: Set<IdentityHash> = [],
+                        thumb: String = MediaLimits.standard.thumb.name,
+                        maxBytes: Int = maxSyncResponseBytes) async -> SyncReply {
+        var reply = await reply(to: request, requester: requester, store: store, limits: limits)
         if let requester {
             let served = reply.records.compactMap { RecordEnvelope(storedBytes: $0)?.id }
             let held = request.have + served
             if !held.isEmpty { try? await outbox.settle(held, requester) }
         }
+        if request.thumbs == true, let blobs {
+            reply = await withThumbs(reply, scope: request.scope, store: store, blobs: blobs, blocked: blocked,
+                                     thumb: thumb, maxBytes: maxBytes)
+        }
         return reply
+    }
+
+    /// `reply` with the thumbnails this phone holds for its posts, in the posts' order, as many as
+    /// keep the encoding under `maxBytes` (`capSyncReply`: no record is ever left out for one). The
+    /// records are the ones the requester was already allowed. A post gets no thumbnail when its
+    /// author is in `blocked`, or when its author retracted it in this scope; a thumbnail this phone
+    /// does not hold is simply absent, and the requester fetches it on its own.
+    static func withThumbs(_ reply: SyncReply, scope: SocialKernel.Scope, store: RecordStore, blobs: BlobStore,
+                           blocked: Set<IdentityHash>, thumb: String, maxBytes: Int) async -> SyncReply {
+        let posts = reply.records
+            .compactMap(RecordEnvelope.init(storedBytes:))
+            .filter { $0.kind == .post && !blocked.contains($0.author) && hasPhotos($0) }
+        guard !posts.isEmpty else { return reply }
+        let retracted = retractedPosts(in: (try? await store.records(scope)) ?? [])
+        var seen: Set<BlobID> = []
+        var bytes: [Data] = []
+        for post in posts where !retracted.contains(post.id) {
+            for item in post.decode(PostBody.self)?.body.media ?? [] {
+                guard let tier = item.tier(thumb), seen.insert(tier.hash).inserted,
+                      let data = await blobs.data(tier.hash) else { continue }
+                bytes.append(data)
+            }
+        }
+        guard !bytes.isEmpty else { return reply }
+        var out = reply
+        out.blobs = bytes
+        return capSyncReply(out, maxBytes: maxBytes)
+    }
+
+    /// The ids of the posts in `records` (one scope) that their own author retracted there: the
+    /// feed fold's rule.
+    static func retractedPosts(in records: [RecordEnvelope]) -> Set<RecordID> {
+        var byID: [RecordID: RecordEnvelope] = [:]
+        for record in records where record.kind == .post { byID[record.id] = record }
+        var out: Set<RecordID> = []
+        for record in records where record.kind == .retract {
+            guard let target = record.decode(RetractBody.self)?.body.target, let post = byID[target],
+                  post.author == record.author, post.scope == record.scope else { continue }
+            out.insert(target)
+        }
+        return out
     }
 
     /// In an `open` circle, records by an author banned there are never served, other than their
