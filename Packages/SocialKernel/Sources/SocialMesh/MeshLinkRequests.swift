@@ -30,10 +30,56 @@ final class MeshLinkRequests: Sendable {
             correlator.responseReceived(linkID: linkID, data: body)
         case let .requestFailed(linkID), let .linkClosed(linkID):
             correlator.requestFailed(linkID: linkID)
-        case .packet, .delivered, .peerReachable, .online, .offline, .requestReceived:
+        case .packet, .delivered, .peerReachable, .online, .offline, .requestReceived, .blobRequested, .blobResource:
             break
         }
         return nil
+    }
+
+    /// Fetch `blob`, which `record` refers to, from `peer` (`BlobWire`): open a Link to its sync
+    /// destination, identify (unless `identify` is false), ask, and when it offers a size await the
+    /// Resource it sends on that link (no-progress timeout `idleTimeout`). The link is always closed
+    /// afterwards. Copied from Nbhd's `performBlobFetch`.
+    ///
+    /// Throws `BlobFetchError.notHeld` for a refusal, `.busy`, `.tooLarge` for an offer above
+    /// `maxBytes` (the Resource is then not awaited), a Resource whose progress shows more, or more
+    /// bytes received; `.hashMismatch` when the bytes are not `blob`; `MeshLinkError` when the link,
+    /// the reply or the Resource does not come.
+    func fetchBlob(
+        _ blob: BlobID, record: RecordID, from peer: IdentityHash, maxBytes: Int, timeout: Double,
+        idleTimeout: Double = BlobWire.idleTimeout, identify: Bool = true,
+        receiver: BlobReceiveCorrelator,
+        progress: @escaping @Sendable (Int, Int) -> Void,
+        isolation: isolated (any Actor)? = #isolation,
+        send: (MeshRoot.Action) -> Void
+    ) async throws -> Data {
+        let destination = MeshRoot.syncDestination(for: peer)
+        let ticket = UUID()
+        let linkID: Data
+        do {
+            linkID = try await correlator.awaitLink(to: destination, timeout: timeout) {
+                send(.openLink(destination: destination, ticket: ticket))
+            }
+        } catch {
+            send(.abandonLink(destination: destination, ticket: ticket))
+            throw error
+        }
+        defer {
+            receiver.forget(linkID)
+            send(.closeLink(linkID: linkID))
+        }
+        // Collect Resource events on the link BEFORE asking: the Resource may overtake the reply.
+        receiver.expect(linkID, maxBytes: maxBytes)
+        let reply = try await correlator.awaitResponse(on: linkID, timeout: timeout) {
+            if identify { send(.identify(linkID: linkID)) }
+            send(.sendBlobRequest(linkID: linkID, blob: blob, record: record))
+        }
+        let size = try BlobWire.size(offeredIn: reply, maxBytes: maxBytes)
+        let bytes = try await receiver.awaitResource(on: linkID, size: size, idleTimeout: idleTimeout,
+                                                     progress: progress)
+        guard bytes.count <= maxBytes else { throw BlobFetchError.tooLarge }
+        progress(bytes.count, bytes.count)
+        return try BlobWire.verified(bytes, blob: blob)
     }
 
     /// Open a Link to `peer`'s sync destination (waiting for a path if none is known), identify

@@ -196,6 +196,13 @@ public struct MeshRoot {
         case sendRawRequest(linkID: Data, path: String, data: Data)
         /// Answer a `.requestReceived`; `body` is wrapped as a msgpack `.bin`.
         case sendResponse(linkID: Data, requestID: Data, body: Data)
+        /// Ask the far end of `linkID` for `blob`, which `record` refers to (`BlobWire`). The reply
+        /// comes back as `.responseReceived` with the raw msgpack `uint`.
+        case sendBlobRequest(linkID: Data, blob: Data, record: RecordID)
+        /// Answer a `.blobRequested` with `BlobWire.refused`, `BlobWire.busy` or the blob's size.
+        case sendBlobReply(linkID: Data, requestID: Data, value: UInt64)
+        /// Send `data` as a Resource on `linkID` (the bytes of a blob just offered there).
+        case sendResource(linkID: Data, data: Data)
         case closeLink(linkID: Data)
 
         /// The trailing announce's window ended.
@@ -228,6 +235,11 @@ public struct MeshRoot {
             /// is the identity the far end identified as, nil when it never identified. Answer with
             /// `.sendResponse(linkID:requestID:body:)`.
             case requestReceived(linkID: Data, requestID: Data, path: String, body: Data, requester: IdentityHash?)
+            /// A blob request (`BlobWire.path`) on a link to our sync destination. `requester` as for
+            /// `requestReceived`. Answer with `.sendBlobReply`, then `.sendResource` after a size.
+            case blobRequested(linkID: Data, requestID: Data, blob: Data, record: RecordID, requester: IdentityHash?)
+            /// A Resource event on some link (a blob arriving for a fetch, or one we are sending).
+            case blobResource(BlobResourceSignal)
         }
     }
 
@@ -297,6 +309,19 @@ public struct MeshRoot {
 
             case let .sendResponse(linkID, requestID, body):
                 return .send(.endpoint(.sendResponseOverLink(linkID: linkID, requestID: requestID, data: msgpackWrap(body))))
+
+            case let .sendBlobRequest(linkID, blob, record):
+                // The reply is a bare msgpack `uint`, not a `.bin`: surface it as is.
+                state.rawResponseLinks.insert(linkID)
+                return .send(.endpoint(.sendRequestOverLink(
+                    linkID: linkID, path: BlobWire.path, data: BlobWire.encodeRequest(blob: blob, record: record))))
+
+            case let .sendBlobReply(linkID, requestID, value):
+                return .send(.endpoint(.sendResponseOverLink(linkID: linkID, requestID: requestID,
+                                                             data: BlobWire.encodeReply(value))))
+
+            case let .sendResource(linkID, data):
+                return .send(.endpoint(.sendResourceOverLink(linkID: linkID, data: data)))
 
             case let .closeLink(linkID):
                 return .send(.endpoint(.closeLink(linkID: linkID)))
@@ -429,13 +454,33 @@ public struct MeshRoot {
             // Served only on links to our own sync destination, and only on a path we serve.
             guard let ours = state.syncHash,
                   let link = state.endpoint.links.first(where: { $0.linkID == linkID }),
-                  link.destinationHash == ours,
-                  let path = MeshRoot.servedPaths.first(where: { MeshRoot.pathHash($0) == pathHash }),
-                  let body = msgpackUnwrap(data)
+                  link.destinationHash == ours
             else { break }
             let requester = link.remoteIdentity.flatMap { IdentityHash($0.hash) }
+            if pathHash == MeshRoot.pathHash(BlobWire.path) {
+                // A blob fetch. A malformed one is refused at once rather than left to time out.
+                guard let (blob, record) = BlobWire.decodeRequest(data) else {
+                    effects.append(.send(.endpoint(.sendResponseOverLink(
+                        linkID: linkID, requestID: requestID, data: BlobWire.encodeReply(BlobWire.refused)))))
+                    break
+                }
+                effects.append(.send(.delegate(.blobRequested(
+                    linkID: linkID, requestID: requestID, blob: blob, record: record, requester: requester))))
+                break
+            }
+            guard let path = MeshRoot.servedPaths.first(where: { MeshRoot.pathHash($0) == pathHash }),
+                  let body = msgpackUnwrap(data)
+            else { break }
             effects.append(.send(.delegate(.requestReceived(
                 linkID: linkID, requestID: requestID, path: path, body: body, requester: requester))))
+
+        case let .delegate(delegate):
+            // Resource events (a blob arriving, or one of ours going out) go to whoever runs blob
+            // transfers. A Link response's own Resource never shows here: ReTiCA delivers it as the
+            // response.
+            if let signal = BlobResourceSignal(delegate) {
+                effects.append(.send(.delegate(.blobResource(signal))))
+            }
 
         default:
             break

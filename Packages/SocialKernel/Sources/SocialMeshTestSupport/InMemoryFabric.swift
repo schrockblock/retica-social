@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import ComposableArchitecture
 import SocialKernel
 import SocialNotify
@@ -29,9 +30,17 @@ import SocialNotify
 /// before. `sent(of:from:)` counts every packet a sender transmitted for a record, those the hub
 /// held for a sleeper included; `refusePulls(to:when:)` makes a server drop off for chosen pulls.
 ///
+/// Blobs: `fetchBlob` calls the target's `serveBlobs` provider with the caller's identity and ends
+/// as the live client does (`.notHeld`, `.busy`, `.tooLarge`, `.hashMismatch`, or the bytes); it
+/// throws `Unreachable` when either end is offline. Transfers and bytes are counted per (server,
+/// requester); `corruptBlobs(from:)` and `oversizeBlobs(from:)` make a server send wrong or too many
+/// bytes.
+///
 /// What it does not model: real packet encryption and wire sizes beyond the inline check, path
 /// discovery (an online, registered node always has a path), Link timing, the hub, APNs, a proof
-/// lost on its way back while the packet arrived.
+/// lost on its way back while the packet arrived, the time a blob takes on the wire, a transfer
+/// failing part-way, an unidentified blob requester (the caller is always identified), the live
+/// client's own limit on sends at once (`MeshRuntime(maxBlobSends:)`).
 public final class InMemoryFabric: @unchecked Sendable {
     public struct Unreachable: Error, Equatable, Sendable {
         public let peer: IdentityHash
@@ -52,11 +61,25 @@ public final class InMemoryFabric: @unchecked Sendable {
         var recipient: IdentityHash
     }
 
+    private struct BlobPair: Hashable {
+        var server: IdentityHash
+        var requester: IdentityHash
+    }
+
+    /// One blob request that reached an online server.
+    public struct BlobAsk: Equatable, Sendable {
+        public var blob: BlobID
+        public var record: RecordID
+        public var server: IdentityHash
+        public var requester: IdentityHash
+    }
+
     private struct Node {
         var continuation: AsyncStream<MeshEvent>.Continuation
         var stream: AsyncStream<MeshEvent>
         var online = true
         var responder: (@Sendable (SyncRequest, IdentityHash?) async -> SyncReply)?
+        var blobProvider: (@Sendable (BlobID, RecordID, IdentityHash?) async -> BlobAnswer)?
         /// Events for this node held while it is offline.
         var inbox: [MeshEvent] = []
         /// Deliveries this node made while offline, sent when it comes online.
@@ -86,6 +109,15 @@ public final class InMemoryFabric: @unchecked Sendable {
     /// Pulls a node is refusing to answer: `refusePulls(to:when:)`.
     private var pullRefusals: [IdentityHash: @Sendable (SyncRequest) -> Bool] = [:]
     private var proofsSent = 0
+    /// Blob transfers and their bytes, per (server, requester).
+    private var blobTransferCount: [BlobPair: Int] = [:]
+    private var blobByteCount: [BlobPair: Int] = [:]
+    private var blobAsks: [BlobAsk] = []
+    /// Providers answering right now, and the most at once, per server.
+    private var blobServing: [IdentityHash: Int] = [:]
+    private var blobServingPeak: [IdentityHash: Int] = [:]
+    private var corruptServers: Set<IdentityHash> = []
+    private var oversizeServers: Set<IdentityHash> = []
 
     public init(inlineLimit: Int = SyncPacket.maxPlaintext) {
         self.inlineLimit = inlineLimit
@@ -206,10 +238,102 @@ public final class InMemoryFabric: @unchecked Sendable {
             injectPushed: { _ in },
             hubRequest: { _, _, _ in throw Unreachable(peer: id) },
             shutdown: {},
-            // Blob transfer is not carried yet (photos plan, Task 2): nobody holds anything.
-            fetchBlob: { _, _, _, _, _ in throw BlobFetchError.notHeld },
-            serveBlobs: { _ in }
+            fetchBlob: { [weak self] blob, record, peer, maxBytes, progress in
+                guard let self else { throw Unreachable(peer: peer) }
+                return try await self.fetchBlob(blob, record: record, by: id, from: peer, maxBytes: maxBytes,
+                                                progress: progress)
+            },
+            serveBlobs: { [weak self] provider in
+                self?.locked { self?.nodes[id]?.blobProvider = provider }
+            }
         )
+    }
+
+    // MARK: - Blobs
+
+    /// One blob fetch by `requester` from `server`, with the live client's outcomes: throws
+    /// `Unreachable` when either end is offline, `.notHeld` for a refusal (or no provider), `.busy`,
+    /// `.tooLarge` for an offer above `maxBytes` (nothing is then transferred), `.hashMismatch` for
+    /// bytes that are not `blob` (they were transferred, and are counted).
+    private func fetchBlob(_ blob: BlobID, record: RecordID, by requester: IdentityHash, from server: IdentityHash,
+                           maxBytes: Int, progress: @Sendable (Int, Int) -> Void) async throws -> Data {
+        let pair = BlobPair(server: server, requester: requester)
+        typealias Provider = @Sendable (BlobID, RecordID, IdentityHash?) async -> BlobAnswer
+        let reached: (Bool, Provider?) = locked {
+            guard nodes[requester]?.online == true, nodes[server]?.online == true else { return (false, nil) }
+            blobAsks.append(BlobAsk(blob: blob, record: record, server: server, requester: requester))
+            let serving = (blobServing[server] ?? 0) + 1
+            blobServing[server] = serving
+            blobServingPeak[server] = max(blobServingPeak[server] ?? 0, serving)
+            return (true, nodes[server]?.blobProvider)
+        }
+        guard reached.0 else { throw Unreachable(peer: server) }
+        defer { locked { blobServing[server] = max(0, (blobServing[server] ?? 1) - 1) } }
+        guard let provider = reached.1 else { throw BlobFetchError.notHeld }
+        switch await provider(blob, record, requester) {
+        case .refused:
+            throw BlobFetchError.notHeld
+        case .busy:
+            throw BlobFetchError.busy
+        case var .bytes(bytes):
+            let (corrupt, oversize) = locked { (corruptServers.contains(server), oversizeServers.contains(server)) }
+            if corrupt, !bytes.isEmpty { bytes[bytes.startIndex] ^= 0xFF }
+            if oversize { bytes.append(contentsOf: Data(count: max(1, maxBytes - bytes.count + 1))) }
+            // The offer names the size: above the ceiling the requester stops before any transfer.
+            guard bytes.count <= maxBytes else { throw BlobFetchError.tooLarge }
+            // The requester went away, or the server did, while the provider ran.
+            let stillUp = locked { nodes[requester]?.online == true && nodes[server]?.online == true }
+            guard stillUp else { throw Unreachable(peer: server) }
+            locked {
+                blobTransferCount[pair, default: 0] += 1
+                blobByteCount[pair, default: 0] += bytes.count
+            }
+            progress(bytes.count, bytes.count)
+            guard Data(SHA256.hash(data: bytes)) == blob else { throw BlobFetchError.hashMismatch }
+            return bytes
+        }
+    }
+
+    /// From now on (`on`), every blob `server` sends has a flipped first byte: what a holder
+    /// substituting another picture looks like to the requester.
+    public func corruptBlobs(from server: IdentityHash, _ on: Bool = true) {
+        locked { if on { corruptServers.insert(server) } else { corruptServers.remove(server) } }
+    }
+
+    /// From now on (`on`), every blob `server` offers is longer than the requester's ceiling.
+    public func oversizeBlobs(from server: IdentityHash, _ on: Bool = true) {
+        locked { if on { oversizeServers.insert(server) } else { oversizeServers.remove(server) } }
+    }
+
+    /// Blob transfers `server` made (bytes actually sent, wrong ones included), to `requester` or,
+    /// when nil, to anyone.
+    public func blobTransfers(from server: IdentityHash, to requester: IdentityHash? = nil) -> Int {
+        locked {
+            blobTransferCount.filter { $0.key.server == server && (requester == nil || $0.key.requester == requester) }
+                .reduce(0) { $0 + $1.value }
+        }
+    }
+
+    /// Blob bytes `requester` received (wrong ones included), from `server` or, when nil, from anyone.
+    public func blobBytes(to requester: IdentityHash, from server: IdentityHash? = nil) -> Int {
+        locked {
+            blobByteCount.filter { $0.key.requester == requester && (server == nil || $0.key.server == server) }
+                .reduce(0) { $0 + $1.value }
+        }
+    }
+
+    /// Every blob request that reached an online server, in order, whatever its answer.
+    public var blobRequests: [BlobAsk] { locked { blobAsks } }
+
+    /// The servers `requester` asked for `blob`, in the order it asked them.
+    public func blobServersAsked(by requester: IdentityHash, for blob: BlobID) -> [IdentityHash] {
+        locked { blobAsks.filter { $0.requester == requester && $0.blob == blob }.map(\.server) }
+    }
+
+    /// The most blob requests `server`'s provider was answering at one moment. The fabric moves the
+    /// bytes in no time, so this counts providers running at once, not transfers on the wire.
+    public func peakBlobServing(_ server: IdentityHash) -> Int {
+        locked { blobServingPeak[server] ?? 0 }
     }
 
     /// Take a node off the air or bring it back. Offline: deliveries to and from it queue, pulls to

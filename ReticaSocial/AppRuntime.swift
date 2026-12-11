@@ -55,6 +55,9 @@ enum AppRuntime {
             // filled by AppFeature at launch, before sync starts, and on every block and unblock.
             let blockStore = BlockStore.live(db: db)
             let blockedPeople = BlockedPeople()
+            // Photos: the files live beside the database; under the test host, in memory.
+            let photoFolder: URL? = isTestHost ? nil : try? Self.blobDirectory()
+            let blobStore = photoFolder.map { BlobStore.live(db: db, directory: $0) } ?? .inMemory()
             let store = Store(initialState: initial) {
                 AppFeature()
             } withDependencies: {
@@ -64,6 +67,7 @@ enum AppRuntime {
                 $0.memberPagingStore = MemberPagingStore.live(db: db)
                 $0.blockStore = blockStore
                 $0.blockedPeople = blockedPeople
+                $0.blobStore = blobStore
                 #if os(iOS)
                 $0.pushPlatform = .uiKit
                 $0.notifySnapshotWriter = isTestHost ? .noop : .appGroup
@@ -107,11 +111,22 @@ enum AppRuntime {
 
     /// `Application Support/ReticaSocial/social.sqlite`, creating the folder if needed.
     static func databasePath() throws -> String {
+        try supportDirectory().appendingPathComponent("social.sqlite").path
+    }
+
+    /// `Application Support/ReticaSocial/blobs`: the photo files, beside the database. The blob
+    /// store creates it when the first photo is stored.
+    static func blobDirectory() throws -> URL {
+        try supportDirectory().appendingPathComponent("blobs", isDirectory: true)
+    }
+
+    /// `Application Support/ReticaSocial`, creating the folder if needed.
+    private static func supportDirectory() throws -> URL {
         let base = try FileManager.default.url(
             for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
         let directory = base.appendingPathComponent("ReticaSocial", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        return directory.appendingPathComponent("social.sqlite").path
+        return directory
     }
 }
 
@@ -155,7 +170,7 @@ extension MeshClient {
 /// - Scene phase: `setActive(true)` starts the runtime, `setActive(false)` stops it (the hub sees
 ///   the socket close and pushes from then on).
 /// - `incoming()` is one stream for the app's lifetime, fed from whichever runtime is current.
-/// - The serve responder and the announced name are re-applied to a rebuilt runtime.
+/// - The serve responder, the blob provider and the announced name are re-applied to a rebuilt runtime.
 /// - `keyFor` reads a lock-guarded snapshot of the public keys the app learned (record authors,
 ///   scanned codes), so a nudge from someone who has not announced yet still verifies.
 @MainActor
@@ -166,6 +181,7 @@ final class MeshHost {
     private var isActive = false
     private var displayName: String?
     private var responder: MeshRuntime.Responder?
+    private var blobProvider: MeshRuntime.BlobProvider?
     private var forwarding: Task<Void, Never>?
     private var statusPolling: Task<Void, Never>?
     private var relayWatch: AnyCancellable?
@@ -262,6 +278,7 @@ final class MeshHost {
             displayName: displayName,
             keyFor: { keys.value[$0] })
         if let responder { runtime.serve(responder) }
+        if let blobProvider { runtime.serveBlobs(blobProvider) }
         return runtime
     }
 
@@ -316,15 +333,25 @@ final class MeshHost {
                 return try await runtime.hubRequest(destination: destination, path: path, data: data)
             },
             shutdown: { [weak self] in await self?.runtime.shutdown() },
-            // Blob transfer is not carried yet (photos plan, Task 2): nobody holds anything.
-            fetchBlob: { _, _, _, _, _ in throw BlobFetchError.notHeld },
-            serveBlobs: { _ in }
+            fetchBlob: { [weak self] blob, record, peer, maxBytes, progress in
+                guard let runtime = await self?.runtime else { throw MeshRuntimeError.stopped }
+                return try await runtime.fetchBlob(blob, record: record, from: peer, maxBytes: maxBytes,
+                                                   progress: progress)
+            },
+            serveBlobs: { [weak self] provider in
+                await self?.install(blobProvider: provider)
+            }
         )
     }
 
     private func install(_ responder: @escaping MeshRuntime.Responder) {
         self.responder = responder
         runtime.serve(responder)
+    }
+
+    private func install(blobProvider: @escaping MeshRuntime.BlobProvider) {
+        self.blobProvider = blobProvider
+        runtime.serveBlobs(blobProvider)
     }
 
     private func announce(_ name: String?) {

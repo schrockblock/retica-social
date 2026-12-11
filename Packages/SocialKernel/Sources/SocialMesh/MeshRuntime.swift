@@ -32,6 +32,14 @@ public enum MeshRuntimeError: Error, Equatable, Sendable {
     case stopped
 }
 
+/// What the delegate router needs for blob transfers: the fetches awaiting a Resource, the links a
+/// blob is going out on, and the app's provider.
+struct BlobPlumbing: Sendable {
+    let receiver: BlobReceiveCorrelator
+    let sends: BlobSendLedger
+    let provider: LockIsolated<MeshRuntime.BlobProvider?>
+}
+
 /// Fans `MeshEvent`s out to every `subscribe()`r. Events emitted while nobody is subscribed are
 /// kept (up to `backlogLimit`, newest kept) and handed to the next subscriber, so a `.transportOnline`
 /// that beats `SyncFeature`'s subscription is not lost.
@@ -82,8 +90,11 @@ final class MeshEventHub: Sendable {
 @MainActor
 public final class MeshRuntime {
     public typealias Responder = @Sendable (SyncRequest, _ requester: IdentityHash?) async -> SyncReply
+    public typealias BlobProvider = @Sendable (_ blob: BlobID, _ record: RecordID,
+                                               _ requester: IdentityHash?) async -> BlobAnswer
 
-    /// A pull's (and a hub request's) timeout per phase (link, then response), in seconds.
+    /// A pull's (and a hub request's, and a blob request's) timeout per phase (link, then response),
+    /// in seconds.
     public nonisolated static let requestTimeout: Double = 20
     /// The interface a pushed packet is credited to when no relay slot exists.
     nonisolated static let pushFallbackInterface = InterfaceID("push")
@@ -95,20 +106,33 @@ public final class MeshRuntime {
     nonisolated let requests: MeshLinkRequests
     nonisolated let hub = MeshEventHub()
     private nonisolated let responder = LockIsolated<Responder?>(nil)
+    // Blob transfer (photos): fetches awaiting a Resource, the links we are sending one on, and the
+    // app's provider (nil until `serveBlobs`: every request is then refused).
+    nonisolated let blobReceiver: BlobReceiveCorrelator
+    nonisolated let blobSends: BlobSendLedger
+    private nonisolated let blobProvider = LockIsolated<BlobProvider?>(nil)
     private var pendingPushed: [Data] = []
     public private(set) var isStarted = false
 
     /// - Parameters:
     ///   - keyFor: a sender's 64-byte public key, for verifying its nudges (the people the app
     ///     knows). When it returns nil the key ReTiCA learned from that sender's announce is used.
+    ///   - maxBlobSends: blobs sent at once, across all links; a request beyond that is answered
+    ///     busy. A transfer takes time on the wire, so this is where the limit holds for real.
     ///   - edges: the sockets and clocks; the app passes `.live` (the default).
     public init(identity: Identity, relays: [MeshRelay], displayName: String? = nil,
                 keyFor: @escaping @Sendable (IdentityHash) -> Data? = { _ in nil },
+                maxBlobSends: Int = MediaLimits.standard.maxServing,
                 edges: MeshEdges = .live) {
         self.identity = identity
         let sleep = edges.sleep
         let requests = MeshLinkRequests(sleep: { seconds in await sleep(.seconds(seconds)) })
         self.requests = requests
+        let blobReceiver = BlobReceiveCorrelator(sleep: { seconds in await sleep(.seconds(seconds)) })
+        self.blobReceiver = blobReceiver
+        let blobSends = BlobSendLedger(maxSends: maxBlobSends)
+        self.blobSends = blobSends
+        let blobProvider = self.blobProvider
         let hub = self.hub
         let responder = self.responder
         // A FRESH pool per runtime (Nbhd's MeshClientLive comment): `TCPConnectionPool.liveValue` is
@@ -119,7 +143,9 @@ public final class MeshRuntime {
             Reduce<MeshRoot.State, MeshRoot.Action> { state, action in
                 guard case let .delegate(delegate) = action else { return .none }
                 return MeshRuntime.route(delegate, state: state, requests: requests, hub: hub,
-                                         responder: responder, keyFor: keyFor)
+                                         responder: responder, keyFor: keyFor,
+                                         blobs: BlobPlumbing(receiver: blobReceiver, sends: blobSends,
+                                                             provider: blobProvider))
             }
         } withDependencies: {
             $0.tcpConnectionPool = TCPConnectionPool.liveValue
@@ -146,6 +172,8 @@ public final class MeshRuntime {
         isStarted = false
         store.send(.stop)
         requests.failAll()
+        blobReceiver.failAll()
+        blobSends.releaseAll()
     }
 
     /// `stop()`. The event streams stay open: a later `start()` resumes them.
@@ -243,6 +271,30 @@ public final class MeshRuntime {
         self.responder.setValue(responder)
     }
 
+    // MARK: Blobs
+
+    /// Fetch `blob`, which `record` refers to, from `peer` over an identified Link (`BlobWire`).
+    /// The peer's offer and the bytes received are both refused above `maxBytes`, and the bytes are
+    /// returned only when their SHA-256 is `blob`. `progress` reports bytes received and expected.
+    /// Throws a `BlobFetchError`, `MeshLinkError` when the link, the reply or the Resource does not
+    /// come (`timeout` per phase; then no Resource activity for `BlobWire.idleTimeout`), or
+    /// `MeshRuntimeError.stopped`. The link is closed whatever the outcome.
+    public func fetchBlob(_ blob: BlobID, record: RecordID, from peer: IdentityHash, maxBytes: Int,
+                          timeout: Double = MeshRuntime.requestTimeout, identify: Bool = true,
+                          progress: @escaping @Sendable (Int, Int) -> Void = { _, _ in }) async throws -> Data {
+        guard isStarted else { throw MeshRuntimeError.stopped }
+        let store = self.store
+        return try await requests.fetchBlob(blob, record: record, from: peer, maxBytes: maxBytes,
+                                            timeout: timeout, identify: identify, receiver: blobReceiver,
+                                            progress: progress) { store.send($0) }
+    }
+
+    /// Install the provider inbound blob requests are answered from (replaces any earlier one).
+    /// Until one is installed every request is refused.
+    public nonisolated func serveBlobs(_ provider: @escaping BlobProvider) {
+        blobProvider.setValue(provider)
+    }
+
     // MARK: Push
 
     /// Raw packets the push hub delivered (the app-group inbox), handed to Transport as if received
@@ -267,7 +319,8 @@ public final class MeshRuntime {
     nonisolated static func route(
         _ delegate: MeshRoot.Action.Delegate, state: MeshRoot.State,
         requests: MeshLinkRequests, hub: MeshEventHub, responder: LockIsolated<Responder?>,
-        keyFor: @escaping @Sendable (IdentityHash) -> Data?
+        keyFor: @escaping @Sendable (IdentityHash) -> Data?,
+        blobs: BlobPlumbing
     ) -> Effect<MeshRoot.Action> {
         var effects: [Effect<MeshRoot.Action>] = []
         if let follow = requests.handle(delegate) { effects.append(.send(follow)) }
@@ -288,10 +341,55 @@ public final class MeshRuntime {
                 let reply = await serveReply(body, requester: requester, responder: responder.value)
                 await send(.sendResponse(linkID: linkID, requestID: requestID, body: encodeSyncReply(reply)))
             })
-        case .offline, .linkEstablished, .linkFailed, .responseReceived, .requestFailed, .linkClosed:
+        case let .linkClosed(linkID):
+            // A fetch awaiting its Resource there fails now; a send there is over.
+            blobs.receiver.linkClosed(linkID)
+            blobs.sends.release(linkID)
+        case let .blobResource(signal):
+            switch signal {
+            case let .concluded(linkID), let .failed(linkID): blobs.sends.release(linkID)
+            case .received, .progress: break
+            }
+            blobs.receiver.handle(signal)
+        case let .blobRequested(linkID, requestID, blob, record, requester):
+            effects.append(answerBlobRequest(linkID: linkID, requestID: requestID, blob: blob, record: record,
+                                             requester: requester, state: state, blobs: blobs))
+        case .offline, .linkEstablished, .linkFailed, .responseReceived, .requestFailed:
             break
         }
         return .merge(effects)
+    }
+
+    /// Answer one blob request on our sync link `linkID`: refused with no provider, or when the
+    /// provider refuses or has under `BlobWire.minimumSize` bytes; busy when the link is gone or
+    /// already sending, when `maxBlobSends` sends are under way, or when the provider says so;
+    /// otherwise the size, followed by the bytes as a Resource on the same link. The link is
+    /// reserved BEFORE the provider runs, so two requests racing on it cannot both pass.
+    nonisolated static func answerBlobRequest(
+        linkID: Data, requestID: Data, blob: BlobID, record: RecordID, requester: IdentityHash?,
+        state: MeshRoot.State, blobs: BlobPlumbing
+    ) -> Effect<MeshRoot.Action> {
+        guard let provider = blobs.provider.value else {
+            return .send(.sendBlobReply(linkID: linkID, requestID: requestID, value: BlobWire.refused))
+        }
+        guard state.endpoint.links.contains(where: { $0.linkID == linkID }), blobs.sends.reserve(linkID) else {
+            return .send(.sendBlobReply(linkID: linkID, requestID: requestID, value: BlobWire.busy))
+        }
+        let sends = blobs.sends
+        return .run { send in
+            let answer = await provider(blob, record, requester)
+            guard case let .bytes(bytes) = answer, bytes.count >= BlobWire.minimumSize else {
+                sends.release(linkID)
+                await send(.sendBlobReply(linkID: linkID, requestID: requestID,
+                                          value: answer == .busy ? BlobWire.busy : BlobWire.refused))
+                return
+            }
+            // The link closed while the provider ran: its reservation went with it, and there is
+            // nothing to send on.
+            guard sends.isReserved(linkID) else { return }
+            await send(.sendBlobReply(linkID: linkID, requestID: requestID, value: UInt64(bytes.count)))
+            await send(.sendResource(linkID: linkID, data: bytes))
+        }
     }
 
     /// A packet on our sync destination as an event: an inline record that verifies, or a nudge

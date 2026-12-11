@@ -67,5 +67,25 @@ var socialMigrator: DatabaseMigrator {
               done INTEGER NOT NULL DEFAULT 0)
             """).execute(db)
     }
+    migrator.registerMigration("2026-12-10 blobs") { db in
+        // A photo file this phone holds (the bytes are on disk, named by the hex of `id`), and
+        // which records refer to it.
+        try #sql("""
+            CREATE TABLE blobs(
+              id BLOB PRIMARY KEY NOT NULL,
+              size INTEGER NOT NULL,
+              tier TEXT NOT NULL,
+              mine INTEGER NOT NULL DEFAULT 0,
+              author BLOB NOT NULL,
+              lastShown INTEGER NOT NULL DEFAULT 0)
+            """).execute(db)
+        try #sql("""
+            CREATE TABLE blob_refs(
+              blob BLOB NOT NULL,
+              record BLOB NOT NULL,
+              PRIMARY KEY(blob, record))
+            """).execute(db)
+        try #sql("CREATE INDEX blob_refs_by_record ON blob_refs(record)").execute(db)
+    }
     return migrator
 }

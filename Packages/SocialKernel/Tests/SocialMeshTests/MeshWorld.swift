@@ -133,6 +133,14 @@ final class DelegateLog: Sendable {
             return nil
         }
     }
+    var blobRequests: [(linkID: Data, requestID: Data, blob: Data, record: RecordID, requester: IdentityHash?)] {
+        value.compactMap {
+            if case let .blobRequested(linkID, requestID, blob, record, requester) = $0 {
+                return (linkID, requestID, blob, record, requester)
+            }
+            return nil
+        }
+    }
 }
 
 @MainActor
@@ -194,7 +202,8 @@ final class MeshWorld {
     /// A phone running `MeshRuntime` / `MeshClient.live` dialling the relay, not yet started.
     /// `knowsEveryone`: its `keyFor` answers from `directory`; otherwise it answers nil and nudges
     /// verify only with keys learned from announces.
-    func phone(_ name: String, displayName: String? = nil, knowsEveryone: Bool = true) -> LivePhone {
+    func phone(_ name: String, displayName: String? = nil, knowsEveryone: Bool = true,
+               maxBlobSends: Int = MediaLimits.standard.maxServing) -> LivePhone {
         precondition(lines[name] == nil, "two phones named \(name)")
         let line = Line()
         lines[name] = line
@@ -219,7 +228,7 @@ final class MeshWorld {
         }
         let runtime = MeshRuntime(
             identity: identity, relays: [MeshWorld.relay], displayName: displayName,
-            keyFor: keyFor, edges: edges)
+            keyFor: keyFor, maxBlobSends: maxBlobSends, edges: edges)
         let phone = LivePhone(name: name, runtime: runtime)
         phones.append(phone)
         return phone

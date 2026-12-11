@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import Testing
 import ComposableArchitecture
 import ReTiCA
@@ -206,5 +207,330 @@ struct MeshWorldTests {
         #expect(a.openLinks == 0)
         #expect(b.openLinks == 0)
         await world.shutDown()
+    }
+}
+
+// MARK: - Blobs
+//
+// Promise: "A photo I ask a friend's phone for arrives whole and is the photo; if they will not or
+// cannot give it I am told which, at once; and nobody can hand me more than was signed for."
+//
+// Phones here run the shipping `MeshRuntime` behind `MeshClient.live` (only sockets and clocks are
+// fakes), joined through the simulated relay.
+//
+// | The server                         | blob size | ceiling (maxBytes) | identified | expected                                             | test |
+// |------------------------------------|-----------|--------------------|------------|------------------------------------------------------|------|
+// | holds it                           | 5,000     | 5,000 (= size)     | yes        | the bytes; provider saw (blob, record, me); links closed both sides | aBlobCrossesALink |
+// | refuses                            | any       | any                | yes        | .notHeld, no Resource                                | aRefusalIsNotHeld |
+// | has no provider                    | any       | any                | yes        | .notHeld                                             | aRefusalIsNotHeld |
+// | provider says busy                 | any       | any                | yes        | .busy                                                | busyIsBusy |
+// | all its sends are taken (max 0)    | any       | any                | yes        | .busy, the provider is not asked                     | busyIsBusy |
+// | sends other bytes of the same size | 5,000     | 5,000              | yes        | .hashMismatch                                        | wrongBytesAreAHashMismatch |
+// | offers 100,000                     | 100,000   | 99,999 (size - 1)  | yes        | .tooLarge at the offer; almost nothing carried       | anOfferAboveTheCeilingIsTooLargeAndNothingIsTransferred |
+// | offers 1,000, sends 3,000          | 3,000     | 1,000              | yes        | .tooLarge                                            | moreBytesThanOfferedAreTooLarge |
+// | holds it                           | 900,000   | 900,000            | yes        | the bytes, whole; progress reached the size          | aNineHundredKilobyteBlobArrivesWhole |
+// | holds it                           | 5,000     | 5,000              | no         | the bytes; provider saw requester nil                | anUnidentifiedRequesterIsReportedAsNil |
+// | never online                       | -         | -                  | -          | none here: the link phase is the pull's (`unreachablePull`, `MeshClientLiveTests.unreachablePullThrows`) |
+// | drops mid-transfer                 | -         | -                  | -          | none: the world has no fault injector; the no-progress timeout is Nbhd's code, copied |
+// | a blob over 1 MiB (two segments)   | -         | -                  | -          | none: the largest tier is 1,000,000 bytes, under ReTiCA's 1,048,575-byte segment |
+//
+// Cost guards: a refused or oversize offer carries no Resource (frames counted); every fetch leaves
+// no link, no waiter and no reserved send behind.
+//
+// NOT MODELLED (a pass here says nothing about these): transfer time and bandwidth (frames arrive at
+// once), a Resource failing part-way, rnsd as the relay, two requesters racing for the last send slot.
+
+private func photoBytes(_ count: Int, seed: UInt64 = 1) -> Data {
+    var state = seed &* 0x9E37_79B9_7F4A_7C15 | 1
+    return Data((0..<count).map { _ in
+        state ^= state << 13
+        state ^= state >> 7
+        state ^= state << 17
+        return UInt8(truncatingIfNeeded: state >> 24)
+    })
+}
+
+/// Run `body` while the world's time advances (up to `seconds`); its outcome, or nil if it never ended.
+@MainActor
+private func blobOutcome<T: Sendable>(in world: MeshWorld, upTo seconds: Int,
+                                      _ body: @escaping @MainActor @Sendable () async throws -> T) async -> Result<T, any Error>? {
+    let result = LockIsolated<Result<T, any Error>?>(nil)
+    let task = Task { @MainActor in
+        do {
+            let value = try await body()
+            result.setValue(.success(value))
+        } catch {
+            result.setValue(.failure(error))
+        }
+    }
+    await world.advance(upTo: seconds) { result.value != nil }
+    if result.value == nil { task.cancel() }
+    await task.value
+    return result.value
+}
+
+private func failure<T>(_ outcome: Result<T, any Error>?) -> BlobFetchError? {
+    guard case let .failure(error)? = outcome else { return nil }
+    return error as? BlobFetchError
+}
+
+@Suite("MeshWorld: blobs over a link", .serialized)
+@MainActor
+struct MeshWorldBlobTests {
+    let record = RecordID(unchecked: Data(repeating: 9, count: 32))
+
+    private func startedPhones(serverSends: Int = MediaLimits.standard.maxServing) async -> (MeshWorld, LivePhone, LivePhone) {
+        let world = MeshWorld()
+        await world.startRelay()
+        let a = world.phone("A")
+        let b = world.phone("B", maxBlobSends: serverSends)
+        a.start(); b.start()
+        #expect(await world.advance(upTo: 30) { a.hasPath(to: b) }, "B's announce reaches A")
+        return (world, a, b)
+    }
+
+    /// Nothing of a finished fetch is left on either phone.
+    private func expectNothingLeft(_ world: MeshWorld, _ a: LivePhone, _ b: LivePhone) async {
+        #expect(await world.advance(upTo: 10) { a.runtime.openLinkCount == 0 && b.runtime.openLinkCount == 0 },
+                "the fetch's link is closed on both sides")
+        #expect(a.runtime.requests.correlator.pendingCount == 0)
+        #expect(a.runtime.blobReceiver.pendingCount == 0)
+        #expect(b.runtime.blobSends.count == 0, "the send slot is released")
+    }
+
+    @Test("a blob crosses a link: the bytes arrive, the server saw which blob, which record and who asked, and nothing is left open")
+    func aBlobCrossesALink() async throws {
+        let (world, a, b) = await startedPhones()
+        let photo = photoBytes(5_000)
+        let blob = Data(SHA256.hash(data: photo))
+        let seen = LockIsolated<[(Data, RecordID, IdentityHash?)]>([])
+        await b.client.serveBlobs { asked, about, requester in
+            seen.withValue { $0.append((asked, about, requester)) }
+            return .bytes(photo)
+        }
+        let progress = LockIsolated<[(Int, Int)]>([])
+        let (client, peer, record) = (a.client, b.id, record)
+        let fetched = await blobOutcome(in: world, upTo: 60) {
+            try await client.fetchBlob(blob, record, peer, photo.count) { done, total in
+                progress.withValue { $0.append((done, total)) }
+            }
+        }
+        #expect(try fetched?.get() == photo)
+        #expect(seen.value.count == 1)
+        #expect(seen.value.first?.0 == blob)
+        #expect(seen.value.first?.1 == record)
+        #expect(seen.value.first?.2 == a.id)
+        #expect(progress.value.last?.0 == photo.count)
+        #expect(progress.value.last?.1 == photo.count)
+        #expect(progress.value.allSatisfy { $0.0 <= $0.1 && $0.1 == photo.count })
+        await expectNothingLeft(world, a, b)
+        await world.shutDown()
+    }
+
+    @Test("a refusal, and a phone that serves no blobs at all, are both .notHeld, with no Resource sent")
+    func aRefusalIsNotHeld() async throws {
+        let (world, a, b) = await startedPhones()
+        let blob = Data(SHA256.hash(data: photoBytes(5_000)))
+        let (client, peer, record) = (a.client, b.id, record)
+
+        // No provider installed.
+        let before = world.framesCarried(for: a).down
+        let unserved = await blobOutcome(in: world, upTo: 60) {
+            try await client.fetchBlob(blob, record, peer, 5_000) { _, _ in }
+        }
+        #expect(failure(unserved) == .notHeld)
+
+        await b.client.serveBlobs { _, _, _ in .refused }
+        let refused = await blobOutcome(in: world, upTo: 60) {
+            try await client.fetchBlob(blob, record, peer, 5_000) { _, _ in }
+        }
+        #expect(failure(refused) == .notHeld)
+        // Cost guard: two link handshakes and two one-packet replies, nothing like 5,000 bytes.
+        #expect(world.framesCarried(for: a).down - before <= 12,
+                "A received \(world.framesCarried(for: a).down - before) frames")
+        await expectNothingLeft(world, a, b)
+        await world.shutDown()
+    }
+
+    @Test("busy from the provider is .busy; a phone whose sends are all taken answers .busy without asking its provider")
+    func busyIsBusy() async throws {
+        let (world, a, b) = await startedPhones()
+        let blob = Data(SHA256.hash(data: photoBytes(5_000)))
+        await b.client.serveBlobs { _, _, _ in .busy }
+        let (client, peer, record) = (a.client, b.id, record)
+        let busy = await blobOutcome(in: world, upTo: 60) {
+            try await client.fetchBlob(blob, record, peer, 5_000) { _, _ in }
+        }
+        #expect(failure(busy) == .busy)
+        await expectNothingLeft(world, a, b)
+        await world.shutDown()
+
+        // A server with no send slot at all.
+        let (world2, a2, b2) = await startedPhones(serverSends: 0)
+        let asked = LockIsolated(0)
+        let photo = photoBytes(5_000)
+        await b2.client.serveBlobs { _, _, _ in
+            asked.withValue { $0 += 1 }
+            return .bytes(photo)
+        }
+        let (client2, peer2) = (a2.client, b2.id)
+        let full = await blobOutcome(in: world2, upTo: 60) {
+            try await client2.fetchBlob(blob, record, peer2, 5_000) { _, _ in }
+        }
+        #expect(failure(full) == .busy)
+        #expect(asked.value == 0)
+        await world2.shutDown()
+    }
+
+    @Test("bytes that are not the blob are a .hashMismatch")
+    func wrongBytesAreAHashMismatch() async throws {
+        let (world, a, b) = await startedPhones()
+        let photo = photoBytes(5_000, seed: 1)
+        let other = photoBytes(5_000, seed: 2)
+        let blob = Data(SHA256.hash(data: photo))
+        await b.client.serveBlobs { _, _, _ in .bytes(other) }
+        let (client, peer, record) = (a.client, b.id, record)
+        let fetched = await blobOutcome(in: world, upTo: 60) {
+            try await client.fetchBlob(blob, record, peer, photo.count) { _, _ in }
+        }
+        #expect(failure(fetched) == .hashMismatch)
+        await expectNothingLeft(world, a, b)
+        await world.shutDown()
+    }
+
+    @Test("an offer one byte above the ceiling is .tooLarge at once, and the blob is not carried")
+    func anOfferAboveTheCeilingIsTooLargeAndNothingIsTransferred() async throws {
+        let (world, a, b) = await startedPhones()
+        let photo = photoBytes(100_000)
+        let blob = Data(SHA256.hash(data: photo))
+        await b.client.serveBlobs { _, _, _ in .bytes(photo) }
+        let (client, peer, record) = (a.client, b.id, record)
+        let before = world.framesCarried(for: a).down
+        let received = LockIsolated(0)
+        let fetched = await blobOutcome(in: world, upTo: 60) {
+            try await client.fetchBlob(blob, record, peer, photo.count - 1) { done, _ in
+                received.withValue { $0 = max($0, done) }
+            }
+        }
+        #expect(failure(fetched) == .tooLarge)
+        #expect(received.value == 0, "no progress was ever reported")
+        await world.advance(seconds: 5)
+        // 100,000 bytes are over 200 frames. The requester closes the link on the offer; what the
+        // server had already put on the wire by then is all that arrives.
+        let carried = world.framesCarried(for: a).down - before
+        #expect(carried <= 20, "A received \(carried) frames")
+        await expectNothingLeft(world, a, b)
+        await world.shutDown()
+    }
+
+    @Test("a server that offers 1,000 bytes and then sends 3,000 is .tooLarge")
+    func moreBytesThanOfferedAreTooLarge() async throws {
+        // The server is a bare MeshRoot driven by hand, because the shipping runtime cannot lie.
+        let world = MeshWorld()
+        await world.startRelay()
+        let a = world.phone("A")
+        let b = world.node("B")
+        a.start(); b.start()
+        #expect(await world.advance(upTo: 30) { a.runtime.hasPath(to: b.id) })
+        let padded = photoBytes(3_000)
+        let blob = Data(SHA256.hash(data: padded))
+        let result = LockIsolated<Result<Data, any Error>?>(nil)
+        let (client, peer, record) = (a.client, b.id, record)
+        let task = Task { @MainActor in
+            do {
+                let bytes = try await client.fetchBlob(blob, record, peer, 1_000) { _, _ in }
+                result.setValue(.success(bytes))
+            } catch {
+                result.setValue(.failure(error))
+            }
+        }
+        #expect(await world.advance(upTo: 30) { !b.delegates.blobRequests.isEmpty })
+        let request = try #require(b.delegates.blobRequests.first)
+        #expect(request.blob == blob)
+        #expect(request.record == record)
+        #expect(request.requester == a.id)
+        b.store.send(.sendBlobReply(linkID: request.linkID, requestID: request.requestID, value: 1_000))
+        b.store.send(.sendResource(linkID: request.linkID, data: padded))
+        #expect(await world.advance(upTo: 60) { result.value != nil })
+        await task.value
+        #expect(failure(result.value) == .tooLarge)
+        await world.shutDown()
+    }
+
+    @Test("a 900,000-byte blob arrives whole")
+    func aNineHundredKilobyteBlobArrivesWhole() async throws {
+        let (world, a, b) = await startedPhones()
+        let photo = photoBytes(900_000)
+        let blob = Data(SHA256.hash(data: photo))
+        await b.client.serveBlobs { _, _, _ in .bytes(photo) }
+        let last = LockIsolated<(Int, Int)>((0, 0))
+        let (client, peer, record) = (a.client, b.id, record)
+        let fetched = await blobOutcome(in: world, upTo: 600) {
+            try await client.fetchBlob(blob, record, peer, photo.count) { done, total in
+                last.setValue((done, total))
+            }
+        }
+        let bytes = try #require(try fetched?.get())
+        #expect(bytes.count == 900_000)
+        #expect(bytes == photo)
+        #expect(last.value.0 == 900_000)
+        #expect(last.value.1 == 900_000)
+        await expectNothingLeft(world, a, b)
+        await world.shutDown()
+    }
+
+    @Test("a requester that does not identify is reported to the provider as nil")
+    func anUnidentifiedRequesterIsReportedAsNil() async throws {
+        let (world, a, b) = await startedPhones()
+        let photo = photoBytes(5_000)
+        let blob = Data(SHA256.hash(data: photo))
+        let seen = LockIsolated<[IdentityHash?]>([])
+        await b.client.serveBlobs { _, _, requester in
+            seen.withValue { $0.append(requester) }
+            return .bytes(photo)
+        }
+        let (runtime, peer, record) = (a.runtime, b.id, record)
+        let anonymous = await blobOutcome(in: world, upTo: 60) {
+            try await runtime.fetchBlob(blob, record: record, from: peer, maxBytes: photo.count, identify: false)
+        }
+        #expect(try anonymous?.get() == photo)
+        let identified = await blobOutcome(in: world, upTo: 60) {
+            try await runtime.fetchBlob(blob, record: record, from: peer, maxBytes: photo.count)
+        }
+        #expect(try identified?.get() == photo)
+        #expect(seen.value == [nil, a.id])
+        await world.shutDown()
+    }
+
+    @Test("the send ledger: one send per link, at most the limit at once, and a released slot is free again")
+    func theSendLedgerHoldsItsLimit() {
+        let ledger = BlobSendLedger(maxSends: 2)
+        let (one, two, three) = (Data([1]), Data([2]), Data([3]))
+        #expect(ledger.reserve(one))
+        #expect(!ledger.reserve(one), "a link already sending is busy")
+        #expect(ledger.reserve(two))
+        #expect(!ledger.reserve(three), "the third send at once is refused")
+        ledger.release(one)
+        #expect(ledger.reserve(three))
+        #expect(ledger.count == 2)
+        ledger.releaseAll()
+        #expect(ledger.count == 0)
+    }
+
+    @Test("the reply decodes to a size only at 2 or above and within the ceiling")
+    func theReplyBoundaries() throws {
+        #expect(throws: BlobFetchError.notHeld) { try BlobWire.size(offeredIn: BlobWire.encodeReply(0), maxBytes: 10) }
+        #expect(throws: BlobFetchError.busy) { try BlobWire.size(offeredIn: BlobWire.encodeReply(1), maxBytes: 10) }
+        #expect(try BlobWire.size(offeredIn: BlobWire.encodeReply(2), maxBytes: 10) == 2)
+        #expect(try BlobWire.size(offeredIn: BlobWire.encodeReply(10), maxBytes: 10) == 10)
+        #expect(throws: BlobFetchError.tooLarge) { try BlobWire.size(offeredIn: BlobWire.encodeReply(11), maxBytes: 10) }
+        #expect(throws: BlobFetchError.notHeld) { try BlobWire.size(offeredIn: Data([0xC0]), maxBytes: 10) }
+        // The request round-trips, and anything else is not a request.
+        let blob = Data(repeating: 3, count: 32)
+        let decoded = try #require(BlobWire.decodeRequest(BlobWire.encodeRequest(blob: blob, record: record)))
+        #expect(decoded.blob == blob)
+        #expect(decoded.record == record)
+        #expect(BlobWire.decodeRequest(MsgPack.encode(.bin(blob))) == nil)
+        #expect(BlobWire.decodeRequest(MsgPack.encode(.array([.bin(Data(repeating: 3, count: 31)), .bin(record.bytes)]))) == nil)
     }
 }
