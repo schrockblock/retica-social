@@ -10,6 +10,8 @@ import SocialFeatures
 /// pushed with `navigationDestination(item:)`.
 public struct FeedView: View {
     @Bindable var store: StoreOf<FeedFeature>
+    /// The photo posts whose cards are on screen; reported once still for a moment.
+    @State private var visiblePhotoPosts: Set<RecordID> = []
 
     public init(store: StoreOf<FeedFeature>) {
         self.store = store
@@ -31,7 +33,15 @@ public struct FeedView: View {
                             authorName: store.people.name(of: item.author),
                             audienceLabel: store.state.audienceLabel(for: item),
                             onAuthorTap: { store.send(.authorTapped(item.author)) },
-                            onOpen: { store.send(.postTapped(item.id)) })
+                            onOpen: { store.send(.postTapped(item.id)) },
+                            onPhotoTap: { store.send(.photoTapped(item.id, index: $0)) },
+                            onPhotosVisible: { isVisible in
+                                if isVisible {
+                                    visiblePhotoPosts.insert(item.id)
+                                } else {
+                                    visiblePhotoPosts.remove(item.id)
+                                }
+                            })
                     }
                 }
             }
@@ -39,6 +49,7 @@ public struct FeedView: View {
             .padding(.vertical, 10)
         }
         .background(FeedStyle.page)
+        .modifier(PhotoVisibility(visible: visiblePhotoPosts) { store.send(.postsVisible($0)) })
         .refreshable {
             store.send(.refreshPulled)
         }

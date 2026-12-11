@@ -1,15 +1,51 @@
 import SwiftUI
+import PhotosUI
 import ComposableArchitecture
 import SocialKernel
 import SocialFeatures
 
-/// The box at the top of the feed: "What's on your mind, <name>?", the audience menu, Post, and the
-/// live note saying whether the post will arrive at once.
+/// One chosen photo in the composer's strip: its smallest tier, decoded from the draft itself
+/// (nothing is in the blob store until the post is published).
+private struct DraftThumbnail: View {
+    let draft: ComposerFeature.Draft
+    @State private var image: DecodedImage?
+    @Environment(\.displayScale) private var displayScale
+
+    static let side: CGFloat = 72
+
+    var body: some View {
+        Color.clear
+            .overlay { PlaceholderImage(hash: draft.encoded.item.ph) }
+            .overlay {
+                if let image {
+                    image.image
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                }
+            }
+            .frame(width: Self.side, height: Self.side)
+            .clipShape(.rect(cornerRadius: FeedStyle.cardCorner))
+            .task(id: draft.id) {
+                // The smallest tier is plenty for a 72-point square.
+                guard let tier = draft.encoded.item.tiers.min(by: { $0.size < $1.size }),
+                      let bytes = draft.encoded.blobs[tier.hash]
+                else { return }
+                image = await PhotoImages.decodeInBackground(bytes, maxPixel: Int(Self.side * displayScale * 2))
+            }
+    }
+}
+
+/// The box at the top of the feed: "What's on your mind, <name>?", the chosen photos, the audience
+/// menu, "Add photos", Post, and the live note saying whether the post will arrive at once.
 public struct ComposerView: View {
     @Bindable var store: StoreOf<ComposerFeature>
     let prompt: String
     let myName: String
     @State private var isFocused = false
+    /// What the photo picker last returned; emptied as soon as the files are being loaded.
+    @State private var picked: [PhotosPickerItem] = []
+    @State private var isLoadingPicks = false
+    @Dependency(\.mediaLimits) private var mediaLimits
 
     public init(store: StoreOf<ComposerFeature>, prompt: String, myName: String) {
         self.store = store
@@ -28,6 +64,16 @@ public struct ComposerView: View {
                     .accessibilityIdentifier("composer.text")
                     .padding(.top, 8)
             }
+            if !store.photoOrder.isEmpty {
+                photoStrip
+            }
+            if let photoError = store.photoError {
+                Text(photoError)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityIdentifier("composer.photoError")
+            }
             HStack(spacing: 12) {
                 if store.fixedAudience == nil {
                     audienceMenu
@@ -36,14 +82,20 @@ public struct ComposerView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+                addPhotosButton
                 Spacer()
                 Button {
                     store.send(.postTapped)
                 } label: {
-                    Text("Post")
-                        .font(.subheadline.weight(.semibold))
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 6)
+                    HStack(spacing: 6) {
+                        if store.isPosting {
+                            ProgressView().controlSize(.small)
+                        }
+                        Text("Post")
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 6)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(FeedStyle.accent)
@@ -66,6 +118,81 @@ public struct ComposerView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(.background, in: .rect(cornerRadius: FeedStyle.cardCorner))
         .overlay(RoundedRectangle(cornerRadius: FeedStyle.cardCorner).stroke(Color.gray.opacity(0.25)))
+    }
+
+    /// How many more photos this post can take.
+    private var photoRoom: Int {
+        max(0, mediaLimits.maxPhotos - store.photoOrder.count)
+    }
+
+    /// "Add photos": the system photo picker, images only, for as many as the post can still
+    /// take. The picker runs out of process, so the app asks for no photo-library permission.
+    private var addPhotosButton: some View {
+        PhotosPicker(selection: $picked, maxSelectionCount: max(1, photoRoom), selectionBehavior: .ordered,
+                     matching: .images) {
+            Label("Add photos", systemImage: "photo.on.rectangle")
+                .font(.caption.weight(.semibold))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Color.gray.opacity(0.15), in: .rect(cornerRadius: 4))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(photoRoom == 0 || store.isPosting || isLoadingPicks)
+        .accessibilityIdentifier("composer.addPhotos")
+        .onChange(of: picked) { _, items in
+            guard !items.isEmpty else { return }
+            picked = []
+            isLoadingPicks = true
+            Task {
+                // In pick order. A pick whose file cannot be loaded goes in as empty bytes, so the
+                // composer drops it with its "couldn't be read" message like any unreadable file.
+                var files: [Data] = []
+                for item in items {
+                    files.append((try? await item.loadTransferable(type: Data.self)) ?? Data())
+                }
+                isLoadingPicks = false
+                store.send(.photosPicked(files))
+            }
+        }
+    }
+
+    /// The chosen photos in pick order, each with a remove button, then a spinner for each pick
+    /// still being prepared.
+    private var photoStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(store.photos) { draft in
+                    DraftThumbnail(draft: draft)
+                        .overlay(alignment: .topTrailing) {
+                            Button {
+                                store.send(.removePhotoTapped(draft.id))
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.title3)
+                                    .symbolRenderingMode(.palette)
+                                    .foregroundStyle(.white, .black.opacity(0.6))
+                                    // A finger-sized target around the small mark.
+                                    .frame(width: 36, height: 36, alignment: .topTrailing)
+                                    .padding(2)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(store.isPosting)
+                            .accessibilityLabel("Remove photo")
+                            .accessibilityIdentifier("composer.photo.remove")
+                        }
+                        .accessibilityIdentifier("composer.photo")
+                }
+                ForEach(0..<store.encodingCount, id: \.self) { _ in
+                    ProgressView()
+                        .frame(width: DraftThumbnail.side, height: DraftThumbnail.side)
+                        .background(Color.gray.opacity(0.15), in: .rect(cornerRadius: FeedStyle.cardCorner))
+                        .accessibilityLabel("Preparing photo")
+                }
+            }
+        }
+        .accessibilityIdentifier("composer.photos")
     }
 
     private var audienceMenu: some View {

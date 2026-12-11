@@ -31,6 +31,46 @@ extension DependencyValues {
     }
 }
 
+/// How a screen reads the bytes of a photo it shows. The blob store is installed on the app's
+/// store, where a view cannot reach it; the app root hands it over here when it starts (`task`),
+/// and every photo tile reads through this one shared reader. Before that it holds nothing.
+public final class PhotoReader: Sendable {
+    private let blobs = LockIsolated<BlobStore?>(nil)
+
+    public init() {}
+
+    /// Reads go to `store` from now on.
+    public func install(_ store: BlobStore) {
+        blobs.setValue(store)
+    }
+
+    /// The bytes of a held blob; nil when it is not held, or nothing is installed yet.
+    public func data(_ id: BlobID) async -> Data? {
+        guard let store = blobs.value else { return nil }
+        return await store.data(id)
+    }
+
+    /// Records that a blob was shown at `now` (milliseconds since 1970): the cache drops the least
+    /// recently shown first.
+    public func shown(_ id: BlobID, at now: UInt64) async {
+        guard let store = blobs.value else { return }
+        await store.touch(id, now)
+    }
+}
+
+extension PhotoReader: DependencyKey {
+    /// One reader for the app: the root installs the store, the screens read.
+    public static let liveValue = PhotoReader()
+    public static var testValue: PhotoReader { PhotoReader() }
+}
+
+extension DependencyValues {
+    public var photoReader: PhotoReader {
+        get { self[PhotoReader.self] }
+        set { self[PhotoReader.self] = newValue }
+    }
+}
+
 /// The app root: onboarding until my profile record exists, then the four tabs and the one place
 /// a profile opened from the feed, a post or the Me tab is presented.
 ///
@@ -200,6 +240,8 @@ public struct AppFeature {
     @Dependency(\.blockedPeople) var blockedPeople
     @Dependency(\.spreadLimits) var spreadLimits
     @Dependency(\.mediaLimits) var mediaLimits
+    @Dependency(\.blobStore) var blobStore
+    @Dependency(\.photoReader) var photoReader
 
     public init() {}
 
@@ -249,6 +291,9 @@ public struct AppFeature {
     private func reduceRoot(_ state: inout State, _ action: Action) -> Effect<Action> {
         switch action {
         case .task:
+            // The screens read photo bytes from the blob store this store was given (synchronously,
+            // so the first tile drawn can already read; the same pattern as `blockedPeople.set`).
+            photoReader.install(blobStore)
             let me = state.me
             return .run { [recordStore] send in
                 let profile = try await Self.latestProfile(of: me, in: recordStore)
@@ -369,6 +414,13 @@ public struct AppFeature {
             let retracted = Effect<Action>.merge(
                 retractedPhotoPosts(in: records, state).map { tellMedia(.retracted($0)) })
             return .merge(keys, friendsEffect, feedEffect, groupsPeople, groupsEffect, nameEffect, retracted)
+
+        case let .sync(.delegate(.thumbsArrived(blobs))):
+            // Thumbnails that came with a pull: media checks and keeps them.
+            return tellMedia(.thumbsArrived(blobs))
+
+        case let .sync(.delegate(.postStored(post, from: source))):
+            return tellMedia(.postStored(post, from: source))
 
         case .sync:
             return .none

@@ -9,9 +9,12 @@ enum FeedStyle {
     static let cardCorner: CGFloat = 4
 }
 
-/// One post as a card: avatar, author (tappable), audience badge and time, text, then a line with
-/// the reaction summary and comment count. Plain values in, callbacks out, so the feed, a profile
-/// timeline and a group page can all show it.
+/// One post as a card: avatar, author (tappable), audience badge and time, text, photos, then a
+/// line with the reaction summary and comment count. Plain values in, callbacks out, so the feed,
+/// a profile timeline and a group page can all show it.
+///
+/// Photos: a grid under the text (`PhotoGridView`); the text line is left out of a post that is
+/// photos alone. Which tiers are held comes from the environment (`PhotoEnvironment`).
 public struct PostCardView: View {
     let item: FeedItem
     let authorName: String
@@ -19,23 +22,37 @@ public struct PostCardView: View {
     let onAuthorTap: () -> Void
     /// nil when the card is already the open post.
     let onOpen: (() -> Void)?
+    /// A photo was tapped: its index among the post's photos. nil leaves the photos untappable.
+    let onPhotoTap: ((Int) -> Void)?
+    /// A card with photos came on screen (true) or left it (false). Never called for a text post.
+    let onPhotosVisible: ((Bool) -> Void)?
 
     public init(item: FeedItem, authorName: String, audienceLabel: String,
-                onAuthorTap: @escaping () -> Void, onOpen: (() -> Void)? = nil) {
+                onAuthorTap: @escaping () -> Void, onOpen: (() -> Void)? = nil,
+                onPhotoTap: ((Int) -> Void)? = nil, onPhotosVisible: ((Bool) -> Void)? = nil) {
         self.item = item
         self.authorName = authorName
         self.audienceLabel = audienceLabel
         self.onAuthorTap = onAuthorTap
         self.onOpen = onOpen
+        self.onPhotoTap = onPhotoTap
+        self.onPhotosVisible = onPhotosVisible
     }
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             header
-            Text(item.text)
-                .font(.body)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            if !item.text.isEmpty {
+                Text(item.text)
+                    .font(.body)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            if !item.media.isEmpty {
+                PhotoGridView(items: item.media, onTap: onPhotoTap)
+                    .onAppear { onPhotosVisible?(true) }
+                    .onDisappear { onPhotosVisible?(false) }
+            }
             if !item.reactions.isEmpty || !item.comments.isEmpty {
                 Divider()
                 footer

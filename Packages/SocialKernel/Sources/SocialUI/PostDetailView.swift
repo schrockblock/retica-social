@@ -20,7 +20,12 @@ public struct PostDetailView: View {
                     item: store.item,
                     authorName: store.people.name(of: store.item.author),
                     audienceLabel: store.audienceLabel,
-                    onAuthorTap: { store.send(.authorTapped(store.item.author)) })
+                    onAuthorTap: { store.send(.authorTapped(store.item.author)) },
+                    onPhotoTap: { store.send(.photoTapped(store.item.id, index: $0)) },
+                    // The open post is on screen: its screen-size photos are wanted.
+                    onPhotosVisible: { isVisible in
+                        if isVisible { store.send(.postsVisible([store.item.id])) }
+                    })
                 reactionBar
                 if store.item.author == store.me {
                     Button(role: .destructive) {

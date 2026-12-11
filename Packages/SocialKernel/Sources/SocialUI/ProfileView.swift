@@ -9,6 +9,8 @@ import SocialKernel
 public struct ProfileView<Extra: View>: View {
     @Bindable var store: StoreOf<ProfileFeature>
     let extra: Extra
+    /// The timeline's photo posts whose cards are on screen; reported once still for a moment.
+    @State private var visiblePhotoPosts: Set<RecordID> = []
 
     public init(store: StoreOf<ProfileFeature>, @ViewBuilder extra: () -> Extra) {
         self.store = store
@@ -35,6 +37,7 @@ public struct ProfileView<Extra: View>: View {
             }
         }
         .navigationTitle(store.displayName)
+        .modifier(PhotoVisibility(visible: visiblePhotoPosts) { store.send(.postsVisible($0)) })
         .toolbar {
             if store.blockMenu != .none {
                 ToolbarItem(placement: .primaryAction) {
@@ -218,7 +221,15 @@ public struct ProfileView<Extra: View>: View {
                         item: item,
                         authorName: store.people.name(of: item.author),
                         audienceLabel: AudienceBadge.label(for: item.scope, author: item.author, circleNames: [:]),
-                        onAuthorTap: {})
+                        onAuthorTap: {},
+                        onPhotoTap: { store.send(.photoTapped(item.id, index: $0)) },
+                        onPhotosVisible: { isVisible in
+                            if isVisible {
+                                visiblePhotoPosts.insert(item.id)
+                            } else {
+                                visiblePhotoPosts.remove(item.id)
+                            }
+                        })
                     // The card is its own box: no list cell around it.
                     .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
                     .listRowBackground(Color.clear)

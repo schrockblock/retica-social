@@ -401,6 +401,47 @@ final class ActionLog<Element>: @unchecked Sendable {
         #expect(store.state.viewer == nil)
     }
 
+    /// The screens read photo bytes through the shared `PhotoReader`; starting the app points it
+    /// at the blob store the app's store was given.
+    @Test func startingHandsTheScreensTheBlobStore() async throws {
+        let blobs = BlobStore.inMemory()
+        let post = try photoPost([1], by: signer, at: 10)
+        let bytes = Data([9, 8, 7])
+        let id = try await blobs.put(bytes, "thumb", post.id, signer.identity, true)
+        let reader = PhotoReader()
+        #expect(await reader.data(id) == nil)
+
+        let store = TestStore(initialState: AppFeature.State(me: signer.identity)) {
+            AppFeature()
+        } withDependencies: { [signer, recordStore, now] in
+            $0.signer = signer
+            $0.recordStore = recordStore
+            $0.date.now = now
+            $0.meshClient = .unreachable
+            $0.blobStore = blobs
+            $0.photoReader = reader
+        }
+        store.exhaustivity = .off(showSkippedAssertions: false)
+        await store.send(.task)
+        #expect(await reader.data(id) == bytes)
+        #expect(await reader.data(Data(repeating: 0, count: 32)) == nil)
+        await reader.shown(id, at: 77)
+        #expect(await blobs.rows().map(\.lastShown) == [77])
+        await store.finish()
+        await store.skipReceivedActions()
+    }
+
+    @Test func aStoredPhotoPostReachesMedia() async throws {
+        let ada = Signer.ephemeral()
+        let post = try photoPost([1], by: ada, at: 10)
+        let (store, log) = makeMediaStore()
+        await store.send(.sync(.delegate(.thumbsArrived([Data([1, 2, 3])]))))
+        await store.send(.sync(.delegate(.postStored(post.id, from: ada.identity))))
+        await store.finish()
+        await store.skipReceivedActions()
+        #expect(told(log) == [.thumbsArrived([Data([1, 2, 3])]), .postStored(post.id, from: ada.identity)])
+    }
+
     @Test func reachabilityAndBlocksReachMedia() async throws {
         let ada = Signer.ephemeral()
         let (store, log) = makeMediaStore()

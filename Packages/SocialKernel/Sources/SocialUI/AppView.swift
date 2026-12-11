@@ -35,6 +35,8 @@ public struct AppView: View {
                 .tag(AppFeature.Tab.me)
         }
         .task { await store.send(.task).finish() }
+        // The photo viewer rises from here unless a sheet covers the tabs; then from the sheet.
+        .modifier(PhotoViewerPresenter(store: store, isActive: store.profile == nil && store.onboarding == nil))
         .sheet(item: $store.scope(state: \.onboarding, action: \.onboarding)) { onboardingStore in
             OnboardingView(store: onboardingStore)
                 .interactiveDismissDisabled()
@@ -42,7 +44,12 @@ public struct AppView: View {
         .sheet(item: $store.scope(state: \.profile, action: \.profile)) { profileStore in
             PresentedProfile(root: profileStore,
                              path: $store.scope(state: \.profilePath, action: \.profilePath))
+                // A sheet is a new presentation: give it the photo state and its own viewer.
+                .modifier(PhotoViewerPresenter(store: store, isActive: true))
+                .modifier(PhotoEnvironment(store: store))
         }
+        // Every photo tile below reads what is held, and can ask for a retry, through this.
+        .modifier(PhotoEnvironment(store: store))
     }
 
 }

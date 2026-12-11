@@ -11,6 +11,9 @@ import SocialFeatures
 public struct GroupDetailView: View {
     @Bindable var store: StoreOf<GroupDetailFeature>
     @State private var sharing: SharedCode?
+    /// The photo posts whose cards are on screen; reported once still for a moment.
+    @State private var visiblePhotoPosts: Set<RecordID> = []
+    @Environment(\.photoActions) private var photoActions
 
     /// The code shown by "Share code".
     struct SharedCode: Identifiable {
@@ -48,13 +51,23 @@ public struct GroupDetailView: View {
                             authorName: store.people.name(of: item.author),
                             audienceLabel: store.circle.name,
                             onAuthorTap: { store.send(.authorTapped(item.author)) },
-                            onOpen: { store.send(.postTapped(item.id)) })
+                            onOpen: { store.send(.postTapped(item.id)) },
+                            // The group features have no photo actions: these go straight to the app root.
+                            onPhotoTap: { photoActions.open(item.id, $0) },
+                            onPhotosVisible: { isVisible in
+                                if isVisible {
+                                    visiblePhotoPosts.insert(item.id)
+                                } else {
+                                    visiblePhotoPosts.remove(item.id)
+                                }
+                            })
                     }
                 }
             }
             .padding(10)
         }
         .background(FeedStyle.page)
+        .modifier(PhotoVisibility(visible: visiblePhotoPosts) { photoActions.groupPostsVisible($0) })
         .navigationTitle(store.circle.name)
         .navigationDestination(item: $store.scope(state: \.post, action: \.post)) { postStore in
             PostDetailView(store: postStore)
