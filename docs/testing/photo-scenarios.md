@@ -251,8 +251,8 @@ Not covered by any test here, in rough order of how much a person could be affec
    run shows these.
 2. **Locking the phone in the instant after tapping Post.** The hold is asked for when the post is
    stored, a few milliseconds after the tap. `MeshHost.setActive(false)` before that stops the mesh,
-   and `holdAfterPhotoPost` does not start it again. The scenarios lock one second after posting.
-   Read from the source; no test.
+   and `holdAfterPhotoPost` did not start it again. It now does, as a push wake does. The scenarios
+   lock one second after posting, so this change has no test and has not been tried on a device.
 3. **`MeshHost` waits `MediaLimits.standard.postHold`, not the injected limits.** The same today;
    they part if the dependency is ever overridden in the app.
 4. **A transfer on the wire:** its time, its failing part-way, and the live limit on sends at once

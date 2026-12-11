@@ -296,6 +296,9 @@ final class MeshHost {
         })
         #endif
         photoHolds += 1
+        // Locked in the instant after tapping Post: the mesh was stopped before this hold was
+        // asked for, so start it again, as a push wake does.
+        if !isActive { runtime.start() }
         try? await Task.sleep(for: hold)
         photoHolds -= 1
         stopIfIdle()
