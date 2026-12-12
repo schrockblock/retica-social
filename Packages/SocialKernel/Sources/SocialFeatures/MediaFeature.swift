@@ -10,7 +10,22 @@ import SocialStore
 /// **Fetching.** A stored photo post asks for its thumbnails (`postStored`), a post on screen for
 /// its `screen` size (`postsVisible`), an opened photo for `full` (`photoOpened`); when the post
 /// lacks that tier the largest smaller one it has is used. A tier whose signed size is above this
-/// version's cap for it is treated as absent. Each wanted blob is fetched once at a time, at most
+/// version's cap for it is treated as absent. What scrolls off screen before its fetch starts is no
+/// longer wanted.
+///
+/// **Seeding.** A photo post that came straight from its author in a large public group
+/// (`postSeeded`, from `SyncFeature`'s `photoPostSeeded`) also asks for the `screen` size of each
+/// photo, by the same tier rule as a post on screen, with the author as the source, whether or not
+/// anyone looks: this phone is one of the post's first holders, and later viewers fetch from it.
+/// Nothing when `MediaLimits.seedFetch` is off, the post is retracted (as reported, or as the store
+/// holds it) or its author is blocked here. A seed want is not dropped when its post is off screen,
+/// and it waits behind every other want: one for a post on screen, an opened photo or a thumbnail
+/// is queued ahead of every waiting seed want, and a blob wanted as a seed that then comes on
+/// screen or is opened moves up with it. Like `postStored`, it waits while thumbnails that came
+/// with a pull are being stored, so a photo with no `screen` (whose thumbnail stands in) does not
+/// fetch the thumbnail that came along. Otherwise it is an ordinary fetch.
+///
+/// Each wanted blob is fetched once at a time, at most
 /// `MediaLimits.maxServing` at once (the plan fixes both "at once" numbers at 4; there is one
 /// field). A fetch walks `BlobRules.candidates`, skipping people with no path; the tier's signed
 /// size is the ceiling, and the bytes are stored only when they are no longer than it and their
@@ -88,6 +103,8 @@ public struct MediaFeature {
         case screen
         /// The photo at `index` was opened.
         case full(index: Int)
+        /// The `screen` size of a post this phone is a seed for, from its author first.
+        case seed
     }
 
     /// A photo post as the store holds it.
@@ -108,7 +125,10 @@ public struct MediaFeature {
         var author: IdentityHash
         var scope: SocialKernel.Scope
         var source: IdentityHash?
+        /// Wanted only while its post is on screen: dropped from the queue when it scrolls away.
         var screen: Bool
+        /// Wanted only as a seed: queued behind every other want.
+        var seed = false
         /// Busy rounds already waited out.
         var rounds = 0
     }
@@ -126,6 +146,8 @@ public struct MediaFeature {
     struct WaitingPost: Equatable, Sendable {
         var record: RecordID
         var from: IdentityHash?
+        /// A `postSeeded`, not a `postStored`.
+        var seed = false
     }
 
     public enum Action: Equatable {
@@ -133,6 +155,9 @@ public struct MediaFeature {
         case start
         /// A post with photos was stored; `from` is the peer it came from. Fetches its thumbnails.
         case postStored(RecordID, from: IdentityHash?)
+        /// A stored photo post came straight from its author in a large public group: this phone
+        /// is a seed. Fetches `screen` for each photo, whether or not it is on screen.
+        case postSeeded(RecordID)
         /// The photo posts on screen, followed by the next `MediaLimits.prefetchBelow` photo posts
         /// below them (the caller adds those). Fetches `screen` for each.
         case postsVisible([RecordID])
@@ -228,6 +253,14 @@ public struct MediaFeature {
                 }
                 return resolve([record], for: .thumb(source: from), &state)
 
+            case let .postSeeded(record):
+                guard limits.seedFetch, !state.retracted.contains(record) else { return .none }
+                guard state.thumbsStoring == 0 else {
+                    state.waitingPosts.append(WaitingPost(record: record, from: nil, seed: true))
+                    return .none
+                }
+                return resolve([record], for: .seed, &state)
+
             case let .postsVisible(records):
                 // What scrolled away no longer waits for a slot.
                 let visible = Set(records)
@@ -298,7 +331,7 @@ public struct MediaFeature {
                     let waiting = state.waitingPosts
                     state.waitingPosts = []
                     for post in waiting where !state.retracted.contains(post.record) {
-                        effects.append(resolve([post.record], for: .thumb(source: post.from), &state))
+                        effects.append(resolve([post.record], for: post.seed ? .seed : .thumb(source: post.from), &state))
                     }
                 }
                 return .merge(effects)
@@ -344,7 +377,7 @@ public struct MediaFeature {
             case let .retryDue(blob):
                 guard state.wants[blob] != nil, !state.held.contains(blob), state.fetching[blob] == nil,
                       !state.failed.contains(blob), !state.queue.contains(blob) else { return .none }
-                state.queue.append(blob)
+                enqueue(blob, &state)
                 return pump(&state)
 
             case let .progressed(blob, value):
@@ -377,13 +410,15 @@ public struct MediaFeature {
     /// Reads the posts not yet remembered from the store and reports them all, in order, as
     /// `resolved`. For thumbnails (a post no screen has vetted) the store is also asked what it
     /// holds, since the composer stores my own photos without telling this feature, and a post its
-    /// author already retracted is left out.
+    /// author already retracted is left out. A seeded post read from the store is checked for a
+    /// retract the same way (a remembered one was checked when its thumbnails were wanted).
     private func resolve(_ records: [RecordID], for purpose: Purpose, _ state: inout State) -> Effect<Action> {
         let wanted = records.filter { !state.retracted.contains($0) }
         guard !wanted.isEmpty else { return .none }
         let known = state.posts
         let isThumb: Bool
         if case .thumb = purpose { isThumb = true } else { isThumb = false }
+        let vets = isThumb || purpose == .seed
         if !isThumb, wanted.allSatisfy({ known[$0] != nil }) {
             return want(wanted.compactMap { known[$0] }, for: purpose, &state)
         }
@@ -399,7 +434,7 @@ public struct MediaFeature {
                       let body = record.decode(PostBody.self)?.body, !body.media.isEmpty,
                       body.media.count <= maxPhotos, body.media.allSatisfy(\.isValid)
                 else { continue }
-                if isThumb, await Self.isRetracted(record, records: recordStore) != false { continue }
+                if vets, await Self.isRetracted(record, records: recordStore) != false { continue }
                 posts.append(Post(record: id, author: record.author, scope: record.scope, media: body.media))
             }
             if isThumb { await send(.heldLoaded(await blobStore.held())) }
@@ -407,9 +442,9 @@ public struct MediaFeature {
         }
     }
 
-    /// For each post, the blobs `purpose` needs: the held ones are referenced and marked shown, the
-    /// others queued (unless already wanted or failed). My own post, newly published, asks for the
-    /// background hold.
+    /// For each post, the blobs `purpose` needs: the held ones are referenced (and, when shown,
+    /// marked shown), the others queued (unless already wanted or failed). My own post, newly
+    /// published, asks for the background hold. A seed of a post by someone I blocked wants nothing.
     private func want(_ posts: [Post], for purpose: Purpose, _ state: inout State) -> Effect<Action> {
         let me = signer.identity
         let nowMs = Self.millis(now)
@@ -422,40 +457,58 @@ public struct MediaFeature {
             var items = Array(post.media.enumerated())
             var source: IdentityHash?
             var front = false
+            var shown = true
             switch purpose {
             case let .thumb(from):
                 source = from
+                shown = false
                 if from == nil, post.author == me { effects.append(.send(.delegate(.holdForPhotoPost))) }
             case .screen:
                 break
             case let .full(index):
                 items = items.filter { $0.offset == index }
                 front = true
+            case .seed:
+                if blockedPeople.contains(post.author) { continue }
+                source = post.author
+                shown = false
             }
             for (_, item) in items {
                 guard let tier = Self.tier(of: item, for: purpose, limits: limits) else { continue }
                 let want = Want(blob: tier.hash, record: post.record, tier: tier.name, maxBytes: tier.size,
-                                author: post.author, scope: post.scope, source: source, screen: purpose == .screen)
+                                author: post.author, scope: post.scope, source: source, screen: purpose == .screen,
+                                seed: purpose == .seed)
                 if state.held.contains(tier.hash) {
                     if state.linked.insert(Link(blob: tier.hash, record: post.record)).inserted { toLink.append(want) }
-                    if case .thumb = purpose { continue }
+                    if !shown { continue }
                     if nowMs >= (state.touched[tier.hash] ?? 0) + Self.touchEveryMilliseconds {
                         state.touched[tier.hash] = nowMs
                         toTouch.append(tier.hash)
                     }
                     continue
                 }
-                if state.wants[tier.hash] != nil {
-                    // Already wanted: an opened photo jumps the queue; a failed one waits for a retry.
-                    if front, let at = state.queue.firstIndex(of: tier.hash) {
-                        state.queue.remove(at: at)
-                        state.queue.insert(tier.hash, at: 0)
+                if let existing = state.wants[tier.hash] {
+                    // Already wanted (a failed one waits for a retry). Seeded: now wanted whether
+                    // or not it is on screen. Wanted any other way: no longer behind the seeds, and
+                    // an opened photo jumps the queue.
+                    if purpose == .seed {
                         state.wants[tier.hash]?.screen = false
+                        continue
+                    }
+                    if existing.seed { state.wants[tier.hash]?.seed = false }
+                    if existing.seed || front, let at = state.queue.firstIndex(of: tier.hash) {
+                        state.queue.remove(at: at)
+                        if front {
+                            state.queue.insert(tier.hash, at: 0)
+                            state.wants[tier.hash]?.screen = false
+                        } else {
+                            enqueue(tier.hash, &state)
+                        }
                     }
                     continue
                 }
                 state.wants[tier.hash] = want
-                if front { state.queue.insert(tier.hash, at: 0) } else { state.queue.append(tier.hash) }
+                if front { state.queue.insert(tier.hash, at: 0) } else { enqueue(tier.hash, &state) }
             }
         }
         if !toLink.isEmpty || !toTouch.isEmpty {
@@ -478,7 +531,7 @@ public struct MediaFeature {
         let specs: [TierSpec]
         switch purpose {
         case .thumb: specs = [limits.thumb]
-        case .screen: specs = [limits.thumb, limits.screen]
+        case .screen, .seed: specs = [limits.thumb, limits.screen]
         case .full: specs = limits.tiers
         }
         return specs.reversed().lazy
@@ -496,6 +549,16 @@ public struct MediaFeature {
             effects.append(fetch(want, state))
         }
         return .merge(effects)
+    }
+
+    /// Puts a wanted blob in the queue: a seed want last, any other ahead of every seed want.
+    private func enqueue(_ blob: BlobID, _ state: inout State) {
+        if state.wants[blob]?.seed == true {
+            state.queue.append(blob)
+            return
+        }
+        let at = state.queue.firstIndex { state.wants[$0]?.seed == true } ?? state.queue.endIndex
+        state.queue.insert(blob, at: at)
     }
 
     /// Drops these blobs from everything wanted, stopping a fetch or a wait in progress.
@@ -521,7 +584,7 @@ public struct MediaFeature {
         for blob in blobs where state.failed.contains(blob) && state.wants[blob] != nil {
             state.failed.remove(blob)
             state.wants[blob]?.rounds = 0
-            if !state.queue.contains(blob) { state.queue.append(blob) }
+            if !state.queue.contains(blob) { enqueue(blob, &state) }
         }
         return pump(&state)
     }

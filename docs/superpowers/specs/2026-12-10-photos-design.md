@@ -120,7 +120,17 @@ In a scope of 64 or fewer the author is tried first instead **(call)**: it certa
 
 Everyone who has fetched a tier serves it, so in a large group a photo spreads through the phones that looked at it, the way the post did.
 
-For `screen` and `full` in a large group, the only limit on the author's phone is the 4 transfers at once **(call)**. Early viewers will mostly reach the author, because few others hold the tier yet; later viewers find it nearer. No total is promised. This follows the owner's rule for large groups: set no limit, measure, and record where it strains. If the simulation shows the author's phone saturating, the next step is for the 32 seeds to fetch `screen` on receipt, which is not built now.
+For `screen` and `full` in a large group, the only limit on the author's phone is the 4 transfers at once **(call)**. Early viewers will mostly reach the author, because few others hold the tier yet; later viewers find it nearer. No total is promised. This follows the owner's rule for large groups: set no limit, measure, and record where it strains. If the simulation shows the author's phone saturating, the next step is for the 32 seeds to fetch `screen` on receipt.
+
+### Seeds fetch `screen` on receipt (added 2026-12-11, approved by the owner)
+
+The simulation showed it: at 1,000 members an always-on author's phone served 78% of viewers, and an ordinary author's phone left most viewers with the thumbnail. So the first phones to receive a photo post also fetch its `screen` size, whether or not anyone there looks.
+
+- **Who.** A phone seed-fetches a post when the post is new to it, it came straight from its author (the sender is the author), and the phone would forward it (`SyncFeature.isForwardable`: an open circle above 64 participants that I take part in, not my own post, issued within 24 hours). In practice that is the up to 32 seeds, plus anyone who pulled it from the author within a day.
+- **What.** The `screen` tier of every photo of the post, by the same rule as a post on screen (a photo without `screen` falls back to its thumbnail, which is already held). Never `full`.
+- **How.** The ordinary fetch: the same candidates with the author as source, the same hash and size checks, the same 4 at once, the same busy waits. A seed fetch is not dropped when the post is off screen, and waits behind anything wanted for a post on screen or an opened photo. One that fails is retried by the existing rules (a candidate becomes reachable, the transport comes online, a tap).
+- **Cost (call).** Up to 300,000 bytes per photo, 3,000,000 per post, on each seed. The bytes count against the 500 MB cache like any other photo of someone else's. `MediaLimits.seedFetch` (default true) turns it off.
+- **Not covered.** A seed whose app is not running when the post arrives fetches nothing until it opens the app and sees the post, as before. Friends and private groups are unchanged.
 
 ### The author's side
 

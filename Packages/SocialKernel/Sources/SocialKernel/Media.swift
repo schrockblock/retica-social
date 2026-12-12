@@ -41,6 +41,9 @@ public struct MediaLimits: Equatable, Sendable {
     public var cacheBudgetBytes = 500_000_000
     /// How long the mesh keeps running in the background after I publish a photo post.
     public var postHold: Duration = .seconds(30)
+    /// Whether a phone that gets a photo post straight from its author in a large public group
+    /// (a seed) also fetches its `screen` size, whether or not anyone looks.
+    public var seedFetch = true
 
     public init() {}
 

@@ -43,6 +43,11 @@ import SocialPush
 /// requester, real JPEG encoding and decoding, the views (what a tile shows is `PhotoTiers.choose`
 /// over the app's state, with the bytes read back through the phone's `PhotoReader` and hashed),
 /// iOS ending a background task early, `MeshHost` itself, and a push waking a locked author's phone.
+///
+/// Seeds (`PhotoScenarios`, "Seeds fetch `screen` on receipt"): every phone runs the real seed rule
+/// (`SyncFeature` reports `photoPostSeeded`, `MediaFeature` fetches). A phone whose app is not
+/// running is modelled only as a phone off the air (`sleep()`); a phone that is on the air always
+/// runs its app, so "the seed's app was not running" has no separate model here.
 @MainActor
 final class AppWorld {
     let fabric = InMemoryFabric()
@@ -238,7 +243,7 @@ final class AppPhone {
         var blobs = BlobStore.inMemory()
         let read = blobs.data
         blobs.data = { [readGate] id in
-            await readGate.pass()
+            await readGate.pass(id)
             return await read(id)
         }
         blobStore = blobs
@@ -728,15 +733,19 @@ struct Picture: Codable, Equatable, Sendable {
 }
 
 /// Holds a phone's reads of photo bytes while closed: a slow disk, so that answers to blob requests
-/// take time and "how many at once" can be counted where the bytes are read.
+/// take time and "how many at once" can be counted where the bytes are read. `close(only:)` holds
+/// the reads of those blobs alone (a seeded post's screen size, while its thumbnail still goes out
+/// with the post).
 final class BlobReadGate: Sendable {
     private let closed = LockIsolated(false)
+    private let only = LockIsolated<Set<BlobID>?>(nil)
     /// Reads waiting at the gate now, and the most at one moment.
     let waiting = LockIsolated(0)
     let peak = LockIsolated(0)
 
-    func pass() async {
+    func pass(_ id: BlobID? = nil) async {
         guard closed.value else { return }
+        if let only = only.value, !(id.map(only.contains) ?? false) { return }
         let now = waiting.withValue { count -> Int in
             count += 1
             return count
@@ -746,7 +755,11 @@ final class BlobReadGate: Sendable {
         waiting.withValue { $0 -= 1 }
     }
 
-    func close() { closed.setValue(true) }
+    func close(only blobs: Set<BlobID>? = nil) {
+        only.setValue(blobs)
+        closed.setValue(true)
+    }
+
     func open() { closed.setValue(false) }
 }
 

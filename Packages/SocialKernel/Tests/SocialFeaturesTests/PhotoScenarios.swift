@@ -12,7 +12,9 @@ import SocialMeshTestSupport
 /// fabric (its blob counters).
 ///
 /// The photo limits are the standard ones except `authorFirstUpTo`, shrunk from 64 to 4. A picture
-/// is 200, 2,000 and 5,000 made-up bytes (thumb, screen, full) unless a row says otherwise.
+/// is 200, 2,000 and 5,000 made-up bytes (thumb, screen, full) unless a row says otherwise. The seed
+/// rows (S1 to S10) also shrink the spread limits (`seedSpreadLimits`: large above 4, 2 seeds) and,
+/// for Bob in S7 and S8, his fetch slots to 1 and his prefetch below the screen to 0.
 ///
 /// The harness does not model (a pass says nothing about these): the time a blob takes and a
 /// transfer failing part-way; the live runtime's limit on sends; `MeshHost`, iOS background time and
@@ -793,9 +795,14 @@ import SocialMeshTestSupport
         #expect(world.fabric.sent(of: post, from: ada.me) == (participants > 4 ? 2 : participants - 1))
         for phone in others {
             #expect(phone.sees(post), "\(phone.name)")
-            #expect(await phone.shownTier(of: post) == "thumb", "\(phone.name)")
+            #expect(await phone.holds(Self.picture.hash("thumb")), "\(phone.name)")
+            // Above the threshold Ada's two seeds also fetched the screen size (S1) and show it.
+            let shown = await phone.shownTier(of: post)
+            #expect(shown == "thumb" || (participants > 4 && shown == "screen"), "\(phone.name): \(shown ?? "nil")")
         }
-        #expect(world.fabric.blobRequests.isEmpty, "no thumbnail was fetched on its own")
+        // The thumbnail is never fetched on its own.
+        #expect(world.fabric.blobRequests.allSatisfy { $0.blob != Self.picture.hash("thumb") },
+                "no thumbnail was fetched on its own")
     }
 
     /// `authorFirstUpTo`, shrunk to 4: Bob gets the post from another member while Ada is away.
@@ -984,5 +991,327 @@ import SocialMeshTestSupport
             #expect(bob.blobAsks.isEmpty)
             #expect(!bob.hasRetryMark(of: post))
         }
+    }
+
+    // MARK: - Seeds fetch `screen` on receipt (S1 to S10 in the doc)
+
+    /// The spread limits of the seed rows: large above 4 participants (for 64), `maxSeeds` seeds
+    /// (2, for 32, unless a row says otherwise), and a first receiver forwards to 3, so every phone
+    /// that is not a seed gets the post forwarded at once rather than by a reconcile pull.
+    static func seedSpreadLimits(maxSeeds: Int = 2) -> SpreadLimits {
+        var limits = SpreadLimits()
+        limits.largeAbove = 4
+        limits.maxSeeds = maxSeeds
+        limits.membershipSeeds = 2
+        limits.forwardSmall = 3
+        limits.forwardMedium = 1
+        limits.forwardLarge = 1
+        return limits
+    }
+
+    struct Seeded {
+        var world: AppWorld
+        var ada: AppPhone
+        /// Ada's friends, so her seeds (a post's interested people are its author's friends).
+        var bob: AppPhone
+        var cal: AppPhone
+        /// Members who are not her friends: Dan, then Eve.
+        var others: [AppPhone]
+        var group: CircleID
+        var everyone: [AppPhone] { [bob, cal] + others }
+    }
+
+    /// Ada's public group of `participants` (4 or 5) with Bob and Cal (her friends) and Dan, Eve.
+    static func seeded(participants: Int = 5, media: MediaLimits = media(), bobMedia: MediaLimits? = nil,
+                       limits: SpreadLimits = seedSpreadLimits()) async -> Seeded {
+        let world = Self.world(media: media, limits: limits)
+        let ada = await world.phone("Ada")
+        let bob = await world.phone("Bob", media: bobMedia)
+        let cal = await world.phone("Cal")
+        var others: [AppPhone] = []
+        for name in ["Dan", "Eve"].prefix(participants - 3) { others.append(await world.phone(name)) }
+        await world.befriend(ada, bob)
+        await world.befriend(ada, cal)
+        let group = await PublicGroupScenarios.publicGroup(in: world, owner: ada, joiners: [bob, cal] + others)
+        await world.advance(minutes: 6)
+        #expect(ada.syncParticipants(group).count == participants)
+        return Seeded(world: world, ada: ada, bob: bob, cal: cal, others: others, group: group)
+    }
+
+    /// S1. Nobody looks at the post.
+    @Test(arguments: [4, 5])
+    func aSeedFetchesTheScreenSizeWithoutLooking(participants: Int) async {
+        let s = await Self.seeded(participants: participants)
+        let picture = Self.picture
+        let post = await s.ada.post(photos: [picture], text: "First courgettes", to: .group(s.group))
+        await s.world.settle()
+        let large = participants > 4
+        #expect(s.world.fabric.sent(of: post, from: s.ada.me) == (large ? 2 : participants - 1))
+        for phone in s.everyone {
+            let seed = large && (phone === s.bob || phone === s.cal)
+            #expect(phone.sees(post), "\(phone.name)")
+            #expect(await phone.holds(picture.hash("thumb")), "\(phone.name)")
+            #expect(await phone.holds(picture.hash("screen")) == seed, "\(phone.name)")
+            #expect(phone.blobAsks.map(\.blob) == (seed ? [picture.hash("screen")] : []), "\(phone.name)")
+        }
+        // Each seed asked the author, and only her; nobody else asked anyone.
+        #expect(s.world.fabric.blobRequests.allSatisfy { $0.server == s.ada.me })
+        #expect(s.world.fabric.blobTransfers(from: s.ada.me) == (large ? 2 : 0))
+    }
+
+    enum Outside: String, CaseIterable, Sendable, CustomTestStringConvertible {
+        case friends, privateGroup
+        var testDescription: String { rawValue }
+    }
+
+    /// S2. Five people, above the shrunk threshold, but not an open circle.
+    @Test(arguments: Outside.allCases)
+    func aPostOutsideAPublicGroupIsNotSeeded(_ outside: Outside) async {
+        let world = Self.world(limits: Self.seedSpreadLimits())
+        let ada = await world.phone("Ada")
+        var others: [AppPhone] = []
+        for name in ["Bob", "Cal", "Dan", "Eve"] { others.append(await world.phone(name)) }
+        let to: AppPhone.Audience
+        switch outside {
+        case .friends:
+            for phone in others { await world.befriend(ada, phone) }
+            to = .friends
+        case .privateGroup:
+            to = .group(await world.group(owner: ada, members: others))
+        }
+        let post = await ada.post(photos: [Self.picture], text: "Bins go out on Tuesday", to: to)
+        await world.settle()
+        for phone in others {
+            #expect(phone.sees(post), "\(phone.name)")
+            #expect(await phone.shownTier(of: post) == "thumb", "\(phone.name)")
+            #expect(!(await phone.holds(Self.picture.hash("screen"))), "\(phone.name)")
+        }
+        #expect(world.fabric.blobRequests.isEmpty)
+    }
+
+    /// S4. The seeds sleep through the post; the wall clock moves on to 24 hours after it was
+    /// issued, give or take `offset` seconds; they wake and pull it from Ada.
+    @Test(arguments: [(-10, true), (1, false)])
+    func aPostPulledFromItsAuthorIsSeededOnlyWithinADay(offset: Int, seeds: Bool) async throws {
+        let s = await Self.seeded()
+        let picture = Self.picture
+        for phone in s.everyone { phone.sleep() }
+        let post = await s.ada.post(photos: [picture], text: "Seed swap on Saturday", to: .group(s.group))
+        await s.world.tick()
+        let issued = try #require(try await s.ada.recordStore.record(post)).issuedAt
+        let now = PublicGroupScenarios.nowMillis(s.world)
+        let target = Int64(issued) + 24 * 60 * 60 * 1000 + Int64(offset) * 1000
+        s.world.jumpWallClock(by: TimeInterval(target - Int64(now)) / 1000)
+
+        s.bob.wake()
+        s.cal.wake()
+        await s.world.settle()
+        for phone in [s.bob, s.cal] {
+            #expect(phone.sees(post), "\(phone.name)")
+            #expect(await phone.holds(picture.hash("screen")) == seeds, "\(phone.name)")
+            #expect(phone.blobAsks.map(\.blob) == (seeds ? [picture.hash("screen")] : []), "\(phone.name)")
+        }
+    }
+
+    /// S5. The seeds sleep through two posts and the retract of one; the other is the control that
+    /// shows they were seeding.
+    @Test func aRetractedPostIsNotSeeded() async {
+        let s = await Self.seeded()
+        let taken = Self.picture
+        let kept = Picture(seed: 2)
+        for phone in s.everyone { phone.sleep() }
+        let post = await s.ada.post(photos: [taken], text: "Wrong photo", to: .group(s.group))
+        await s.world.settle()
+        let other = await s.ada.post(photos: [kept], text: "Right photo", to: .group(s.group))
+        await s.world.settle()
+        s.ada.delete(post)
+        await s.world.settle()
+
+        for phone in s.everyone { phone.wake() }
+        await s.world.settle()
+        let takenBlobs = Set(Self.tiers.map { taken.hash($0) })
+        for phone in s.everyone {
+            #expect(await phone.stores(post), "\(phone.name) has the post")
+            #expect(!phone.sees(post), "\(phone.name)")
+            #expect(phone.sees(other), "\(phone.name)")
+            #expect(phone.blobAsks.allSatisfy { !takenBlobs.contains($0.blob) }, "\(phone.name) asks for nothing of it")
+            #expect(!(await phone.holds(taken.hash("screen"))), "\(phone.name)")
+        }
+        for seed in [s.bob, s.cal] {
+            #expect(await seed.holds(kept.hash("screen")), "\(seed.name) seeded the live one")
+        }
+    }
+
+    /// S6. Every member is a seed here (`maxSeeds` 4), so Ada's packet goes to Bob as to Cal.
+    @Test func aBlockedAuthorsPostIsNotSeeded() async {
+        let s = await Self.seeded(limits: Self.seedSpreadLimits(maxSeeds: 4))
+        let picture = Self.picture
+        s.bob.block(s.ada)
+        await s.world.settle()
+        let post = await s.ada.post(photos: [picture], text: "Open day", to: .group(s.group))
+        await s.world.settle()
+        #expect(s.world.fabric.sent(of: post, from: s.ada.me) == 4, "Bob was one of Ada's seeds")
+        #expect(!s.bob.sees(post))
+        #expect(s.world.fabric.blobServersAsked(by: s.bob.me, for: picture.hash("screen")).isEmpty,
+                "Bob fetches no screen size of hers")
+        withKnownIssue("""
+            Not a seed fetch: Bob gets Ada's post forwarded by another member (stored, hidden) and \
+            fetches its thumbnail from that member. The thumbnail that came with the forwarder's \
+            reply is dropped because its author is blocked (MediaFeature.storeThumbs), but \
+            postStored still wants it: MediaFeature.want has no block check for the .thumb purpose \
+            (MediaFeature.swift, `case let .thumb(from)` in want), and BlobRules.candidates only \
+            leaves the blocked author out as a server. Found by this scenario; not changed here \
+            (outside the seed lane's design).
+            """) {
+            #expect(s.bob.blobAsks.isEmpty, "Bob asks for nothing of hers")
+        }
+        #expect(!(await s.bob.holds(picture.hash("screen"))))
+        #expect(await s.cal.holds(picture.hash("screen")), "Cal, also a seed, fetched it")
+    }
+
+    /// Bob's phone with one fetch slot and no prefetch below the screen, its slot taken by a
+    /// photo of Quinn's whose reads are slow. Returns Quinn, the photo and its post.
+    static func busyBob(_ s: Seeded) async -> (AppPhone, Picture, RecordID) {
+        let quinn = await s.world.phone("Quinn")
+        await s.world.befriend(quinn, s.bob)
+        let slow = Picture(seed: 20)
+        let occupier = await quinn.post(photos: [slow], text: "Hedge before", to: .friends)
+        await s.world.settle()
+        #expect(await s.bob.shownTier(of: occupier) == "thumb")
+        quinn.readGate.close(only: [slow.hash("screen")])
+        s.bob.scrollTo(occupier)
+        let gate = quinn.readGate
+        #expect(await poll { gate.waiting.value == 1 }, "Bob's one slot is busy")
+        return (quinn, slow, occupier)
+    }
+
+    static func oneSlot() -> MediaLimits {
+        var limits = Self.media()
+        limits.maxServing = 1
+        limits.prefetchBelow = 0
+        return limits
+    }
+
+    /// S7.
+    @Test func aSeedFetchSurvivesScrollingAwayWhileAVisibleOnlyFetchIsDropped() async {
+        let s = await Self.seeded(bobMedia: Self.oneSlot())
+        let (quinn, slow, occupier) = await Self.busyBob(s)
+        let onScreen = Picture(seed: 21)
+        let seeded = Picture(seed: 22)
+        let friendsPost = await s.ada.post(photos: [onScreen], text: "Just for friends", to: .friends)
+        await s.world.settle()
+        s.bob.scrollTo(occupier, friendsPost)
+        let groupPost = await s.ada.post(photos: [seeded], text: "For the group", to: .group(s.group))
+        await s.world.settle()
+        #expect(await s.cal.holds(seeded.hash("screen")), "the other seed is not held up")
+        #expect(s.bob.blobAsks.map(\.blob) == [slow.hash("screen")], "both wait behind the slow one")
+
+        // Bob scrolls both away.
+        s.bob.scrollTo(occupier)
+        quinn.readGate.open()
+        await s.world.settle()
+        #expect(await s.bob.holds(seeded.hash("screen")), "the seed fetch went ahead")
+        #expect(await s.bob.shownTier(of: groupPost) == "screen")
+        #expect(!(await s.bob.holds(onScreen.hash("screen"))))
+        #expect(s.world.fabric.blobServersAsked(by: s.bob.me, for: onScreen.hash("screen")).isEmpty,
+                "what was only on screen was dropped with it")
+    }
+
+    /// S8.
+    @Test func aVisiblePostIsFetchedAheadOfQueuedSeedFetches() async {
+        let s = await Self.seeded(bobMedia: Self.oneSlot())
+        let (quinn, slow, occupier) = await Self.busyBob(s)
+        let first = Picture(seed: 31)
+        let second = Picture(seed: 32)
+        let onScreen = Picture(seed: 33)
+        _ = await s.ada.post(photos: [first], text: "Seeds one", to: .group(s.group))
+        await s.world.settle()
+        _ = await s.ada.post(photos: [second], text: "Seeds two", to: .group(s.group))
+        await s.world.settle()
+        let friendsPost = await s.ada.post(photos: [onScreen], text: "Look at this", to: .friends)
+        await s.world.settle()
+        s.bob.scrollTo(occupier, friendsPost)
+        await s.world.settle()
+        #expect(s.bob.blobAsks.map(\.blob) == [slow.hash("screen")])
+
+        quinn.readGate.open()
+        await s.world.settle()
+        #expect(s.bob.blobAsks.map(\.blob) == [slow.hash("screen"), onScreen.hash("screen"),
+                                               first.hash("screen"), second.hash("screen")])
+        #expect(await s.bob.shownTier(of: friendsPost) == "screen")
+    }
+
+    /// S9. The point of the feature: Dan, not a seed, looks after Ada has gone.
+    @Test(arguments: [true, false])
+    func aLaterViewerGetsTheScreenSizeFromASeedWhileTheAuthorIsAway(seedFetch: Bool) async {
+        var media = Self.media()
+        media.seedFetch = seedFetch
+        let s = await Self.seeded(media: media)
+        let picture = Self.picture
+        let dan = s.others[0]
+        let post = await s.ada.post(photos: [picture], text: "The pond, frozen", to: .group(s.group))
+        await s.world.settle()
+        for seed in [s.bob, s.cal] {
+            #expect(await seed.holds(picture.hash("screen")) == seedFetch, "\(seed.name)")
+        }
+
+        s.ada.goOffline()
+        dan.scrollTo(post)
+        await s.world.settle()
+        #expect(s.world.fabric.blobTransfers(from: s.ada.me, to: dan.me) == 0)
+        if seedFetch {
+            #expect(await dan.shownTier(of: post) == "screen")
+            #expect(s.world.fabric.blobTransfers(from: s.bob.me, to: dan.me)
+                    + s.world.fabric.blobTransfers(from: s.cal.me, to: dan.me) == 1, "from a seed")
+            #expect(!dan.hasRetryMark(of: post))
+        } else {
+            #expect(await dan.shownTier(of: post) == "thumb")
+            #expect(dan.hasRetryMark(of: post))
+        }
+    }
+
+    /// S10, the guard. Ada's group of 33: all 32 others are her seeds (`maxSeeds` at its standard
+    /// 32; only `largeAbove` is shrunk). Her disk is slow for the screen size, so the first four are
+    /// held while being served and the other 28 are told "busy" together.
+    @Test func thirtyTwoSeedsAskTheAuthorTogether() async {
+        let world = Self.world(limits: Self.seedSpreadLimits(maxSeeds: 32))
+        let ada = await world.phone("Ada")
+        var seeds: [AppPhone] = []
+        for index in 0..<32 { seeds.append(await world.phone("Seed \(index)")) }
+        let group = await PublicGroupScenarios.publicGroup(in: world, owner: ada, joiners: seeds)
+        // Joins reach the owner by her reconcile pulls: one every 5 minutes, from 3 members.
+        for _ in 0..<12 where ada.syncParticipants(group).count < 33 { await world.advance(minutes: 5) }
+        #expect(ada.syncParticipants(group).count == 33)
+        let picture = Self.picture
+        let screen = picture.hash("screen")
+        let gate = ada.readGate
+        gate.close(only: [screen])
+
+        let post = await ada.post(photos: [picture], text: "Harvest supper", to: .group(group))
+        // The nudges coalesce on the clock: step it until the seeds have pulled and asked.
+        for _ in 0..<20 where gate.waiting.value < 4 { await world.tick() }
+        #expect(gate.waiting.value == 4)
+        await world.advance(seconds: 1)
+        #expect(gate.waiting.value == 4, "four are being served, and only four")
+        #expect(world.fabric.sent(of: post, from: ada.me) == 32)
+        let toAda = { world.fabric.blobRequests.filter { $0.server == ada.me && $0.blob == screen } }
+        #expect(Set(toAda().map(\.requester)).count == 32, "every seed asked her")
+
+        gate.open()
+        await world.settle()
+        await world.advance(seconds: 25)
+        await world.settle()
+        #expect(gate.peak.value == 4)
+        var holding = 0
+        for seed in seeds {
+            if await seed.holds(screen) { holding += 1 }
+        }
+        #expect(holding == 32, "every seed holds it after the busy waits")
+        // What "busy" costs her: the first walk of each, then at most three more for each of the 28
+        // turned away.
+        #expect(toAda().count <= 32 + 28 * 3)
+        #expect(world.fabric.blobRequests.allSatisfy { $0.blob == screen })
+        // Measured on 2026-12-11: all 32 hold it, 60 requests reached Ada, 32 transfers from her.
+        #expect(world.fabric.blobTransfers(from: ada.me) <= 32, "nobody is sent it twice by her")
     }
 }

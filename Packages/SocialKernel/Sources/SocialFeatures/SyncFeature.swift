@@ -218,6 +218,10 @@ public struct SyncFeature {
             /// A post with photos was newly stored; `from` is the peer it came from (nil: I
             /// published it, or it waited here for its roster).
             case postStored(RecordID, from: IdentityHash?)
+            /// A post with photos that was newly stored came straight from its author and is one
+            /// I forward (`isForwardable`): this phone is one of its first holders, so it fetches
+            /// the `screen` size too. Sent after that post's `postStored`.
+            case photoPostSeeded(RecordID)
         }
     }
 
@@ -829,7 +833,8 @@ public struct SyncFeature {
     /// Photos: `thumbs` (the blobs of the reply these records came in) are reported as
     /// `thumbsArrived` once the records are in the store, where their posts can be looked up; then
     /// each newly stored post with photos is reported as `postStored`, so whoever fetches its
-    /// thumbnails first sees the ones that came along.
+    /// thumbnails first sees the ones that came along. Such a post that I forward and that came
+    /// straight from its author (`sender` is the author) is then reported as `photoPostSeeded`.
     private func store(_ records: [RecordEnvelope], _ state: State, from sender: IdentityHash? = nil,
                        thumbs: [Data] = []) -> Effect<Action> {
         guard !records.isEmpty || !thumbs.isEmpty else { return .none }
@@ -844,6 +849,9 @@ public struct SyncFeature {
             if !thumbs.isEmpty { await send(.delegate(.thumbsArrived(thumbs))) }
             for record in stored where Self.hasPhotos(record) {
                 await send(.delegate(.postStored(record.id, from: sender)))
+                if forwardable.contains(record.id), sender == record.author {
+                    await send(.delegate(.photoPostSeeded(record.id)))
+                }
             }
             let onward = stored.filter { forwardable.contains($0.id) }
             if !onward.isEmpty { await send(.forward(onward, from: sender)) }

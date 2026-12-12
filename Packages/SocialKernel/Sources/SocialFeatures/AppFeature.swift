@@ -422,6 +422,11 @@ public struct AppFeature {
         case let .sync(.delegate(.postStored(post, from: source))):
             return tellMedia(.postStored(post, from: source))
 
+        case let .sync(.delegate(.photoPostSeeded(post))):
+            // One of the first holders of a photo post in a large public group: media fetches its
+            // screen size too.
+            return tellMedia(.postSeeded(post))
+
         case .sync:
             return .none
 

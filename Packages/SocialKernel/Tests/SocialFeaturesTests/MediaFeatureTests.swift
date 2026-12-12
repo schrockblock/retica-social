@@ -54,6 +54,21 @@ import SocialMeshTestSupport
 // | someone else's post is stored with no source   | author                | no hold                                               | myOwnPostAsksForTheHold |
 // | a blocked author's photo was still wanted      | -                     | dropped: not asked for when the transport returns     | blockingDropsWhatWasStillWanted |
 //
+// SEEDING (`postSeeded`: a photo post came straight from its author in a large public group)
+// | What happens                                   | Who holds it          | expected                                              | test |
+// |------------------------------------------------|-----------------------|-------------------------------------------------------|------|
+// | a post of three photos is seeded: one with screen, one thumb only (held), one whose screen another post brought | author | that one screen asked for, of the author first though the scope is large; the held ones referenced; `full` never | aSeededPostFetchesTheScreenSizeOfEachPhoto |
+// | `seedFetch` off                                | author                | nothing asked                                         | noSeedFetchWhenOffRetractedOrBlocked |
+// | the post was reported retracted                | author                | nothing asked                                         | noSeedFetchWhenOffRetractedOrBlocked |
+// | its retract is in the store, not yet reported  | author                | nothing asked                                         | noSeedFetchWhenOffRetractedOrBlocked |
+// | its author is blocked                          | others refuse         | nobody asked                                          | noSeedFetchWhenOffRetractedOrBlocked |
+// | a seed want, the post never on screen; then the screen moves on | author (slot busy) | kept and fetched                     | aSeedWantIsNotDroppedWhenItsPostIsOffScreen |
+// | a visible-only want, then the screen moves on  | author (slot busy)    | dropped, never asked                                  | aSeedWantIsNotDroppedWhenItsPostIsOffScreen |
+// | seeded, then on screen, then off               | author (slot busy)    | kept (it is still a seed)                             | aSeedWantIsNotDroppedWhenItsPostIsOffScreen |
+// | on screen, then seeded, then off               | author (slot busy)    | kept                                                  | aSeedWantIsNotDroppedWhenItsPostIsOffScreen |
+// | three seed wants wait; a post comes on screen; a photo is opened; a seeded post comes on screen | author (slot busy) | asked: opened, visible, the seeded one now visible, then the other seeds in order | visibleAndOpenedGoAheadOfQueuedSeeds |
+// | seeded while the thumbnails of the same pull are still being stored (a photo without screen) | author | nothing asked: the thumbnail came with the pull | aSeedWaitsForThumbnailsBeingStored |
+//
 // SERVING (someone asks my phone)
 // | Requester            | Record                          | expected                         | test |
 // |----------------------|---------------------------------|----------------------------------|------|
@@ -770,6 +785,194 @@ final class BlobGate: Sendable {
         #expect(asked(a.hash("thumb")).count == before, "the blocked author's photo is not asked for again")
         #expect(asked(b.hash("thumb")).suffix(2).sorted() == [bea.identity, cal.identity].sorted(),
                 "and a blocked person is not asked for anything")
+    }
+
+    // MARK: - Seeding
+
+    @Test func aSeededPostFetchesTheScreenSizeOfEachPhoto() async throws {
+        try await seedGroup()
+        var limits = MediaLimits.standard
+        limits.authorFirstUpTo = 3   // 4 readers: a large scope, where the author would go last
+        let a = TestPhoto(seed: 1)
+        let small = TestPhoto(seed: 2, tiers: [("thumb", 150)])
+        let shared = TestPhoto(seed: 3)
+        let earlier = try await seed(photoPost([shared], by: owner, scope: group, at: 1_800_000_000_001))
+        try await hold(shared, for: earlier, tiers: ["thumb", "screen"])
+        let post = try await seed(photoPost([a, small, shared], by: owner, scope: group, at: 1_800_000_000_002))
+        try await hold(small, for: post)
+        await peer(owner, holding: [a, small, shared])
+        await peer(bea)
+        await peer(cal)
+        let store = makeStore(limits: limits)
+        await start(store)
+
+        await store.send(.postSeeded(post.id))
+        #expect(await reach(store) { store.state.held.contains(a.hash("screen")) })
+        await done(store)
+        // The author is the source: asked first, and only her.
+        #expect(fabric.blobRequests.map(\.blob) == [a.hash("screen")])
+        #expect(asked(a.hash("screen")) == [owner.identity])
+        #expect(asked(a.hash("full")).isEmpty)
+        #expect(await blobStore.refs(a.hash("screen")) == [post.id])
+        // What was held is referenced for this post too, without asking anyone.
+        #expect(await blobStore.refs(shared.hash("screen")) == [earlier.id, post.id])
+        #expect(await blobStore.refs(small.hash("thumb")) == [post.id])
+        #expect(store.state.wants.isEmpty)
+    }
+
+    @Test func noSeedFetchWhenOffRetractedOrBlocked() async throws {
+        try await seedGroup()
+        let photos = (0..<4).map { TestPhoto(seed: UInt8($0 + 1)) }
+        var posts: [RecordEnvelope] = []
+        for (index, photo) in photos.enumerated() {
+            posts.append(try await seed(photoPost([photo], by: owner, scope: group, at: 1_800_000_000_000 + UInt64(index))))
+        }
+        await peer(owner, holding: photos)
+        await peer(bea)
+        await peer(cal)
+
+        // Off.
+        var off = MediaLimits.standard
+        off.seedFetch = false
+        let quiet = makeStore(limits: off)
+        await start(quiet)
+        await quiet.send(.postSeeded(posts[0].id))
+        await done(quiet)
+        #expect(fabric.blobRequests.isEmpty, "seedFetch off")
+
+        let store = makeStore()
+        await start(store)
+        // Reported retracted.
+        await store.send(.retracted(posts[1].id))
+        await store.send(.postSeeded(posts[1].id))
+        await done(store)
+        #expect(fabric.blobRequests.isEmpty, "a retracted post")
+        // Retracted in the store, not yet reported.
+        try await seed(retractRecord(of: posts[2], by: owner))
+        await store.send(.postSeeded(posts[2].id))
+        await done(store)
+        #expect(fabric.blobRequests.isEmpty, "a retract in the store")
+        // Its author blocked: the other readers would be asked; nobody is.
+        blocked.set([owner.identity])
+        await store.send(.postSeeded(posts[3].id))
+        await done(store)
+        #expect(fabric.blobRequests.isEmpty, "a blocked author")
+        #expect(store.state.wants.isEmpty)
+        // The control: the same post seeded with nothing in the way is fetched.
+        blocked.set([])
+        await store.send(.postSeeded(posts[3].id))
+        #expect(await reach(store) { store.state.held.contains(photos[3].hash("screen")) })
+        await done(store)
+    }
+
+    /// One fetch slot, taken by a photo whose holder is slow: everything else waits in the queue.
+    func busySlot(_ store: TestStoreOf<MediaFeature>, _ occupier: RecordEnvelope) async {
+        await store.send(.postsVisible([occupier.id]))
+        #expect(await waitUntil { fabric.blobRequests.count == 1 })
+        #expect(await reach(store) { store.state.fetching.count == 1 })
+    }
+
+    @Test func aSeedWantIsNotDroppedWhenItsPostIsOffScreen() async throws {
+        try await seedGroup()
+        var limits = MediaLimits.standard
+        limits.maxServing = 1
+        // o: the slow one in the slot; x: seeded only; y: on screen only; s: seeded, then on
+        // screen; v: on screen, then seeded.
+        let (o, x, y, s, v) = (TestPhoto(seed: 1), TestPhoto(seed: 2), TestPhoto(seed: 3), TestPhoto(seed: 4), TestPhoto(seed: 5))
+        var posts: [RecordEnvelope] = []
+        for (index, photo) in [o, x, y, s, v].enumerated() {
+            posts.append(try await seed(photoPost([photo], by: owner, scope: group, at: 1_800_000_000_000 + UInt64(index))))
+        }
+        let gate = BlobGate()
+        await peer(owner, holding: [o, x, y, s, v], gate: gate)
+        let store = makeStore(limits: limits)
+        await start(store)
+        await busySlot(store, posts[0])
+
+        // One at a time: each reads the store before it wants anything.
+        await store.send(.postSeeded(posts[1].id))
+        #expect(await reach(store) { store.state.queue == [x.hash("screen")] })
+        await store.send(.postSeeded(posts[3].id))
+        #expect(await reach(store) { store.state.queue == [x.hash("screen"), s.hash("screen")] })
+        await store.send(.postsVisible([posts[0].id, posts[2].id, posts[3].id, posts[4].id]))
+        #expect(await reach(store) { store.state.queue.count == 4 })
+        await store.send(.postSeeded(posts[4].id))
+        #expect(await reach(store) { store.state.wants[v.hash("screen")]?.screen == false })
+        // The screen moves on to the slow one alone.
+        await store.send(.postsVisible([posts[0].id]))
+        await done(store)
+        #expect(Set(store.state.queue) == [x.hash("screen"), s.hash("screen"), v.hash("screen")])
+
+        gate.open()
+        #expect(await reach(store) {
+            store.state.held.isSuperset(of: [x.hash("screen"), s.hash("screen"), v.hash("screen")])
+        })
+        await done(store)
+        #expect(asked(y.hash("screen")).isEmpty, "the visible-only want went with the screen")
+        #expect(fabric.blobRequests.count == 4)
+    }
+
+    @Test func visibleAndOpenedGoAheadOfQueuedSeeds() async throws {
+        try await seedGroup()
+        var limits = MediaLimits.standard
+        limits.maxServing = 1
+        let photos = (0..<6).map { TestPhoto(seed: UInt8($0 + 1)) }
+        var posts: [RecordEnvelope] = []
+        for (index, photo) in photos.enumerated() {
+            posts.append(try await seed(photoPost([photo], by: owner, scope: group, at: 1_800_000_000_000 + UInt64(index))))
+        }
+        let (o, x1, x2, x3, y, z) = (photos[0], photos[1], photos[2], photos[3], photos[4], photos[5])
+        let gate = BlobGate()
+        await peer(owner, holding: photos, gate: gate)
+        let store = makeStore(limits: limits)
+        await start(store)
+        await busySlot(store, posts[0])
+
+        // One at a time: each reads the store before it wants anything.
+        for index in 1...3 {
+            await store.send(.postSeeded(posts[index].id))
+            #expect(await reach(store) { store.state.queue.count == index })
+        }
+        #expect(store.state.queue == [x1, x2, x3].map { $0.hash("screen") })
+        await store.send(.postsVisible([posts[0].id, posts[4].id]))
+        #expect(await reach(store) { store.state.queue == [y, x1, x2, x3].map { $0.hash("screen") } })
+        await store.send(.photoOpened(posts[5].id, index: 0))
+        #expect(await reach(store) { store.state.queue == [z.hash("full")] + [y, x1, x2, x3].map { $0.hash("screen") } })
+        // A seeded post comes on screen: it moves up behind the other visible one.
+        await store.send(.postsVisible([posts[0].id, posts[4].id, posts[3].id]))
+        #expect(await reach(store) { store.state.queue == [z.hash("full")] + [y, x3, x1, x2].map { $0.hash("screen") } })
+
+        gate.open()
+        #expect(await reach(store) { store.state.held.count == 6 })
+        await done(store)
+        #expect(fabric.blobRequests.map(\.blob) == [o.hash("screen"), z.hash("full")] + [y, x3, x1, x2].map { $0.hash("screen") })
+    }
+
+    @Test func aSeedWaitsForThumbnailsBeingStored() async throws {
+        try await seedGroup()
+        let t = TestPhoto(seed: 1, tiers: [("thumb", 150)])
+        let post = try await seed(photoPost([t], by: owner, scope: group))
+        await peer(owner, holding: [t])
+        // A blob store whose puts wait at a gate: the pull's thumbnail is still being stored.
+        let gate = BlobGate()
+        var slow = blobStore
+        let base = blobStore
+        slow.put = { bytes, tier, record, author, mine in
+            await gate.pass()
+            return try await base.put(bytes, tier, record, author, mine)
+        }
+        let store = makeStore(blobs: slow)
+
+        await store.send(.thumbsArrived([t.data("thumb")]))
+        #expect(await waitUntil { gate.waiting.value == 1 })
+        await store.send(.postStored(post.id, from: owner.identity))
+        await store.send(.postSeeded(post.id))
+        await quiet()
+        #expect(fabric.blobRequests.isEmpty)
+        gate.open()
+        #expect(await reach(store) { store.state.held == [t.hash("thumb")] })
+        await done(store)
+        #expect(fabric.blobRequests.isEmpty, "the thumbnail came with the pull; neither wanted it again")
     }
 
     // MARK: - Serving

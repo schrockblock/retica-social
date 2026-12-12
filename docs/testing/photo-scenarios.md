@@ -242,6 +242,143 @@ added for that reason.
 c. All mutations reverted (`git status` shows no file under `Sources/` changed); everything passes
 again.
 
+## Seeds fetch `screen` on receipt (added 2026-12-11)
+
+Spec: "Seeds fetch `screen` on receipt" in the photos design. The promise:
+
+> In a large public group, the first phones to get a photo post straight from its author also fetch
+> its screen size without anyone looking, so a later viewer gets the screen size from one of them
+> when the author is gone; no other phone fetches more than it did before, and the author's phone
+> still serves at most 4 at once.
+
+### Harness for these rows
+
+- `seedSpreadLimits()`: **`largeAbove` 4** (for 64), **`maxSeeds` 2** (for 32), `membershipSeeds` 2,
+  **`forwardSmall` 3**, so that every phone that is not a seed gets the post forwarded within the
+  same second and none waits for a reconcile pull (which may come from the author and would make it
+  a seed by the spec's rule). S6 raises `maxSeeds` to 4 so every member is a seed. S10 keeps
+  `maxSeeds` at its standard 32 and shrinks only `largeAbove`; it steps the clock 5 minutes at a
+  time (up to an hour) until Ada knows all 33 participants, since joins reach her by reconcile pulls.
+- S7 and S8 give Bob one fetch slot (`maxServing` 1, `prefetchBelow` 0) and hold it busy with a
+  slow read on Quinn's phone (`BlobReadGate.close(only:)`, new: the gate now holds only the named
+  blobs, so other reads on that phone go through).
+- The author's seeds are chosen by befriending: a post's interested people are its author's friends
+  (`Interest.of`), and `Spread.seeds` takes them first. Ada befriends Bob and Cal, so they are her
+  two seeds; Dan and Eve get the post forwarded by them. Each row checks that Ada sent exactly 2
+  packets for the post.
+- The 24-hour rows move the wall clock (`jumpWallClock`) between the post and the seeds waking, so
+  the real 24 hours is the boundary, not a shrunk one; the exact millisecond is
+  `SyncFeatureSeedTests`'.
+- "Holds the screen size" reads the phone's own blob store; "asked" reads the fabric's blob
+  requests. Nobody scrolls unless a row says so.
+
+### The matrix
+
+Written before the tests. P is the number of participants against the shrunk threshold of 4.
+
+| # | Scenario | Group | P | Receiver got it from | Post | Expected | Boundary |
+|---|---|---|---|---|---|---|---|
+| S1 | `aSeedFetchesTheScreenSizeWithoutLooking` (4; 5) | public | 4, 5 | Ada (Bob, Cal); a seed (Dan, Eve at 5) | fresh | at 4 nobody asks for anything; at 5 Bob and Cal hold the screen size without scrolling, Dan and Eve hold only the thumbnail and asked for nothing | `largeAbove` n / n + 1; sender the author / a forwarder |
+| S2 | `aPostOutsideAPublicGroupIsNotSeeded` (friends; private group) | Friends; private | 3; 5 | Ada | fresh | nobody asks for anything | open / closed circle; friends scope |
+| S3 | my own post | public | 5 | (I wrote it) | fresh | n/a here: my own tiers are in my blob store from the composer, so no fetch can be seen whatever the rule says. `SyncFeatureSeedTests.myOwnPostIsNeverSeeded` | author is me / not |
+| S4 | `aPostPulledFromItsAuthorIsSeededOnlyWithinADay` (24 h − 10 s; 24 h + 1 s) | public | 5 | Ada, after the seeds slept | 24 h − 10 s; 24 h + 1 s old | under: Bob holds the screen size; over: he asks for nothing | `forwardMaxAgeMilliseconds` either side |
+| S5 | `aRetractedPostIsNotSeeded` | public | 5 | Ada, after everyone slept through two posts and the retract of one | retracted; live (control) | nobody asks for anything of the retracted one or holds its screen size; Bob and Cal hold the live one's screen size | live / retracted |
+| S6 | `aBlockedAuthorsPostIsNotSeeded` | public | 5 | (Bob blocked Ada; `maxSeeds` 4) | fresh | Bob fetches no screen size of hers and asks for nothing at all (the second: known issue, below); Cal, the other seed, holds the screen size | author blocked / not |
+| S7 | `aSeedFetchSurvivesScrollingAwayWhileAVisibleOnlyFetchIsDropped` | public + Friends | 5 | Ada | fresh | Bob's one fetch slot is busy; a seed want and a want for a Friends post on screen both wait; he scrolls both away: the seed want is fetched, the other is never asked for | seed / visible-only want, off screen |
+| S8 | `aVisiblePostIsFetchedAheadOfQueuedSeedFetches` | public + Friends | 5 | Ada | fresh | two seed wants wait; a Friends post comes on screen: its screen size is asked for before either seed fetch | queue order |
+| S9 | `aLaterViewerGetsTheScreenSizeFromASeedWhileTheAuthorIsAway` (seedFetch on; off) | public | 5 | a seed (Dan) | fresh | on: Ada goes offline, Dan scrolls to it and gets the screen size from Bob or Cal, nothing from Ada; off: Bob and Cal hold no screen size, Dan sees the thumbnail with the retry mark | `MediaLimits.seedFetch` on / off; the point of the feature |
+| S10 | guard `thirtyTwoSeedsAskTheAuthorTogether` | public | 33 | Ada (all 32 are seeds) | fresh | Ada never answers more than 4 at once (slow disk); every request to Ada is counted and bounded by 32 × 4 (a walk and three busy waits each); how many of the 32 hold the screen size afterwards is asserted and written down below | `maxServing` 4 against 32 askers |
+| 19 | `thumbsArriveWithTheForwardedPost` (changed) | public | 4; 5 | | | every phone holds the thumbnail and shows it, or at 5 a seed shows the screen size; no thumbnail is fetched on its own (was: shows the thumbnail, no blob request at all; at 5 the seeds now fetch `screen` by design) | |
+
+### Each boundary, both sides
+
+| Boundary | One side | Other side |
+|---|---|---|
+| Participants 4 / 5 (`largeAbove`, for 64 / 65) | S1 (4) | S1 (5); 64 / 65 themselves: `SyncFeatureSeedTests` |
+| Sender is the author / a forwarder | S1 (Bob, Cal) | S1 (Dan, Eve) |
+| Open circle / Friends / private group | S1 | S2 |
+| Issued 24 h ago or less / more | S4 (under) | S4 (over); exact ms: `SyncFeatureSeedTests` |
+| Author someone else / me | S1 | S3 (n/a, unit) |
+| `seedFetch` on / off | S9 (on) | S9 (off) |
+| Live / retracted | S1 | S5 |
+| Author not blocked / blocked | S1, S6 (Cal) | S6 (Bob) |
+| Seed want / visible-only want, scrolled away | S7 (seed kept) | S7 (visible-only dropped) |
+| Visible want / seed want, in the queue | S8 | S8 |
+| Author reachable / away, for a later viewer | S1 | S9 |
+| 4 askers / 32 at once | row 21 (6 at once, private) | S10 |
+
+### Cells with no scenario ("none"), and why
+
+- **A seed whose app is not running:** none. It fetches nothing until it opens the app and sees the
+  post, as before (the spec's "Not covered"); S4 has seeds that sleep and wake, which is the same
+  path once the app runs.
+- **A seed's fetch failing and retried:** none here. The retry rules are unchanged and shared
+  (`MediaFeatureTests`, rows 8, 9).
+- **The cache filling with seeded photos:** none. Eviction is unchanged; a seeded blob is someone
+  else's and counts against the budget like any other (row 17 covers the rule).
+- **More than 33 phones:** the simulation (`spread-limits.md`, owned by another lane).
+- **A closed circle above 64 at unit level:** n/a. `CircleBook.maxMembers` is 64, so a closed
+  roster can never be above the threshold; S2's private group covers "closed" whole-phone.
+
+### Unit tests for the same rule
+
+- `SyncFeatureSeedTests`: seeded at 65 and not at 64 participants; not when forwarded; a pulled post
+  exactly 24 h old is seeded and one 1 ms older is not; a text post and a duplicate are not; my own
+  post (published, or echoed back to me) is not.
+- `AppFeatureTests.aSeededPhotoPostReachesMedia`.
+- `MediaFeatureTests` (Seeding): only `screen` of each photo is asked for, from the author first,
+  held refs linked; nothing when `seedFetch` is off, the post is retracted (reported, or in the
+  store) or its author is blocked, with an unblocked control; a seed want is not dropped off screen
+  while a visible-only one is; visible, opened and thumbnail wants go ahead of queued seeds and a
+  queued seed blob moves up when it comes on screen; a seed waits for thumbnails being stored.
+
+### What these scenarios found
+
+**Known issue (S6): a blocked author's forwarded photo post still has its thumbnail fetched.** Bob
+blocked Ada. Her post reaches him forwarded by another member (stored, hidden from him). The
+thumbnail that came with that reply is dropped because its author is blocked
+(`MediaFeature.storeThumbs`), but the post's `postStored` still wants the thumbnail: the `.thumb`
+branch of `MediaFeature.want` has no block check, and `BlobRules.candidates` only leaves the
+blocked author out as a server. So Bob asks Cal for it and stores it. He never sees it. Cost: one
+thumbnail of traffic per such post. This is the thumbnail path, which was there before seeding and
+is outside this lane's design, so it is recorded with `withKnownIssue` and not changed. The seed
+part of S6 (no screen size fetched for a blocked author) holds.
+
+**S10, measured 2026-12-11** (33 phones on one fabric, Ada's screen read held until 4 asks wait):
+all 32 seeds hold the screen size; 60 blob requests reached Ada (bound asserted: 32 + 28 × 3 =
+116); 32 transfers from Ada (asserted: at most 32, nobody is sent it twice by her); Ada never
+answered more than 4 at once. Gap 16 (seeds that end `failed`) did not occur here.
+
+**Row 19's change** is the design, not a defect: at 5 participants the two seeds now show the
+screen size where they showed the thumbnail.
+
+### Three-step verification (seeds)
+
+All new and changed tests: 97 tests in the four suites (`PhotoScenarios`, `SyncFeatureSeedTests`,
+`MediaFeatureTests`, `AppFeatureTests`).
+
+(a) All passed, with 2 known issues (row 28's, and S6's above).
+
+(b) One batch of mutations, all applied together:
+
+| Mutation | Where |
+|---|---|
+| seed when the sender is *not* the author (`forwardable != (sender == author)`) | `SyncFeature.store` |
+| thumbnails never attached to a pull reply (`request.thumbs == false`) | `SyncFeature` reply |
+| `photoPostSeeded` routed twice, and retracts not told to media | `AppFeature` |
+| `seedFetch` ignored; seeds do not wait for thumbnails being stored | `MediaFeature.postSeeded` |
+| no blocked-author check, source nil, seed wants droppable when off screen | `MediaFeature.want` |
+| `enqueue` always appends (no priority over seeds) | `MediaFeature.enqueue` |
+| a seeded post read from the store is not checked for a retract | `MediaFeature.resolve` |
+
+Every one of the 21 new or changed tests failed, every argument case included. The first batch
+left S5 passing (it asserted only "nothing asked", which a broken seed also satisfies); S5 then
+gained a live post as a control that the seeds must fetch, and failed under the batch.
+
+(c) Reverted (the production diff is only the seed change). Full package suite after the revert:
+853 tests, all passed, 6 known issues: row 28, S6, the two existing ones in `PublicGroupScenarios`
+and `BlockScenarios`, and two in `SpreadSimulationTests` (another lane's, in progress at the time).
+
 ## Gaps that remain
 
 Not covered by any test here, in rough order of how much a person could be affected.
@@ -278,4 +415,32 @@ Not covered by any test here, in rough order of how much a person could be affec
 11. **Readers at exactly 29 s and 31 s,** an unidentified requester, real image encoding, the
     views: see "Cells with no scenario" and "What the harness does not model".
 12. **More than a dozen phones.** The simulation stands in for them, with its own list of what it
-    leaves out.
+    leaves out. (S10 runs 33, for the seed guard only.)
+
+Seeds (S1 to S10):
+
+13. **A seed whose app is not running when the post arrives fetches nothing** until the app runs
+    and the post is on screen, as before (the spec's "Not covered"). The harness cannot show this
+    at all: a phone on the air always runs its app, and a phone off the air is asleep.
+14. **Seed fetches already in flight are not paused.** A visible post's fetch goes ahead of queued
+    seed wants (S8), but if all 4 slots hold seed fetches it waits for one to finish. With real
+    transfer time (300,000 bytes per photo) that wait is not modelled; the fabric moves bytes at once.
+15. **A seeded blob counts as just shown.** `MediaFeature.fetch` marks every blob it stores as shown
+    (`BlobStore.touch`), seeds included, so for eviction a seed's screen size is as fresh as one a
+    person looked at. Eviction was left unchanged by design.
+16. **A seed that is told "busy" by the author, and by every other candidate, through all three
+    waits, ends `failed`** and is retried only by the existing rules (a candidate becomes reachable,
+    the transport comes online, a tap). In S10 none did (32 of 32 hold it), but that is the
+    fabric's instant transfers; with real transfer time the three waits (22 s in all) could run out.
+17. **Which pull stores the post decides whether a phone seeds.** A phone nudged by the author and
+    by a forwarder at nearly the same moment pulls from each (nudges coalesce per sender); if the
+    forwarder's reply is stored first, the phone does not seed. The harness's ordering is its own;
+    live ordering is not modelled.
+18. **The cost on a metered connection:** up to 3,000,000 bytes per post on each seed, with no check
+    of the network kind. Not modelled.
+19. **A blocked author's forwarded photo post has its thumbnail fetched** (S6, known issue above).
+20. **What the seed harness does not model:** real transfer time and partial transfers (the fabric
+    moves bytes at once, so the slot contention in S7, S8 and S10 is made with a held disk read, not
+    a slow link); battery and background limits on a seed; a seed's app being killed mid-fetch;
+    membership spreading at real scale (S10 waits for it to settle before posting); more than 33
+    phones.

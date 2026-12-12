@@ -290,7 +290,7 @@ final class ActionLog<Element>: @unchecked Sendable {
     func told(_ log: MediaLog) -> [MediaFeature.Action] {
         log.value.filter { action in
             switch action {
-            case .start, .postStored, .postsVisible, .photoOpened, .retryTapped, .retracted, .blocked,
+            case .start, .postStored, .postSeeded, .postsVisible, .photoOpened, .retryTapped, .retracted, .blocked,
                  .peerReachable, .transportOnline, .thumbsArrived:
                 return true
             default:
@@ -440,6 +440,19 @@ final class ActionLog<Element>: @unchecked Sendable {
         await store.finish()
         await store.skipReceivedActions()
         #expect(told(log) == [.thumbsArrived([Data([1, 2, 3])]), .postStored(post.id, from: ada.identity)])
+    }
+
+    /// A photo post that came straight from its author in a large public group: media is told to
+    /// seed it, after it was told the post was stored.
+    @Test func aSeededPhotoPostReachesMedia() async throws {
+        let ada = Signer.ephemeral()
+        let post = try photoPost([1], by: ada, at: 10)
+        let (store, log) = makeMediaStore()
+        await store.send(.sync(.delegate(.postStored(post.id, from: ada.identity))))
+        await store.send(.sync(.delegate(.photoPostSeeded(post.id))))
+        await store.finish()
+        await store.skipReceivedActions()
+        #expect(told(log) == [.postStored(post.id, from: ada.identity), .postSeeded(post.id)])
     }
 
     @Test func reachabilityAndBlocksReachMedia() async throws {

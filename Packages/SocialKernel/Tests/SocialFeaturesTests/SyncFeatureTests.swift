@@ -640,6 +640,163 @@ private func rosterRecord(_ owner: Signer, _ circle: CircleID, _ members: [Signe
     }
 }
 
+// SEEDS (`photoPostSeeded`, the photos design's "Seeds fetch `screen` on receipt")
+//
+// Real here: `SyncFeature` and its record store. The open circle is built from a charter and
+// joins (`CircleBook.rebuild`); the standard `SpreadLimits` (64, 24 hours) are used as they are.
+//
+// | Circle             | Participants | Record                 | Came from   | Age            | expected                           | test |
+// |--------------------|--------------|------------------------|-------------|----------------|------------------------------------|------|
+// | open               | 64           | photo post             | its author  | fresh          | `postStored`, no seed              | aPhotoPostStraightFromItsAuthorIsSeededAboveTheThreshold |
+// | open               | 65           | photo post             | its author  | fresh          | `postStored`, then `photoPostSeeded` | aPhotoPostStraightFromItsAuthorIsSeededAboveTheThreshold |
+// | open               | 65           | photo post             | a forwarder | fresh          | `postStored`, no seed              | aForwardedPhotoPostIsNotSeeded |
+// | open               | 65           | photo post, pulled     | its author  | exactly 24 h   | seeded                             | aPulledPhotoPostIsSeededOnlyWithinADay |
+// | open               | 65           | photo post, pulled     | its author  | 24 h + 1 ms    | no seed                            | aPulledPhotoPostIsSeededOnlyWithinADay |
+// | open               | 65           | text post              | its author  | fresh          | no seed (no `postStored` either)   | onlyAPhotoPostIsSeeded |
+// | open               | 65           | the same photo post again | its author | fresh       | nothing (not new)                  | onlyAPhotoPostIsSeeded |
+// | closed (private)   | 65           | -                      | -           | -              | n/a: a private group has at most `CircleBook.maxMembers` (64), never above `largeAbove`; with the threshold shrunk, `PhotoScenarios.aPostOutsideAPublicGroupIsNotSeeded` | - |
+// | open               | 65           | my photo post, published | (me)      | fresh          | `postStored(from: nil)`, no seed   | myOwnPostIsNeverSeeded |
+// | open               | 65           | my photo post          | "me" (an echo) | fresh       | no seed                            | myOwnPostIsNeverSeeded |
+
+@MainActor
+@Suite struct SyncFeatureSeedTests {
+    static let now = Date(timeIntervalSince1970: 1_800_000_000)
+    static let nowMs: UInt64 = 1_800_000_000_000
+
+    let owner = Signer.ephemeral()
+    let me = Signer.ephemeral()
+    let author = Signer.ephemeral()
+    let forwarder = Signer.ephemeral()
+    let recordStore: RecordStore
+    let delegates = LockIsolated<[SyncFeature.Action.Delegate]>([])
+    let photo = TestPhoto(seed: 1)
+
+    init() throws {
+        recordStore = try RecordStore.inMemory()
+    }
+
+    /// A circle of `participants` people: the owner, me, the author, the forwarder and strangers.
+    /// Open: a charter and joins. Returns my store and the circle.
+    func makeStore(participants: Int, me signer: Signer? = nil) throws -> (TestStoreOf<SyncFeature>, CircleID) {
+        let (circle, nonce) = CircleID.mint(owner: owner.identity)
+        let others = (0..<(participants - 4)).map { _ in Signer.ephemeral() }
+        let people = [me, author, forwarder] + others
+        let charter = try owner.sign(
+            RosterBody(circle: circle, kind: .open, name: "Allotment", members: [owner.identity], revision: 1, nonce: nonce),
+            kind: .roster, scope: .circle(circle), issuedAt: Self.nowMs - 5_000_000)
+        var joins: [RecordEnvelope] = []
+        for (index, person) in people.enumerated() {
+            joins.append(try #require(RecordEnvelope(try person.sign(
+                JoinBody(circle: circle), kind: .join, scope: .circle(circle),
+                issuedAt: Self.nowMs - 4_000_000 + UInt64(index)))))
+        }
+        let book = CircleBook.rebuild(from: [charter], membership: joins)
+        #expect(book.participants(of: circle).count == participants)
+        var mesh = MeshClient()
+        mesh.deliver = { _, _ in }
+        mesh.pull = { _, _ in .empty }
+        mesh.incoming = { AsyncStream { $0.finish() } }
+        mesh.hasPath = { _ in true }
+        let store = TestStore(initialState: SyncFeature.State(me: (signer ?? me).identity, book: book)) {
+            CombineReducers {
+                SyncFeature()
+                Reduce<SyncFeature.State, SyncFeature.Action> { [delegates] _, action in
+                    if case let .delegate(delegate) = action { delegates.withValue { $0.append(delegate) } }
+                    return .none
+                }
+            }
+        } withDependencies: { [recordStore] in
+            $0.meshClient = mesh
+            $0.recordStore = recordStore
+            $0.outboxStore = try! OutboxStore.inMemory()
+            $0.blobStore = BlobStore.inMemory()
+            $0.blockedPeople = BlockedPeople()
+            $0.continuousClock = TestClock()
+            $0.date.now = Self.now
+            $0.spreadLimits = .standard
+        }
+        store.exhaustivity = .off
+        return (store, circle)
+    }
+
+    func post(by signer: Signer, in circle: CircleID, age: UInt64 = 1_000) throws -> RecordEnvelope {
+        try photoPost([photo], by: signer, scope: .circle(circle), at: Self.nowMs - age)
+    }
+
+    func receive(_ record: RecordEnvelope, from sender: Signer, _ store: TestStoreOf<SyncFeature>) async {
+        await store.send(.mesh(.recordReceived(record.bytes, from: sender.identity)))
+        await store.finish()
+    }
+
+    /// The seed delegates sent so far.
+    var seeded: [RecordID] {
+        delegates.value.compactMap { if case let .photoPostSeeded(id) = $0 { id } else { nil } }
+    }
+
+    @Test(arguments: [64, 65])
+    func aPhotoPostStraightFromItsAuthorIsSeededAboveTheThreshold(participants: Int) async throws {
+        let (store, circle) = try makeStore(participants: participants)
+        let photoPost = try post(by: author, in: circle)
+        await receive(photoPost, from: author, store)
+        if participants > 64 {
+            #expect(delegates.value == [.stored([photoPost]), .postStored(photoPost.id, from: author.identity),
+                                        .photoPostSeeded(photoPost.id)])
+        } else {
+            #expect(delegates.value == [.stored([photoPost]), .postStored(photoPost.id, from: author.identity)])
+        }
+    }
+
+    @Test func aForwardedPhotoPostIsNotSeeded() async throws {
+        let (store, circle) = try makeStore(participants: 65)
+        let photoPost = try post(by: author, in: circle)
+        await receive(photoPost, from: forwarder, store)
+        #expect(delegates.value.contains(.postStored(photoPost.id, from: forwarder.identity)))
+        #expect(seeded.isEmpty)
+    }
+
+    /// Exactly 24 hours (86,400,000 ms) old, and one millisecond more.
+    @Test(arguments: [(UInt64(86_400_000), true), (UInt64(86_400_001), false)])
+    func aPulledPhotoPostIsSeededOnlyWithinADay(age: UInt64, seeds: Bool) async throws {
+        let (store, circle) = try makeStore(participants: 65)
+        let photoPost = try post(by: author, in: circle, age: age)
+        await store.send(.pulled(SyncReply(records: [photoPost.bytes]), scope: .circle(circle), from: author.identity))
+        await store.finish()
+        #expect(delegates.value.contains(.postStored(photoPost.id, from: author.identity)))
+        #expect(seeded == (seeds ? [photoPost.id] : []))
+    }
+
+    @Test func onlyAPhotoPostIsSeeded() async throws {
+        let (store, circle) = try makeStore(participants: 65)
+        let words = try envelope(PostBody(text: "words"), by: author, scope: .circle(circle), at: Self.nowMs - 2_000)
+        await receive(words, from: author, store)
+        #expect(delegates.value == [.stored([words])])
+        let photoPost = try post(by: author, in: circle)
+        await receive(photoPost, from: author, store)
+        #expect(seeded == [photoPost.id])
+        // The same post again: not new, nothing is reported.
+        await receive(photoPost, from: author, store)
+        #expect(seeded == [photoPost.id])
+    }
+
+    @Test func myOwnPostIsNeverSeeded() async throws {
+        let (store, circle) = try makeStore(participants: 65)
+        let mine = try post(by: me, in: circle)
+        await store.send(.publish(mine))
+        await store.finish()
+        #expect(delegates.value.contains(.postStored(mine.id, from: nil)))
+        #expect(seeded.isEmpty)
+
+        // My post as a peer hands it back to me (a new phone of mine, say, before it stored it):
+        // straight from its author, by the sender's word, and still never seeded.
+        let (fresh, freshCircle) = try makeStore(participants: 65)
+        let again = try post(by: me, in: freshCircle)
+        delegates.setValue([])
+        await receive(again, from: me, fresh)
+        #expect(delegates.value.contains(.postStored(again.id, from: me.identity)))
+        #expect(seeded.isEmpty)
+    }
+}
+
 /// Polls a condition, yielding between checks.
 @MainActor
 func waitUntil(timeout: Duration = .seconds(2), _ condition: () -> Bool) async -> Bool {
