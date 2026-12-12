@@ -44,9 +44,12 @@ struct SpreadSimulation {
         var sessions: [[(Int, Int)]]
         /// The minute each member got the post (while online), nil if never.
         var gotAt: [Int?]
-        /// Whom each member got it from (the author for itself).
+        /// Whom each member got it from (the author for itself; meaningless where `gotAt` is nil).
         var source: [Int]
         var postMinute: Int
+        /// How long after the post a member that gets it still forwards it (and so, for photos,
+        /// still seed-fetches it), in minutes.
+        var forwardMaxAgeMinutes: Int
         var horizon: Int
         var record: RecordID
         /// Members who hold the post but were handed no thumbnail with it: each would have to
@@ -235,7 +238,8 @@ struct SpreadSimulation {
             pulledTransfers: pulled)
         let thumbless = (0..<n).filter { holder[$0] && !hasThumb[$0] }.count
         return (result, Trace(ids: ids, sessions: sessions, gotAt: gotAt, source: source,
-                              postMinute: config.postMinute, horizon: horizon, record: record,
+                              postMinute: config.postMinute, forwardMaxAgeMinutes: forwardMinutes,
+                              horizon: horizon, record: record,
                               separateThumbFetches: thumbless))
     }
 
@@ -401,11 +405,25 @@ struct SpreadSimulation {
 ///   is (`peerReachable`), and when the viewer next opens the app (`transportOnline`).
 /// - Only the author holds the tier at the start. With `authorAlwaysOn` the author's phone never
 ///   leaves (a Mac left running, or an author who keeps the app open): the worst case for it.
+/// - Seeds fetch `screen` on receipt (`seedsFetchScreen`, the spec's rule of 2026-12-11): a member
+///   that got the post straight from the author, within `forwardMaxAgeMinutes` of the post, starts
+///   the same fetch at the second it got the post (it was online then), whether or not it looks,
+///   by the same walk with the author as source, the same serving limit and the same busy waits
+///   and retries. A seed that also looks starts nothing more when it looks: the blob is already
+///   wanted (`MediaFeature`: "a failed one waits for a retry"). Off, the model is the one before
+///   the rule, figure for figure.
 ///
 /// What it leaves out: a transfer cut off by either phone leaving; a viewer scrolling past before
 /// the fetch starts; `full` fetches; more than one photo; prefetching for posts below; a push
-/// waking an offline candidate; everything `SpreadSimulation` leaves out.
+/// waking an offline candidate or an offline seed; the author's 30-second hold after posting (its
+/// posting session already lasts `sessionMinutes`, longer than the hold); a seed fetch waiting
+/// behind fetches for other posts on screen (one post at a time); everything `SpreadSimulation`
+/// leaves out.
 struct PhotoViewing {
+    /// Bytes of one photo's `screen` size (the spec's ceiling), and photos per post in this model.
+    static let screenBytes = 300_000
+    static let photosPerPost = 1
+
     struct Config {
         var viewChance = 0.5
         var transferSeconds = 2
@@ -413,6 +431,8 @@ struct PhotoViewing {
         /// `MediaFeature.busyBackoffs`, in seconds.
         var busyBackoffs = [2, 5, 15]
         var authorAlwaysOn = false
+        /// `MediaLimits.seedFetch`: phones that got the post from the author fetch `screen` at once.
+        var seedsFetchScreen = true
     }
 
     struct Result {
@@ -437,7 +457,21 @@ struct PhotoViewing {
         /// are not counted: for them the author is the source). The order of asking makes this
         /// impossible.
         var authorServedNeedlessly = 0
+        /// Phones that got the post straight from the author (at any time), and of those the ones
+        /// that seed-fetched (`seedsFetchScreen`), and the seeds that had it by the end.
+        var fromAuthor = 0
+        var seeds = 0
+        var seedsServed = 0
+        /// Transfers to seed phones, each `screenBytes * photosPerPost`.
+        var seedTransfers = 0
+        /// Runs in which more phones seed-fetched than got the post from the author.
+        var runsWithMoreSeedsThanFromAuthor = 0
+        /// Every transfer the author's phone made (to viewers and seeds).
+        var authorTransfers = 0
+        /// The most transfers any one phone was serving at once.
+        var peakServing = 0
 
+        var seedBytes: Int { seedTransfers * PhotoViewing.screenBytes * PhotoViewing.photosPerPost }
         var shareServedByAuthor: Double { Double(servedByAuthor) / Double(max(1, viewers)) }
         var shareAskedAuthor: Double { Double(askedAuthor) / Double(max(1, viewers)) }
         var shareServed: Double { Double(served) / Double(max(1, viewers)) }
@@ -459,6 +493,13 @@ struct PhotoViewing {
             authorRequests += other.authorRequests
             authorBusy += other.authorBusy
             authorServedNeedlessly += other.authorServedNeedlessly
+            fromAuthor += other.fromAuthor
+            seeds += other.seeds
+            seedsServed += other.seedsServed
+            seedTransfers += other.seedTransfers
+            runsWithMoreSeedsThanFromAuthor += other.runsWithMoreSeedsThanFromAuthor
+            authorTransfers += other.authorTransfers
+            peakServing = max(peakServing, other.peakServing)
             authorBusiestMinuteServed = max(authorBusiestMinuteServed, other.authorBusiestMinuteServed)
             authorBusiestMinuteAsked = max(authorBusiestMinuteAsked, other.authorBusiestMinuteAsked)
         }
@@ -564,16 +605,28 @@ struct PhotoViewing {
         var askedPerMinute: [Int: Int] = [:]
         var result = Result()
         var queue = Queue()
+        var isSeed = [Bool](repeating: false, count: n)
 
         for i in 1..<n {
             guard let got = trace.gotAt[i] else { continue }
+            // The seed rule draws nothing from `rng`, so the same members look with it on or off.
+            if trace.source[i] == author {
+                result.fromAuthor += 1
+                if config.seedsFetchScreen, got - trace.postMinute <= trace.forwardMaxAgeMinutes {
+                    isSeed[i] = true
+                    result.seeds += 1
+                    queue.push(got * 60, i, .attempt)
+                }
+            }
             guard Double.random(in: 0..<1, using: &rng) < config.viewChance else { continue }
             let t = got * 60 + Int.random(in: 0..<60, using: &rng)
             firstLook[i] = t
             lookingUntil[i] = session(i, at: t)?.1 ?? t
             result.viewers += 1
-            queue.push(t, i, .attempt)
+            // A seed's fetch is already wanted: looking starts nothing more.
+            if !isSeed[i] { queue.push(t, i, .attempt) }
         }
+        if result.seeds > result.fromAuthor { result.runsWithMoreSeedsThanFromAuthor += 1 }
 
         while let event = queue.pop(), event.time < horizon {
             let t = event.time
@@ -582,8 +635,12 @@ struct PhotoViewing {
             case let .done(server):
                 active[server] -= 1
                 holds[viewer] = true
+                if server == author { result.authorTransfers += 1 }
+                if isSeed[viewer] { result.seedTransfers += 1 }
+                guard firstLook[viewer] >= 0 else { continue }
                 result.served += 1
-                result.waits.append(t - firstLook[viewer])
+                // A seed may have it before it looks: no wait.
+                result.waits.append(max(0, t - firstLook[viewer]))
                 if server == author { result.servedByAuthor += 1 }
                 if t <= lookingUntil[viewer] { result.servedWhileLooking += 1 }
 
@@ -607,7 +664,8 @@ struct PhotoViewing {
                     if candidate == author {
                         result.authorRequests += 1
                         askedPerMinute[t / 60, default: 0] += 1
-                        if !asked[viewer] {
+                        // A share of viewers: a seed that never looks is not counted.
+                        if !asked[viewer], firstLook[viewer] >= 0 {
                             asked[viewer] = true
                             result.askedAuthor += 1
                         }
@@ -619,6 +677,7 @@ struct PhotoViewing {
                         continue
                     }
                     active[candidate] += 1
+                    result.peakServing = max(result.peakServing, active[candidate])
                     if candidate == author {
                         servedPerMinute[t / 60, default: 0] += 1
                         // (A viewer the author itself sent the post to asks the author first: by design.)
@@ -648,6 +707,7 @@ struct PhotoViewing {
                 }
             }
         }
+        result.seedsServed = (0..<n).filter { isSeed[$0] && holds[$0] }.count
         result.authorBusiestMinuteServed = servedPerMinute.values.max() ?? 0
         result.authorBusiestMinuteAsked = askedPerMinute.values.max() ?? 0
         return result
@@ -692,12 +752,19 @@ struct PhotoViewing {
         }
     }
 
-    /// One busy group of 1,000, 4 runs: the author's phone open as any member's is, or always on.
-    static func thousand(authorAlwaysOn: Bool) -> PhotoViewing.Result {
+    /// One busy group of 1,000, 4 runs: the author's phone open as any member's is, or always on;
+    /// seeds fetching the screen size on receipt (the app's rule) or not.
+    static func thousand(authorAlwaysOn: Bool, seedsFetchScreen: Bool = true) -> PhotoViewing.Result {
         var config = PhotoViewing.Config()
         config.authorAlwaysOn = authorAlwaysOn
+        config.seedsFetchScreen = seedsFetchScreen
         return PhotoViewing.total(spread(1_000, busy), config, trials: 4, seed: 4_200)
     }
+
+    /// Each is built once, on first use, and shared by the guards below.
+    static let ordinary = thousand(authorAlwaysOn: false)
+    static let ordinaryWithoutSeeds = thousand(authorAlwaysOn: false, seedsFetchScreen: false)
+    static let alwaysOn = thousand(authorAlwaysOn: true)
 
     /// The plan's guard, in a busy group of 1,000.
     ///
@@ -709,14 +776,14 @@ struct PhotoViewing {
     /// There the order does what it can (nobody is served by the author while another candidate of
     /// theirs could have served), and the figure still fails: recorded below, not loosened.
     @Test func theAuthorIsNeverAskedByMoreThanHalfTheViewersAtAThousand() {
-        let ordinary = Self.thousand(authorAlwaysOn: false)
+        let ordinary = Self.ordinary
         print("PHOTO-GUARD busy 1000, author as any member: viewers \(ordinary.viewers), asked the author "
               + "\(ordinary.askedAuthor) (\(ordinary.shareAskedAuthor)), served by the author \(ordinary.servedByAuthor), "
               + "served \(ordinary.served), while looking \(ordinary.servedWhileLooking)")
         #expect(ordinary.viewers >= 1_500, "about half of 4,000 members looked (\(ordinary.viewers))")
         #expect(ordinary.shareAskedAuthor <= 0.5, "asked the author: \(ordinary.shareAskedAuthor)")
 
-        let alwaysOn = Self.thousand(authorAlwaysOn: true)
+        let alwaysOn = Self.alwaysOn
         let byOthers = alwaysOn.served - alwaysOn.servedByAuthor
         print("PHOTO-GUARD busy 1000, author always on: viewers \(alwaysOn.viewers), asked the author "
               + "\(alwaysOn.askedAuthor) (\(alwaysOn.shareAskedAuthor)), served by others \(byOthers), "
@@ -724,8 +791,51 @@ struct PhotoViewing {
         #expect(alwaysOn.served == alwaysOn.viewers, "with the author on, everyone gets it")
         #expect(alwaysOn.authorServedNeedlessly == 0)
         #expect(byOthers >= 300, "the phone the post came from serves those it can (\(byOthers))")
-        withKnownIssue("In a busy group of 1,000 whose author's phone stays on, about three viewers in four are served by the author's phone (spec anti-goal: one photo making every member's phone ask the author's). The candidates are the phone the post came from, 6 others and the author (BlobRules.candidates); about 2% of phones are online at a time and only a phone that looked at the photo holds its screen size, so the 7 before the author rarely can serve. The author's phone does not saturate at this size. Not fixed: the spec's next step (seeds fetch the screen size on receipt) needs a design decision.") {
+        withKnownIssue("In a busy group of 1,000 whose author's phone stays on, about three viewers in four ask the author's phone (77.0% with seeds fetching the screen size on receipt, 78.1% without; spec anti-goal: one photo making every member's phone ask the author's). The candidates are the phone the post came from, 6 others and the author (BlobRules.candidates); about 2% of phones are online at a time, so the 7 before the author are rarely open when a viewer looks. The seed rule gives about 35 more phones per post the screen size, but a seed serves only viewers who ask it while it is open, and few do. The author's phone does not saturate at this size.") {
             #expect(alwaysOn.shareAskedAuthor <= 0.5, "asked the author: \(alwaysOn.shareAskedAuthor)")
+        }
+    }
+
+    /// The seed rule was added because an ordinary author's phone left most viewers with only the
+    /// thumbnail. Busy group of 1,000, author's phone as any member's, the same 4 runs with the
+    /// rule on and off: more viewers get the screen size while they are looking.
+    @Test func seedsFetchingTheScreenSizeHelpViewersOfAnOrdinaryAuthor() {
+        let on = Self.ordinary, off = Self.ordinaryWithoutSeeds
+        print("PHOTO-GUARD seeds help, busy 1000, author as any member: while looking on \(on.servedWhileLooking) "
+              + "(\(on.shareServedWhileLooking)), off \(off.servedWhileLooking) (\(off.shareServedWhileLooking)); "
+              + "within 3 days on \(on.served), off \(off.served); of \(on.viewers) viewers; seeds \(on.seeds), "
+              + "seeds that got it \(on.seedsServed)")
+        #expect(on.viewers == off.viewers, "the same members look either way")
+        #expect(on.servedWhileLooking > off.servedWhileLooking,
+                "while looking: on \(on.servedWhileLooking), off \(off.servedWhileLooking)")
+        #expect(on.served > off.served, "within 3 days: on \(on.served), off \(off.served)")
+        withKnownIssue("""
+            The rule was meant to give most viewers of an ordinary author's photo the screen size while \
+            they look; it moves the share only a little. Seeds that get the post while the author's phone \
+            is open hold the screen size, but a viewer asks only the phone the post came from, 6 phones \
+            chosen by hash and the author, and about 2% of phones are open at a time, so a viewer rarely \
+            finds a seed (or anyone holding it) open when it looks. Holding more copies does not fix being \
+            open at the same moment.
+            """) {
+            #expect(on.shareServedWhileLooking > 0.5, "while looking: \(on.shareServedWhileLooking)")
+        }
+    }
+
+    /// What the seed rule costs, busy group of 1,000, author's phone as any member's and always on:
+    /// only phones that got the post straight from the author fetch for it, each once, one photo of
+    /// `screenBytes`; and no phone serves more than `maxServing` at once.
+    @Test func seedFetchesAreBoundedByThePhonesTheAuthorReached() {
+        for (label, r) in [("as any member's", Self.ordinary), ("always on", Self.alwaysOn)] {
+            let perPhoto = PhotoViewing.screenBytes * PhotoViewing.photosPerPost
+            print("PHOTO-GUARD seed cost, busy 1000, author \(label): got it from the author \(r.fromAuthor), "
+                  + "seed-fetched \(r.seeds), seeds that got it \(r.seedsServed), transfers to seeds \(r.seedTransfers), "
+                  + "seed bytes \(r.seedBytes), most served at once \(r.peakServing), author's transfers \(r.authorTransfers)")
+            #expect(r.runsWithMoreSeedsThanFromAuthor == 0, "\(label)")
+            #expect(r.seeds <= r.fromAuthor, "\(label): \(r.seeds) seeds, \(r.fromAuthor) from the author")
+            #expect(r.seeds > 0, "\(label): the rule ran")
+            #expect(r.seedTransfers <= r.seeds, "\(label): each seed fetches once (\(r.seedTransfers) for \(r.seeds))")
+            #expect(r.seedBytes <= r.fromAuthor * perPhoto, "\(label): \(r.seedBytes) bytes")
+            #expect(r.peakServing <= MediaLimits.standard.maxServing, "\(label): \(r.peakServing) at once")
         }
     }
 
@@ -738,22 +848,27 @@ struct PhotoViewing {
             if value < 7_200 { return "\(value / 60) min" }
             return String(format: "%.1f h", Double(value) / 3_600)
         }
-        print("PHOTO | Members | Group | Author's phone | Runs | Viewers | Got it while looking | Got it within 3 days | Served by the author | Asked the author | Median wait | 95th percentile wait | Author's busiest minute: served | asked | Author said busy |")
-        print("PHOTO |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+        print("PHOTO | Members | Group | Author's phone | Seeds fetch screen | Runs | Viewers | Got it while looking | Got it within 3 days | Served by the author | Asked the author | Median wait | 95th percentile wait | Author's busiest minute: served | asked | Author said busy | Got it from the author | Seed-fetched | Seeds that got it | Seed bytes | Author's transfers | Most served at once |")
+        print("PHOTO |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
         for members in [100, 1_000, 10_000] {
             for (label, schedule) in [("busy", Self.busy), ("quiet", Self.quiet)] {
                 for alwaysOn in [false, true] {
-                    var config = PhotoViewing.Config()
-                    config.authorAlwaysOn = alwaysOn
-                    let trials = members <= 100 ? 40 : (members <= 1_000 ? 4 : 1)
-                    let r = PhotoViewing.total(Self.spread(members, schedule), config, trials: trials,
-                                               seed: UInt64(members) &* 5 &+ 3)
-                    print(String(format: "PHOTO | %d | %@ | %@ | %d | %d | %.1f%% | %.1f%% | %.1f%% | %.1f%% | %@ | %@ | %d | %d | %d |",
-                                 members, label, alwaysOn ? "always on" : "as any member's", trials, r.viewers,
-                                 100 * r.shareServedWhileLooking, 100 * r.shareServed, 100 * r.shareServedByAuthor,
-                                 100 * r.shareAskedAuthor, seconds(r.wait(percentile: 0.5)),
-                                 seconds(r.wait(percentile: 0.95)), r.authorBusiestMinuteServed,
-                                 r.authorBusiestMinuteAsked, r.authorBusy))
+                    for seeds in [false, true] {
+                        var config = PhotoViewing.Config()
+                        config.authorAlwaysOn = alwaysOn
+                        config.seedsFetchScreen = seeds
+                        let trials = members <= 100 ? 40 : (members <= 1_000 ? 4 : 1)
+                        let r = PhotoViewing.total(Self.spread(members, schedule), config, trials: trials,
+                                                   seed: UInt64(members) &* 5 &+ 3)
+                        print(String(format: "PHOTO | %d | %@ | %@ | %@ | %d | %d | %.1f%% | %.1f%% | %.1f%% | %.1f%% | %@ | %@ | %d | %d | %d | %d | %d | %d | %.1f MB | %d | %d |",
+                                     members, label, alwaysOn ? "always on" : "as any member's", seeds ? "on" : "off",
+                                     trials, r.viewers,
+                                     100 * r.shareServedWhileLooking, 100 * r.shareServed, 100 * r.shareServedByAuthor,
+                                     100 * r.shareAskedAuthor, seconds(r.wait(percentile: 0.5)),
+                                     seconds(r.wait(percentile: 0.95)), r.authorBusiestMinuteServed,
+                                     r.authorBusiestMinuteAsked, r.authorBusy, r.fromAuthor, r.seeds, r.seedsServed,
+                                     Double(r.seedBytes) / 1_000_000, r.authorTransfers, r.peakServing))
+                    }
                 }
             }
         }
