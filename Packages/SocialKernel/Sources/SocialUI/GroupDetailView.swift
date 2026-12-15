@@ -60,7 +60,9 @@ public struct GroupDetailView: View {
                                 } else {
                                     visiblePhotoPosts.remove(item.id)
                                 }
-                            })
+                            },
+                            onReact: { store.send(.postTapped(item.id)) },
+                            onComment: { store.send(.commentTapped(item.id)) })
                     }
                 }
             }

@@ -7,7 +7,8 @@ import SocialFeatures
 /// route to a friend request) and a comment field pinned to the bottom.
 public struct PostDetailView: View {
     @Bindable var store: StoreOf<PostDetailFeature>
-    @State private var isCommentFocused = false
+    /// "+" was tapped: the system emoji chooser is up.
+    @State private var isPickingEmoji = false
 
     public init(store: StoreOf<PostDetailFeature>) {
         self.store = store
@@ -54,34 +55,60 @@ public struct PostDetailView: View {
         .confirmationDialog($store.scope(state: \.confirmDelete, action: \.confirmDelete))
     }
 
+    /// The five offered emoji, then any other emoji the post has, sideways-scrolling; then "+",
+    /// which opens the system emoji chooser for any other emoji.
     private var reactionBar: some View {
-        HStack(spacing: 6) {
-            ForEach(ReactionBody.choices, id: \.self) { emoji in
-                let chosen = store.item.myReaction == emoji
-                let count = store.item.reactions[emoji, default: 0]
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(ReactionBody.bar(store.item.reactions), id: \.self) { emoji in
+                    reactionChip(emoji)
+                }
                 Button {
-                    store.send(.reactionTapped(emoji))
+                    isPickingEmoji = true
                 } label: {
-                    HStack(spacing: 3) {
-                        Text(emoji)
-                        if count > 0 {
-                            Text("\(count)").font(.caption)
-                        }
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .frame(maxWidth: .infinity)
-                    .background(chosen ? FeedStyle.accent.opacity(0.18) : Color.gray.opacity(0.1),
-                                in: .rect(cornerRadius: 4))
-                    .overlay(RoundedRectangle(cornerRadius: 4)
-                        .stroke(chosen ? FeedStyle.accent : Color.clear))
-                    .contentShape(Rectangle())
+                    Image(systemName: "plus")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(FeedStyle.accent)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .frame(minWidth: 44, minHeight: 32)
+                        .background(Color.gray.opacity(0.1), in: .rect(cornerRadius: 4))
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(chosen ? "\(emoji), your reaction" : emoji)
-                .accessibilityIdentifier("post.react.\(emoji)")
+                .accessibilityLabel("More reactions")
+                .accessibilityIdentifier("post.react.more")
             }
         }
+        .background {
+            EmojiPicker(isActive: $isPickingEmoji) { store.send(.reactionTapped($0)) }
+        }
+    }
+
+    private func reactionChip(_ emoji: String) -> some View {
+        let chosen = store.item.myReaction == emoji
+        let count = store.item.reactions[emoji, default: 0]
+        return Button {
+            store.send(.reactionTapped(emoji))
+        } label: {
+            HStack(spacing: 3) {
+                Text(emoji)
+                if count > 0 {
+                    Text("\(count)").font(.caption)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .frame(minWidth: 52, minHeight: 32)
+            .background(chosen ? FeedStyle.accent.opacity(0.18) : Color.gray.opacity(0.1),
+                        in: .rect(cornerRadius: 4))
+            .overlay(RoundedRectangle(cornerRadius: 4)
+                .stroke(chosen ? FeedStyle.accent : Color.clear))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(chosen ? "\(emoji), your reaction" : emoji)
+        .accessibilityIdentifier("post.react.\(emoji)")
     }
 
     @ViewBuilder
@@ -162,7 +189,7 @@ public struct PostDetailView: View {
             }
             HStack(alignment: .bottom, spacing: 8) {
                 GrowingTextField(placeholder: "Write a comment…", text: $store.commentDraft,
-                                 isFocused: $isCommentFocused, maxLines: 5)
+                                 isFocused: $store.focusComment, maxLines: 5)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 8)
                     .background(Color.gray.opacity(0.12), in: .rect(cornerRadius: 16))

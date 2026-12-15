@@ -10,7 +10,8 @@ enum FeedStyle {
 }
 
 /// One post as a card: avatar, author (tappable), audience badge and time, text, photos, then a
-/// line with the reaction summary and comment count. Plain values in, callbacks out, so the feed,
+/// line with the reaction summary (three emoji and the total) and comment count, then "React" and
+/// "Comment" buttons when the caller wants them. Plain values in, callbacks out, so the feed,
 /// a profile timeline and a group page can all show it.
 ///
 /// Photos: a grid under the text (`PhotoGridView`); the text line is left out of a post that is
@@ -26,10 +27,15 @@ public struct PostCardView: View {
     let onPhotoTap: ((Int) -> Void)?
     /// A card with photos came on screen (true) or left it (false). Never called for a text post.
     let onPhotosVisible: ((Bool) -> Void)?
+    /// The card's "React" button. The button row shows when this or `onComment` is set.
+    let onReact: (() -> Void)?
+    /// The card's "Comment" button.
+    let onComment: (() -> Void)?
 
     public init(item: FeedItem, authorName: String, audienceLabel: String,
                 onAuthorTap: @escaping () -> Void, onOpen: (() -> Void)? = nil,
-                onPhotoTap: ((Int) -> Void)? = nil, onPhotosVisible: ((Bool) -> Void)? = nil) {
+                onPhotoTap: ((Int) -> Void)? = nil, onPhotosVisible: ((Bool) -> Void)? = nil,
+                onReact: (() -> Void)? = nil, onComment: (() -> Void)? = nil) {
         self.item = item
         self.authorName = authorName
         self.audienceLabel = audienceLabel
@@ -37,6 +43,8 @@ public struct PostCardView: View {
         self.onOpen = onOpen
         self.onPhotoTap = onPhotoTap
         self.onPhotosVisible = onPhotosVisible
+        self.onReact = onReact
+        self.onComment = onComment
     }
 
     public var body: some View {
@@ -56,6 +64,10 @@ public struct PostCardView: View {
             if !item.reactions.isEmpty || !item.comments.isEmpty {
                 Divider()
                 footer
+            }
+            if onReact != nil || onComment != nil {
+                Divider()
+                actions
             }
         }
         .padding(12)
@@ -102,7 +114,8 @@ public struct PostCardView: View {
     private var footer: some View {
         HStack {
             if !item.reactions.isEmpty {
-                Text(Self.reactionSummary(item.reactions))
+                let summary = ReactionBody.summary(item.reactions)
+                Text(summary.emoji.joined() + " \(summary.total)")
                     .accessibilityIdentifier("post.reactions")
             }
             Spacer()
@@ -116,6 +129,33 @@ public struct PostCardView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    /// "React" and "Comment", each half the card's width. Buttons take their own taps ahead of the
+    /// card's tap-to-open gesture.
+    private var actions: some View {
+        HStack(spacing: 0) {
+            if let onReact {
+                actionButton("React", systemImage: "hand.thumbsup", id: "post.react", action: onReact)
+            }
+            if let onComment {
+                actionButton("Comment", systemImage: "bubble.left", id: "post.comment", action: onComment)
+            }
+        }
+    }
+
+    private func actionButton(_ title: String, systemImage: String, id: String,
+                              action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: systemImage)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(FeedStyle.accent)
+                .padding(.vertical, 4)
+                .frame(maxWidth: .infinity)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(id)
+    }
+
     static func date(_ millis: UInt64) -> Date {
         Date(timeIntervalSince1970: TimeInterval(millis) / 1000)
     }
@@ -126,13 +166,6 @@ public struct PostCardView: View {
         formatter.dateTimeStyle = .named
         formatter.unitsStyle = .abbreviated
         return formatter.localizedString(for: min(date, now), relativeTo: now)
-    }
-
-    /// "👍 2  ❤️ 1", in the order the app offers them.
-    static func reactionSummary(_ reactions: [String: Int]) -> String {
-        let known = ReactionBody.choices.filter { reactions[$0, default: 0] > 0 }
-        let others = reactions.keys.filter { !ReactionBody.choices.contains($0) }.sorted()
-        return (known + others).map { "\($0) \(reactions[$0] ?? 0)" }.joined(separator: "  ")
     }
 }
 
