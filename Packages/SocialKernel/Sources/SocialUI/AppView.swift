@@ -71,7 +71,9 @@ struct UnsavedAlert: ViewModifier {
         ) { notice in
             Button(UnsavedNotice.retry) { store.send(.unsavedRetryTapped) }
                 .accessibilityIdentifier("unsaved.retry")
-            Button(notice.letGo, role: notice.letGo == "Discard" ? .destructive : .cancel) {
+            // Never `.destructive`: iOS then adds a Cancel of its own, which would close the alert and
+            // leave the post looking saved.
+            Button(notice.letGo, role: notice.letGo == "Discard" ? nil : .cancel) {
                 store.send(.unsavedLetGoTapped)
             }
             .accessibilityIdentifier("unsaved.letGo")

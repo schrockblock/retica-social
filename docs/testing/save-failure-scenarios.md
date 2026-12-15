@@ -57,4 +57,9 @@ Dimension three: how many at once. One: above. Several: `severalFailuresAreOneNo
 - If every record is unreadable at launch the feed is empty and nothing says why.
 - `PhoneDisk` models an error from the record store only, not a real full disk, where the outbox and
   photo files would fail too.
-- The alert itself is not in these tests.
+- The alert itself is not in these tests. Seen by hand in the iOS 27.2 simulator on 2026-12-15, with
+  a trigger making the database refuse records: it appears for a post and, on the post's page, for a
+  comment; Try Again brings it back while saving fails and saves the post once it can; Discard
+  removes the comment. That run found a Cancel button iOS adds beside a destructive button, which
+  closed the alert and left the post looking saved; Discard is no longer marked destructive. Not
+  seen: the alert over the profile sheet, "Not Now", and the Mac app.
