@@ -198,6 +198,27 @@ import SocialKernel
         #expect(store.state.detail == nil)
     }
 
+    /// Card buttons (spec "Buttons"): Comment opens the page with the field focused; React (which
+    /// sends `postTapped`) and the card itself open it without.
+    @Test func commentTappedOpensThePostWithTheFieldFocused() async throws {
+        let store = makeStore(feedState())
+        let adas = try post("Ada's", by: ada, issuedAt: now - 1_000)
+        await store.send(.recordsStored([ReceivedRecord(adas, receivedAt: now - 1_000)]))
+
+        await store.send(.commentTapped(RecordID(unchecked: Data(repeating: 7, count: RecordID.length))))
+        #expect(store.state.detail == nil)
+
+        await store.send(.commentTapped(adas.id))
+        #expect(store.state.detail?.item.id == adas.id)
+        #expect(store.state.detail?.focusComment == true)
+        #expect(store.state.detail?.people == store.state.people)
+
+        await store.send(.detail(.dismiss))
+        await store.send(.postTapped(adas.id))
+        #expect(store.state.detail?.item.id == adas.id)
+        #expect(store.state.detail?.focusComment == false)
+    }
+
     @Test func pullToRefreshAsksForACatchUp() async {
         let store = makeStore(feedState())
         await store.send(.refreshPulled)

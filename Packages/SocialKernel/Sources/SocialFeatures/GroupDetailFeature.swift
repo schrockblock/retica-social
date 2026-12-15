@@ -79,6 +79,14 @@ public struct GroupDetailFeature {
         public var prompt: String { "Write something to \(circle.name)…" }
         public var circleNames: [CircleID: String] { [circle.id: circle.name] }
 
+        /// Opens the post's page (a card, or its React button), with the comment field focused for
+        /// the Comment button. A post no longer listed opens nothing.
+        mutating func openPost(_ id: RecordID, focusComment: Bool) {
+            guard let item = items[id: id] else { return }
+            post = PostDetailFeature.State(me: me, item: item, people: people, circleNames: circleNames,
+                                           focusComment: focusComment)
+        }
+
         mutating func merge(_ incoming: [ReceivedRecord]) {
             for record in incoming
             where record.envelope.scope == scope && FeedFeature.State.foldedKinds.contains(record.envelope.kind) {
@@ -125,6 +133,8 @@ public struct GroupDetailFeature {
         /// A refusal from `GroupsFeature` for something asked in the member list.
         case refused(String?)
         case postTapped(RecordID)
+        /// A card's Comment button: open the post's page with the comment field focused.
+        case commentTapped(RecordID)
         case authorTapped(IdentityHash)
         case membersTapped
         case delegate(Delegate)
@@ -203,9 +213,11 @@ public struct GroupDetailFeature {
                 return .none
 
             case let .postTapped(id):
-                guard let item = state.items[id: id] else { return .none }
-                state.post = PostDetailFeature.State(
-                    me: state.me, item: item, people: state.people, circleNames: state.circleNames)
+                state.openPost(id, focusComment: false)
+                return .none
+
+            case let .commentTapped(id):
+                state.openPost(id, focusComment: true)
                 return .none
 
             case let .authorTapped(person):

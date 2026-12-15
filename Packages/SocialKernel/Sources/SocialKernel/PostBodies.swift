@@ -95,6 +95,58 @@ public struct ReactionBody: Codable, Equatable, Sendable {
     public static let choices = ["👍", "❤️", "😂", "😮", "😢"]
 }
 
+extension ReactionBody {
+    /// The most UTF-8 bytes a reaction's emoji may take.
+    public static let emojiByteLimit = 64
+
+    /// Whether `string` is exactly one emoji a reaction may carry: one `Character` of at most
+    /// `emojiByteLimit` bytes whose first scalar is an emoji, and which is shown as one: some scalar
+    /// has emoji presentation, or an emoji scalar is followed by VS16 or the keycap mark, or it is
+    /// a sequence (flags, families, skin tones). The ASCII emoji scalars (digits, `#`, `*`) count
+    /// only as `x VS16`, `x keycap` or `x VS16 keycap`, so a digit with anything else is not one.
+    public static func isValidEmoji(_ string: String) -> Bool {
+        guard string.count == 1, string.utf8.count <= emojiByteLimit else { return false }
+        let scalars = Array(string.unicodeScalars)
+        guard let first = scalars.first, first.properties.isEmoji else { return false }
+        let vs16: Unicode.Scalar = "\u{FE0F}", keycap: Unicode.Scalar = "\u{20E3}"
+        if first.isASCII {
+            return scalars == [first, vs16] || scalars == [first, keycap] || scalars == [first, vs16, keycap]
+        }
+        if scalars.contains(where: { $0.properties.isEmojiPresentation }) { return true }
+        for (scalar, next) in zip(scalars, scalars.dropFirst())
+        where scalar.properties.isEmoji && (next == vs16 || next == keycap) {
+            return true
+        }
+        return scalars.count > 1
+    }
+
+    /// The five, then the other emoji in `reactions` by count (highest first; ties by string).
+    /// Emoji with no count are left out.
+    public static func bar(_ reactions: [String: Int]) -> [String] {
+        let others = reactions
+            .filter { $0.value > 0 && !choices.contains($0.key) }
+            .sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }
+            .map(\.key)
+        return choices + others
+    }
+
+    /// The three most-used emoji (ties: the five's order first, then by the string) and the total
+    /// of all counts.
+    public static func summary(_ reactions: [String: Int]) -> (emoji: [String], total: Int) {
+        let used = reactions.filter { $0.value > 0 }
+        func rank(_ emoji: String) -> Int { choices.firstIndex(of: emoji) ?? choices.count }
+        let top = used
+            .sorted { a, b in
+                if a.value != b.value { return a.value > b.value }
+                if rank(a.key) != rank(b.key) { return rank(a.key) < rank(b.key) }
+                return a.key < b.key
+            }
+            .prefix(3)
+            .map(\.key)
+        return (Array(top), used.values.reduce(0, +))
+    }
+}
+
 /// Body of a `retract` record, in its target's scope. Only the target's author's retract counts.
 public struct RetractBody: Codable, Equatable, Sendable {
     public var target: RecordID

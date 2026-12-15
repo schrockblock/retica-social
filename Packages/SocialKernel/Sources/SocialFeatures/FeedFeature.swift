@@ -93,6 +93,14 @@ public struct FeedFeature {
 
         static let foldedKinds: Set<RecordKind> = [.post, .comment, .reaction, .retract]
 
+        /// Opens the post's page (a card, or its React button), with the comment field focused for
+        /// the Comment button. A post no longer listed opens nothing.
+        mutating func openPost(_ id: RecordID, focusComment: Bool) {
+            guard let item = items[id: id] else { return }
+            detail = PostDetailFeature.State(me: me, item: item, people: people, circleNames: circleNames,
+                                             focusComment: focusComment)
+        }
+
         mutating func merge(_ incoming: [ReceivedRecord]) {
             for record in incoming where Self.foldedKinds.contains(record.envelope.kind) {
                 // A record seen twice keeps the earlier receipt, as the fold does.
@@ -145,6 +153,8 @@ public struct FeedFeature {
         /// The standing bans of the public groups I hold: banned authors' records there leave the feed.
         case bannedChanged([CircleID: Set<IdentityHash>])
         case postTapped(RecordID)
+        /// A card's Comment button: open the post's page with the comment field focused.
+        case commentTapped(RecordID)
         case authorTapped(IdentityHash)
         case refreshPulled
         /// The posts on screen now (any order; the screen reports its photo posts).
@@ -240,9 +250,11 @@ public struct FeedFeature {
                 return .none
 
             case let .postTapped(id):
-                guard let item = state.items[id: id] else { return .none }
-                state.detail = PostDetailFeature.State(
-                    me: state.me, item: item, people: state.people, circleNames: state.circleNames)
+                state.openPost(id, focusComment: false)
+                return .none
+
+            case let .commentTapped(id):
+                state.openPost(id, focusComment: true)
                 return .none
 
             case let .authorTapped(person):

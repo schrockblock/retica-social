@@ -16,16 +16,20 @@ public struct PostDetailFeature {
         /// The names of group circles, for the audience badge.
         public var circleNames: [CircleID: String]
         public var commentDraft: String
+        /// The comment field has focus (true when the page was opened by a card's Comment button).
+        public var focusComment: Bool
         public var error: String?
         @Presents public var confirmDelete: ConfirmationDialogState<Action.ConfirmDelete>?
 
         public init(me: IdentityHash, item: FeedItem, people: People = People(),
-                    circleNames: [CircleID: String] = [:], commentDraft: String = "") {
+                    circleNames: [CircleID: String] = [:], commentDraft: String = "",
+                    focusComment: Bool = false) {
             self.me = me
             self.item = item
             self.people = people
             self.circleNames = circleNames
             self.commentDraft = commentDraft
+            self.focusComment = focusComment
             error = nil
             confirmDelete = nil
         }
@@ -99,7 +103,7 @@ public struct PostDetailFeature {
                 return .send(.delegate(.publish(envelope)))
 
             case let .reactionTapped(emoji):
-                guard ReactionBody.choices.contains(emoji) else { return .none }
+                guard ReactionBody.isValidEmoji(emoji) else { return .none }
                 // Choosing my current reaction again takes it away (an empty emoji, not a retract).
                 let chosen = state.item.myReaction == emoji ? "" : emoji
                 guard let envelope = sign(ReactionBody(target: state.item.id, emoji: chosen), kind: .reaction,

@@ -103,6 +103,27 @@ import SocialKernel
         await store.receive(\.delegate.openProfile, bea.identity)
     }
 
+    /// Card buttons (spec "Buttons"): Comment opens the page with the field focused; React (which
+    /// sends `postTapped`) and the card itself open it without.
+    @Test func commentTappedOpensThePostWithTheFieldFocused() async throws {
+        let circle = try group()
+        let record = try post("hello", by: bea, in: .circle(circle.id), at: GroupsTestKit.nowMillis - 1_000)
+        let store = makeStore(GroupDetailFeature.State(me: me.identity, circle: circle, records: [record]))
+        store.exhaustivity = .off
+        await store.send(.commentTapped(RecordID(unchecked: Data(repeating: 7, count: RecordID.length))))
+        #expect(store.state.post == nil)
+
+        await store.send(.commentTapped(record.envelope.id))
+        #expect(store.state.post?.item.id == record.envelope.id)
+        #expect(store.state.post?.focusComment == true)
+        #expect(store.state.post?.audienceLabel == "Book club")
+
+        await store.send(.post(.dismiss))
+        await store.send(.postTapped(record.envelope.id))
+        #expect(store.state.post?.item.id == record.envelope.id)
+        #expect(store.state.post?.focusComment == false)
+    }
+
     @Test func aNewRosterUpdatesTheHeaderAndTheMemberList() async throws {
         let circle = try group()
         let store = makeStore(GroupDetailFeature.State(me: me.identity, circle: circle))

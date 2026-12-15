@@ -105,6 +105,39 @@ import Testing
         #expect(try first(items).myReaction == nil)
     }
 
+    /// Spec, "Receiving": a reaction that is neither empty nor one emoji is left out as if it never
+    /// arrived, so the author's earlier reaction stands; an empty one still removes.
+    @Test(arguments: ["lol", "👍👍", String(repeating: "x", count: 300), "1",
+                      "👍" + String(repeating: "\u{0301}", count: 29) + "\u{20D0}"])
+    func anInvalidReactionIsIgnoredAndTheEarlierOneStands(_ invalid: String) throws {
+        let p = try post(ada, "hello", at: 10)
+        let bobParty = try react(bob, to: p, "🎉", at: 11)
+        let bobInvalid = try react(bob, to: p, invalid, at: 12)
+        let myInvalid = try react(me, to: p, invalid, at: 13)
+        var item = try first(fold([p, bobParty, bobInvalid, myInvalid]))
+        #expect(item.reactions == ["🎉": 1])
+        #expect(item.myReaction == nil)
+
+        // With no earlier reaction: nothing.
+        item = try first(fold([p, bobInvalid]))
+        #expect(item.reactions == [:])
+
+        // An empty one, later still, removes as before.
+        let bobRemoves = try react(bob, to: p, "", at: 14)
+        item = try first(fold([p, bobParty, bobInvalid, bobRemoves]))
+        #expect(item.reactions == [:])
+    }
+
+    @Test func anyEmojiIsCounted() throws {
+        let p = try post(ada, "hello", at: 10)
+        let bobs = try react(bob, to: p, "🦄", at: 11)
+        let mine = try react(me, to: p, "🦄", at: 12)
+        let adas = try react(ada, to: p, "👨‍👩‍👧", at: 13)
+        let item = try first(fold([p, bobs, mine, adas]))
+        #expect(item.reactions == ["🦄": 2, "👨‍👩‍👧": 1])
+        #expect(item.myReaction == "🦄")
+    }
+
     @Test func reactionInAnotherScopeIsIgnored() throws {
         let p = try post(ada, "hello", at: 10)
         let stray = try react(bob, to: p, "👍", at: 11, scope: .publicLog(bob.identity))

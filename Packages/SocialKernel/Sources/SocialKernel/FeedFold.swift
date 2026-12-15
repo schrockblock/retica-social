@@ -57,6 +57,7 @@ public struct FeedComment: Equatable, Sendable, Identifiable {
 ///   are in the same scope. A retracted post takes its comments and reactions with it.
 /// - A comment or reaction attaches to its post only when it is in the post's scope. One that
 ///   arrives before its post attaches once the post is in `records`.
+/// - A reaction whose emoji is neither empty nor `ReactionBody.isValidEmoji` is left out entirely.
 /// - Reactions: per author and post, the latest by `issuedAt` (ties: larger id) wins; an empty
 ///   emoji removes it. Retracting a reaction removes that record, so an earlier one by the same
 ///   author becomes the latest.
@@ -116,6 +117,10 @@ public enum FeedFold {
                     id: envelope.id, author: envelope.author, text: record.body.text, time: time)))
             case .reaction:
                 guard let record = envelope.decode(ReactionBody.self) else { continue }
+                // Neither empty (a removal) nor one emoji: as if it never arrived, so the author's
+                // earlier reaction stands.
+                let emoji = record.body.emoji
+                guard emoji.isEmpty || ReactionBody.isValidEmoji(emoji) else { continue }
                 reactions.append(Reaction(
                     post: record.body.target, scope: envelope.scope, author: envelope.author,
                     emoji: record.body.emoji, issuedAt: envelope.issuedAt, id: envelope.id))

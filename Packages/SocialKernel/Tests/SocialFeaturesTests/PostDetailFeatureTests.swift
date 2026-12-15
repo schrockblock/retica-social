@@ -97,6 +97,42 @@ import SocialKernel
         #expect(envelope.decode(ReactionBody.self)?.body.emoji == "😂")
     }
 
+    @Test(arguments: ["🦄", "🇯🇵", "👍🏽", "👨‍👩‍👧", "1\u{FE0F}\u{20E3}"])
+    func anyValidEmojiIsPublished(_ emoji: String) async throws {
+        let item = friendsPost(myReaction: "👍")
+        let store = makeStore(PostDetailFeature.State(me: me, item: item))
+        await store.send(.reactionTapped(emoji))
+        let envelope = try #require(await receivePublish(store))
+        #expect(envelope.scope == item.scope)
+        #expect(envelope.decode(ReactionBody.self)?.body == ReactionBody(target: item.id, emoji: emoji))
+    }
+
+    @Test func choosingMyCurrentEmojiOutsideTheFiveAgainRemovesIt() async throws {
+        let item = friendsPost(myReaction: "🦄")
+        let store = makeStore(PostDetailFeature.State(me: me, item: item))
+        await store.send(.reactionTapped("🦄"))
+        let envelope = try #require(await receivePublish(store))
+        #expect(envelope.decode(ReactionBody.self)?.body == ReactionBody(target: item.id, emoji: ""))
+    }
+
+    /// Exhaustive store: nothing is published and nothing changes.
+    @Test(arguments: ["", "lol", "👍👍", "1", String(repeating: "🎉", count: 100)])
+    func anInvalidReactionIsNotPublished(_ string: String) async {
+        let store = makeStore(PostDetailFeature.State(me: me, item: friendsPost(myReaction: "👍")))
+        await store.send(.reactionTapped(string))
+    }
+
+    @Test func focusCommentIsBindable() async {
+        #expect(PostDetailFeature.State(me: me, item: friendsPost()).focusComment == false)
+        let store = makeStore(PostDetailFeature.State(me: me, item: friendsPost(), focusComment: true))
+        await store.send(.binding(.set(\.focusComment, false))) {
+            $0.focusComment = false
+        }
+        await store.send(.binding(.set(\.focusComment, true))) {
+            $0.focusComment = true
+        }
+    }
+
     @Test func deletingMyPostAsksThenPublishesARetractInItsScope() async throws {
         let item = myPost()
         let store = makeStore(PostDetailFeature.State(me: me, item: item))
