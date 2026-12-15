@@ -29,7 +29,7 @@ A pass says nothing about these.
   does only while the sender keeps running (no durable outbox).
 - Clock skew between phones: every phone reads the same wall clock. Future-dated posts are covered
   by `FeedFoldTests`.
-- Relaunch, and the views themselves.
+- The views themselves.
 
 ## The matrix
 
@@ -59,10 +59,25 @@ pull, reader offline, author offline); what is done (post, comment, reaction, de
 | delete (retract) my post | me | removed for every friend who had it, and for me | n/a | `aRetractRemovesThePostForEveryoneWhoHadIt` |
 | retract by someone else | | | | none here: `Authorization.mayWrite` lets a member write a `retract` in my Friends circle (to take back their own comment or reaction); whether it removes anything is the feed fold's rule, own records only, covered by `FeedFoldTests` |
 
+### My own post after a restart (added 2026-12-15)
+
+Dimension: whom I know when I post. Every row is run for a Friends and a Public post, with my own
+comment and reaction on it, then a relaunch.
+
+| Whom I know | Friends post | Public post | Test |
+|---|---|---|---|
+| nobody, ever | still there (was lost: see "Closed") | still there | `myPostIsStillThereAfterARestart` |
+| nobody, one request unanswered | still there (was lost) | still there | same test |
+| one friend | still there | still there | same test |
+| nobody now, one friend unfriended | still there | still there | same test |
+| one friend, and I post as the app opens, before my stored lists are read | reaches them, still there after a restart, and no second list is written; the same for a group post | none: a public log has no list to wait for | `aPostMadeAsTheAppOpensIsKeptAndReachesItsAudience` |
+| nobody when I posted, then a first friend | reaches them after they refresh; a stranger never gets it | none: as `aPublicPostIsSeenByAFriendAtOnceAndByAStrangerAfterOpeningTheProfile` | `aFriendsPostMadeBeforeMyFirstFriendReachesThemOnceWeAreFriends` |
+
 ### Cost
 
 | What | Bound | Test |
 |---|---|---|
+| three Friends posts with no friends, across a relaunch | nothing sent; one Friends list written | `costGuardFriendsPostsWithNoFriendsSendNothingAndWriteOneList` |
 | one short Friends post, N friends (N = 1, 3, 5) | exactly N deliveries, no pulls | `costGuardOneShortFriendsPostIsNDeliveriesAndNoPulls` |
 
 ## Mutation runs (2026-12-01)
@@ -81,6 +96,22 @@ before and after.
 ## Known issues
 
 None open.
+
+### Closed: a Friends post made with no friends vanished at the next launch (2026-12-15)
+
+Seen on a phone: a post made in the morning was gone later, and the phone's database held only a
+profile. `Authorization.mayWrite` refuses a record in a circle whose roster is unknown, and the
+Friends roster was written only when the set of friends changed, so someone who never had a friend
+had none. `SyncFeature.publish` dropped the post without a word while the feed, which merges what I
+publish at once, went on showing it until the app restarted. `AppFeature.publish` now writes the
+roster (`FriendsFeature.firstRoster`) before the first record in my Friends circle. Without the fix
+the restart, first-friend and cost tests fail, and within `myPostIsStillThereAfterARestart` only the Friends cases of
+the first two rows do.
+
+The cost test then caught a fault in the first version of that fix: a post made before the stored
+rosters were read at launch wrote a list of me alone, at the same revision as the real one. A record
+for any circle now waits in `AppFeature.State.awaitingBook` until Sync's book is loaded. Before this
+change such a post was refused in silence, whoever the author knew.
 
 ### Closed: a friend's comment or reaction on my Friends post reached no one (2026-12-01)
 
@@ -102,4 +133,8 @@ rows for both friends and personal circles.
 - A stranger's Public posts, once pulled by opening their profile, also show in my feed
   (`FeedFeature.canRead` accepts every public log). The spec's feed lists only public logs of people
   I follow or am friends with. Recorded, not asserted either way.
-- No relaunch, clock skew, or live-mesh run.
+- A record I publish that cannot be stored is still dropped in silence while the feed shows it:
+  `SyncFeature.publish` returns without a word when the write is refused, and `store` ignores a
+  database error (a full disk). Likewise, if the stored rosters cannot be read at launch, what waits
+  for them is never stored. No test; the person is not told.
+- Relaunch is covered for my own posts only. No clock skew or live-mesh run.

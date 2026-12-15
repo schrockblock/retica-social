@@ -197,6 +197,112 @@ import SocialKernel
         #expect(await bob.stores(after) == false)
     }
 
+    /// Who I am to others when I post: the dimension a post's survival varied along (2026-12-15: a
+    /// Friends post by someone with no friends yet showed until the app restarted, then was gone).
+    enum Ties: CaseIterable {
+        case neverHadAFriend, requestUnanswered, oneFriend, unfriendedTheOnlyOne
+    }
+
+    /// Posts my own phone shows are still there after the app restarts, whoever I know, to either
+    /// built-in audience, with the comment and reaction I put on them.
+    @Test(arguments: Ties.allCases, [true, false])
+    func myPostIsStillThereAfterARestart(ties: Ties, toFriends: Bool) async {
+        let world = AppWorld()
+        let ada = await world.phone("Ada")
+        let bob = await world.phone("Bob")
+        switch ties {
+        case .neverHadAFriend: break
+        case .requestUnanswered: ada.scanCode(of: bob)
+        case .oneFriend: await world.befriend(ada, bob)
+        case .unfriendedTheOnlyOne:
+            await world.befriend(ada, bob)
+            ada.unfriend(bob)
+        }
+        await world.settle()
+
+        let post = ada.post("First light on the hill", to: toFriends ? .friends : .everyone)
+        ada.comment(on: post, "Cold, though")
+        ada.react(on: post, "🎉")
+        await world.settle()
+        #expect(ada.sees(post))
+
+        await ada.relaunch()
+        await world.settle()
+        #expect(await ada.stores(post))
+        #expect(ada.sees(post))
+        #expect(ada.feedItem(post)?.comments.map(\.text) == ["Cold, though"])
+        #expect(ada.feedItem(post)?.myReaction == "🎉")
+    }
+
+    /// What I wrote to Friends before I had any reaches my first friend, as any earlier Friends post
+    /// does, and never someone who is not one.
+    @Test func aFriendsPostMadeBeforeMyFirstFriendReachesThemOnceWeAreFriends() async {
+        let world = AppWorld()
+        let ada = await world.phone("Ada")
+        let bob = await world.phone("Bob")
+        let sam = await world.phone("Sam")      // nobody's friend
+        let early = ada.post("Anyone here yet?")
+        await world.settle()
+        #expect(!bob.sees(early))
+
+        await ada.relaunch()
+        await world.befriend(ada, bob)
+        let later = ada.post("Hello Bob")
+        await world.settle()
+        bob.store.send(.feed(.refreshPulled))
+        await world.settle()
+        #expect(bob.sees(later))
+        #expect(bob.sees(early))
+        #expect(!sam.sees(early))
+        #expect(await sam.stores(early) == false)
+    }
+
+    /// The moment I post relative to the launch load: the instant the feed is on screen, before my
+    /// stored Friends list has been read. The post waits for it: it reaches my friend, is there
+    /// after another restart, and no second list replaces the one that names him.
+    @Test(arguments: [true, false])
+    func aPostMadeAsTheAppOpensIsKeptAndReachesItsAudience(toFriends: Bool) async {
+        let world = AppWorld()
+        let ada = await world.phone("Ada")
+        let bob = await world.phone("Bob")
+        await world.befriend(ada, bob)
+        let group = await world.group(owner: ada, members: [bob])
+        let stored = await ada.storedCount()
+
+        await ada.relaunch()
+        let post = ada.post("Back again", to: toFriends ? .friends : .group(group))
+        #expect(!ada.store.withState { $0.isBookLoaded }, "the scenario needs the post made before the load ends")
+        await world.settle()
+        #expect(bob.sees(post))
+        #expect(ada.friends == [bob.me])
+        #expect(await ada.storedCount() == stored + 1)     // the post, and no new list
+
+        await ada.relaunch()
+        await world.settle()
+        #expect(ada.sees(post))
+        #expect(ada.friends == [bob.me])
+    }
+
+    /// The guard on the fix: with no friends a Friends post is sent to nobody, and the Friends list
+    /// it needs is written once, not once per post.
+    @Test func costGuardFriendsPostsWithNoFriendsSendNothingAndWriteOneList() async {
+        let world = AppWorld()
+        let ada = await world.phone("Ada")
+        _ = await world.phone("Bob")
+        await world.settle()
+        let deliveries = world.totalDeliveries
+        let stored = await ada.storedCount()
+
+        ada.post("One")
+        ada.post("Two")
+        await world.settle()
+        await ada.relaunch()
+        ada.post("Three")
+        await world.settle()
+        #expect(world.totalDeliveries == deliveries)
+        #expect(await ada.storedCount() == stored + 4)     // three posts and one Friends list
+    }
+
     @Test(arguments: [1, 3, 5])
     func costGuardOneShortFriendsPostIsNDeliveriesAndNoPulls(friendCount: Int) async {
         let world = AppWorld()

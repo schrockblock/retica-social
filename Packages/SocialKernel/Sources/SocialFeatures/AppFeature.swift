@@ -123,6 +123,10 @@ public struct AppFeature {
         public var tab: Tab = .feed
         /// True once the stored records were loaded and sync started.
         public var isLaunched = false
+        /// True once Sync has loaded the stored rosters and memberships.
+        var isBookLoaded = false
+        /// Records for circles I published before that, oldest first; published when it happens.
+        var awaitingBook: [RecordEnvelope] = []
         /// The mesh reports a connected relay (the Me tab's status line).
         public var isOnline = false
         public var sync: SyncFeature.State
@@ -368,12 +372,17 @@ public struct AppFeature {
         case .sync(.bookLoaded):
             // The book is loaded: catch up on every scope I can read from whoever is reachable, and
             // resume the public-group joins the last run left waiting (now that the sync layer
-            // knows every charter it holds, a join it would accept is not refused).
+            // knows every charter it holds, a join it would accept is not refused). First, what I
+            // published for a circle before the book was there.
+            state.isBookLoaded = true
+            let waiting = state.awaitingBook
+            state.awaitingBook = []
+            let published = waiting.reduce(Effect<Action>.none) { $0.concatenate(with: publish($1, &state)) }
             let catchUp = run(SyncFeature(), &state.sync, .catchUp, Action.sync)
             let joins = run(GroupsFeature(), &state.groups, .joiningRestored(groupAcceptances.loadMarks().joining),
                             Action.groups)
             refreshProfiles(&state)
-            return .merge(catchUp, joins)
+            return .merge(published, catchUp, joins)
 
         case let .sync(.mesh(.peerReachable(peer))):
             // A join waiting on this person pulls again; a photo that failed is asked for again.
@@ -724,8 +733,24 @@ public struct AppFeature {
         }
     }
 
+    /// Stores and sends a record I signed. Before the first one in my Friends circle, the circle's
+    /// roster: without it Sync refuses the record, and a post the feed already shows is never
+    /// stored (with no friends yet, nothing else has written the roster).
+    ///
+    /// Until the stored rosters are loaded at launch, a record for any circle waits: Sync would
+    /// refuse it, and a roster written now could stand in for the real one not yet read.
     private func publish(_ envelope: RecordEnvelope, _ state: inout State) -> Effect<Action> {
-        run(SyncFeature(), &state.sync, .publish(envelope), Action.sync)
+        if !state.isBookLoaded, case .circle = envelope.scope {
+            state.awaitingBook.append(envelope)
+            return .none
+        }
+        var roster: Effect<Action> = .none
+        if envelope.author == state.me, envelope.kind != .roster,
+           envelope.scope == .circle(state.friends.friendsCircleID),
+           let first = FriendsFeature().firstRoster(&state.friends) {
+            roster = run(SyncFeature(), &state.sync, .publish(first), Action.sync)
+        }
+        return roster.concatenate(with: run(SyncFeature(), &state.sync, .publish(envelope), Action.sync))
     }
 
     private func announce(_ name: String?) -> Effect<Action> {

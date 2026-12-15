@@ -439,6 +439,24 @@ public struct FriendsFeature {
             state.refusal = Self.friendsLimitMessage
             return reported
         }
+        guard let envelope = writeRoster(members, &state) else { return reported }
+        return Effect<Action>.send(.delegate(.publish(envelope))).concatenate(with: reported)
+    }
+
+    /// My first Friends roster, signed and folded in, when I hold none; nil when I already do. A
+    /// record in my Friends circle is refused until its roster is known, and the roster is
+    /// otherwise written only when my friends change, so someone with no friends yet has none. The
+    /// parent publishes it before my first Friends post.
+    func firstRoster(_ state: inout State) -> RecordEnvelope? {
+        guard state.myFriendsCircle == nil else { return nil }
+        let members = state.book.friends.union([state.me])
+        guard members.count <= CircleBook.maxMembers else { return nil }
+        return writeRoster(members, &state)
+    }
+
+    /// Signs the next revision of my Friends roster with `members` and folds it in; nil, with the
+    /// refusal shown, when it could not be signed.
+    private func writeRoster(_ members: Set<IdentityHash>, _ state: inout State) -> RecordEnvelope? {
         let roster = RosterBody(
             circle: state.friendsCircleID,
             kind: .friends,
@@ -448,11 +466,11 @@ public struct FriendsFeature {
         guard let envelope = sign(roster, kind: .roster, scope: .circle(state.friendsCircleID), issuedAt: nowMillis)
         else {
             state.refusal = Self.signingFailedMessage
-            return reported
+            return nil
         }
         state.fold([envelope])
         refreshProfiles(&state)
-        return Effect<Action>.send(.delegate(.publish(envelope))).concatenate(with: reported)
+        return envelope
     }
 
     private func sign<Body: Codable & Equatable & Sendable>(
