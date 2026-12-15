@@ -133,8 +133,5 @@ rows for both friends and personal circles.
 - A stranger's Public posts, once pulled by opening their profile, also show in my feed
   (`FeedFeature.canRead` accepts every public log). The spec's feed lists only public logs of people
   I follow or am friends with. Recorded, not asserted either way.
-- A record I publish that cannot be stored is still dropped in silence while the feed shows it:
-  `SyncFeature.publish` returns without a word when the write is refused, and `store` ignores a
-  database error (a full disk). Likewise, if the stored rosters cannot be read at launch, what waits
-  for them is never stored. No test; the person is not told.
+- What happens when a post cannot be stored is in `save-failure-scenarios.md`.
 - Relaunch is covered for my own posts only. No clock skew or live-mesh run.

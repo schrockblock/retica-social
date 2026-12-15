@@ -110,6 +110,12 @@ public struct FeedFeature {
             people.add(incoming.map(\.envelope))
         }
 
+        /// Takes out records of mine that were never stored, and whatever they did to the feed.
+        mutating func drop(_ ids: Set<RecordID>) {
+            for id in ids { records[id] = nil }
+            refold()
+        }
+
         mutating func refold() {
             let blocked = self.blocked
             let banned = self.banned

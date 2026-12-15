@@ -118,6 +118,13 @@ public struct SyncFeature {
         public var pagingUnfinished: Set<CircleID> = []
         /// Whether the reconcile timer runs (from the first reconcile that finds a large circle).
         public var reconcileTimerRunning = false
+        /// Records I made that could not be stored, oldest first. Nothing in it was sent. Kept in
+        /// memory only, until `retryUnsaved` or `dropUnsaved`.
+        public var unsaved: [Unsaved] = []
+        /// The stored rosters could not be read at launch (the book is empty until they are).
+        public var bookLoadFailed = false
+        /// `unsavedNoticeDelay` has passed since the last failure: the person may be told.
+        public var unsavedNoticeDue = false
 
         public init(me: IdentityHash, book: CircleBook = CircleBook(), friends: Set<IdentityHash> = [],
                     held: [RecordEnvelope] = []) {
@@ -127,6 +134,24 @@ public struct SyncFeature {
             self.held = held
         }
     }
+
+    /// A record I made that could not be stored.
+    public struct Unsaved: Equatable, Sendable {
+        public var record: RecordEnvelope
+        /// The book as it was before the record was applied to it, which names who it goes to (a
+        /// member a roster removes is still told). nil when the record was refused, not failed.
+        public var before: CircleBook?
+
+        public init(record: RecordEnvelope, before: CircleBook?) {
+            self.record = record
+            self.before = before
+        }
+    }
+
+    /// How long after a failed save the person is told. Failures that come together make one notice,
+    /// and whatever sheet or alert the save came from has closed (an alert raised while another is
+    /// closing may never show).
+    public static let unsavedNoticeDelay: Duration = .milliseconds(700)
 
     public struct NudgeKey: Hashable, Sendable {
         public var scope: SocialKernel.Scope
@@ -169,12 +194,20 @@ public struct SyncFeature {
         case catchUp
         /// My mutual friends changed (plan 4's friendship fold sends this).
         case friendsChanged(Set<IdentityHash>)
+        /// Store (and then send) everything in `unsaved` again, and read the book again if that failed.
+        case retryUnsaved
+        /// Forget everything in `unsaved`.
+        case dropUnsaved
         /// I started joining this open circle: nudges about it are plausible until I am a participant.
         case joinStarted(CircleID)
         case delegate(Delegate)
 
         // Internal.
         case bookLoaded(CircleBook)
+        case bookLoadFailed
+        /// A record I published was refused, or the store could not take it. It was not sent.
+        case publishFailed(Unsaved)
+        case unsavedNoticeDue
         case nudgeWindowClosed(NudgeKey, record: RecordID)
         /// A pull answered: the server's reply for `scope`.
         case pulled(SyncReply, scope: SocialKernel.Scope, from: IdentityHash)
@@ -239,7 +272,7 @@ public struct SyncFeature {
     /// Ids asked for in one `want` request, at most.
     public static let maxWant = 500
 
-    private enum CancelID { case incoming, reconcileTimer }
+    private enum CancelID { case incoming, reconcileTimer, unsavedNotice }
 
     public init() {}
 
@@ -249,11 +282,7 @@ public struct SyncFeature {
             case .start:
                 state.reconcileTimerRunning = false
                 return .merge(
-                    .run { [recordStore] send in
-                        let rosters = try await recordStore.all([.roster]).compactMap { $0.decode(RosterBody.self) }
-                        let membership = try await recordStore.all(Array(Self.membershipKinds))
-                        await send(.bookLoaded(CircleBook.rebuild(from: rosters, membership: membership)))
-                    },
+                    loadBook(),
                     .run { [mesh, recordStore, outbox, limits, blobStore, blockedPeople, mediaLimits] _ in
                         await mesh.serve { request, requester in
                             await Self.respond(to: request, requester: requester, store: recordStore, outbox: outbox,
@@ -275,7 +304,41 @@ public struct SyncFeature {
                     outboxPass(state, launch: true)
                 )
 
+            case .bookLoadFailed:
+                state.bookLoadFailed = true
+                return noticeUnsaved()
+
+            case let .publishFailed(unsaved):
+                state.unsaved.append(unsaved)
+                return noticeUnsaved()
+
+            case .unsavedNoticeDue:
+                state.unsavedNoticeDue = true
+                return .none
+
+            case .retryUnsaved:
+                let waiting = state.unsaved
+                state.unsaved = []
+                state.unsavedNoticeDue = false
+                var effects: [Effect<Action>] = waiting.map { unsaved in
+                    // A refused record is judged again; a failed one was already applied to the book.
+                    guard let before = unsaved.before else { return .send(.publish(unsaved.record)) }
+                    return saveAndSend(unsaved.record, before: before, state)
+                }
+                if state.bookLoadFailed {
+                    state.bookLoadFailed = false
+                    effects.insert(loadBook(), at: 0)
+                }
+                return .concatenate(effects)
+
+            case .dropUnsaved:
+                state.unsaved = []
+                // With the book still unread, the next record for a circle is unsaved at once.
+                state.unsavedNoticeDue = state.bookLoadFailed
+                return .none
+
             case let .bookLoaded(loaded):
+                state.bookLoadFailed = false
                 // A roster applied while the store was loading is kept when it is newer.
                 let newer = state.book.circles.filter { id, circle in
                     loaded.circles[id] == nil || circle.revision > (loaded.circles[id]?.revision ?? 0)
@@ -309,7 +372,9 @@ public struct SyncFeature {
                 return .merge(store(filed, state), .send(.delegate(.membershipChanged(id))))
 
             case let .publish(record):
-                guard Authorization.mayWrite(record, book: state.book) else { return .none }
+                guard Authorization.mayWrite(record, book: state.book) else {
+                    return .send(.publishFailed(Unsaved(record: record, before: nil)))
+                }
                 let before = state.book
                 var changedOpen: [CircleID] = []
                 if record.kind == .roster, let roster = record.decode(RosterBody.self) {
@@ -321,31 +386,8 @@ public struct SyncFeature {
                     changedOpen.append(id)
                 }
                 clearJoining(&state)
-                let (me, friends, limits) = (state.me, state.friends, limits)
-                let wantsInterest = Self.isLargeOpen(record.scope, book: before, limits: limits)
-                let createdAt = Self.millis(now)
                 return .merge(
-                    .concatenate(
-                        store([record], state),
-                        // Owed rows are written BEFORE the send: a crash between the two loses nothing.
-                        .run { [mesh, outbox, recordStore] send in
-                            let interested = wantsInterest
-                                ? await Interest.of(record, friends: friends, store: recordStore) : []
-                            let recipients = Recipients.of(record, me: me, book: before, friends: friends,
-                                                           interested: interested, limits: limits)
-                            if !recipients.isEmpty { try? await outbox.enqueue(record.id, recipients, createdAt) }
-                            var pathless: [IdentityHash] = []
-                            for recipient in recipients where !(await mesh.hasPath(recipient)) {
-                                pathless.append(recipient)
-                            }
-                            await mesh.deliver(record, recipients)
-                            let onAir = recipients.filter { !pathless.contains($0) }
-                            if !onAir.isEmpty { try? await outbox.markTried(record.id, onAir, createdAt) }
-                            if !pathless.isEmpty {
-                                await send(.outboxQueued(pathless.map { OutboxKey(record: record.id, recipient: $0) }))
-                            }
-                        }
-                    ),
+                    saveAndSend(record, before: before, state),
                     .merge(changedOpen.map { .send(.delegate(.membershipChanged($0))) })
                 )
 
@@ -824,6 +866,60 @@ public struct SyncFeature {
         let book = state.book
         let me = state.me
         state.joining = state.joining.filter { !book.isParticipant(me, in: $0) }
+    }
+
+    /// Reads the stored rosters and memberships into a book.
+    private func loadBook() -> Effect<Action> {
+        .run { [recordStore] send in
+            let rosters = try await recordStore.all([.roster]).compactMap { $0.decode(RosterBody.self) }
+            let membership = try await recordStore.all(Array(Self.membershipKinds))
+            await send(.bookLoaded(CircleBook.rebuild(from: rosters, membership: membership)))
+        } catch: { _, send in
+            await send(.bookLoadFailed)
+        }
+    }
+
+    /// Tells the person, once, when no more failures have come for `unsavedNoticeDelay`.
+    private func noticeUnsaved() -> Effect<Action> {
+        .run { [clock] send in
+            try await clock.sleep(for: Self.unsavedNoticeDelay)
+            await send(.unsavedNoticeDue)
+        }
+        .cancellable(id: CancelID.unsavedNotice, cancelInFlight: true)
+    }
+
+    /// Stores a record of mine, then sends it to the people `before` (the book without it) names. A
+    /// record the store could not take is not sent: this phone could not serve it, nor take it back.
+    private func saveAndSend(_ record: RecordEnvelope, before: CircleBook, _ state: State) -> Effect<Action> {
+        let (me, friends, limits) = (state.me, state.friends, limits)
+        let wantsInterest = Self.isLargeOpen(record.scope, book: before, limits: limits)
+        let createdAt = Self.millis(now)
+        return .run { [mesh, outbox, recordStore] send in
+            do {
+                if try await recordStore.append(record, createdAt) {
+                    await send(.delegate(.stored([record])))
+                    if Self.hasPhotos(record) { await send(.delegate(.postStored(record.id, from: nil))) }
+                }
+            } catch {
+                await send(.publishFailed(Unsaved(record: record, before: before)))
+                return
+            }
+            let interested = wantsInterest ? await Interest.of(record, friends: friends, store: recordStore) : []
+            let recipients = Recipients.of(record, me: me, book: before, friends: friends,
+                                           interested: interested, limits: limits)
+            // Owed rows are written BEFORE the send: a crash between the two loses nothing.
+            if !recipients.isEmpty { try? await outbox.enqueue(record.id, recipients, createdAt) }
+            var pathless: [IdentityHash] = []
+            for recipient in recipients where !(await mesh.hasPath(recipient)) {
+                pathless.append(recipient)
+            }
+            await mesh.deliver(record, recipients)
+            let onAir = recipients.filter { !pathless.contains($0) }
+            if !onAir.isEmpty { try? await outbox.markTried(record.id, onAir, createdAt) }
+            if !pathless.isEmpty {
+                await send(.outboxQueued(pathless.map { OutboxKey(record: record.id, recipient: $0) }))
+            }
+        }
     }
 
     /// Appends to the store and reports what was new. Of what was new, the records `state` says to

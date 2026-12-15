@@ -232,6 +232,10 @@ public struct AppFeature {
         /// The viewer settled on another of the post's photos.
         case viewerPaged(Int)
         case viewerClosed
+        /// "Try Again" on the notice that something I did was not saved.
+        case unsavedRetryTapped
+        /// "Discard" (or "Not Now") on it.
+        case unsavedLetGoTapped
     }
 
     @Dependency(\.recordStore) var recordStore
@@ -586,6 +590,23 @@ public struct AppFeature {
             state.viewer = nil
             return .none
 
+        // MARK: What could not be saved
+
+        case .unsavedRetryTapped:
+            return run(SyncFeature(), &state.sync, .retryUnsaved, Action.sync)
+
+        case .unsavedLetGoTapped:
+            let records = state.unsavedRecords
+            if state.sync.bookLoadFailed { state.awaitingBook = [] }
+            let dropped = run(SyncFeature(), &state.sync, .dropUnsaved, Action.sync)
+            let ids = Set(records.map(\.id))
+            state.feed.drop(ids)
+            state.groups.drop(ids)
+            refreshProfiles(&state)
+            // A photo post's photos were stored before the post: they go too.
+            let photos = records.filter(SyncFeature.hasPhotos).map { tellMedia(.retracted($0.id)) }
+            return .merge([dropped] + photos)
+
         // MARK: Profiles
 
         case let .meProfile(.delegate(delegate)):
@@ -911,7 +932,7 @@ public struct AppFeature {
              .feed(.delegate(.publish)), .friends(.delegate), .groups(.delegate),
              .groups(.acceptTapped), .groups(.declineTapped),
              .meProfile(.delegate), .profile(.presented(.delegate)), .profilePath(.element(id: _, action: .delegate)),
-             .blocksLoaded, .blocked(.delegate), .friends(.path(.element(id: _, action: .delegate))):
+             .blocksLoaded, .blocked(.delegate), .unsavedLetGoTapped, .friends(.path(.element(id: _, action: .delegate))):
             return true
         default:
             return false

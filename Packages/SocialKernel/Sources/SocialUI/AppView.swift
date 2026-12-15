@@ -46,12 +46,39 @@ public struct AppView: View {
                              path: $store.scope(state: \.profilePath, action: \.profilePath))
                 // A sheet is a new presentation: give it the photo state and its own viewer.
                 .modifier(PhotoViewerPresenter(store: store, isActive: true))
+                .modifier(UnsavedAlert(store: store, isActive: true))
                 .modifier(PhotoEnvironment(store: store))
         }
+        .modifier(UnsavedAlert(store: store, isActive: store.profile == nil))
         // Every photo tile below reads what is held, and can ask for a retry, through this.
         .modifier(PhotoEnvironment(store: store))
     }
 
+}
+
+/// Says that something I did was not saved, with "Try Again" and a way to let it go. Attached to the
+/// tabs and to the profile sheet, as `PhotoViewerPresenter` is and for the same reason.
+struct UnsavedAlert: ViewModifier {
+    let store: StoreOf<AppFeature>
+    let isActive: Bool
+
+    func body(content: Content) -> some View {
+        content.alert(
+            store.unsavedNotice?.title ?? "",
+            // Only the two buttons answer it: closing the alert any other way must not lose a post.
+            isPresented: Binding(get: { isActive && store.unsavedNotice != nil }, set: { _ in }),
+            presenting: store.unsavedNotice
+        ) { notice in
+            Button(UnsavedNotice.retry) { store.send(.unsavedRetryTapped) }
+                .accessibilityIdentifier("unsaved.retry")
+            Button(notice.letGo, role: notice.letGo == "Discard" ? .destructive : .cancel) {
+                store.send(.unsavedLetGoTapped)
+            }
+            .accessibilityIdentifier("unsaved.letGo")
+        } message: { notice in
+            Text(notice.message)
+        }
+    }
 }
 
 /// A profile opened from the feed, a post or the Me tab, in its own stack so a person tapped in

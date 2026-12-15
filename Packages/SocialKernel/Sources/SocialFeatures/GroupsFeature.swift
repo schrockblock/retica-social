@@ -188,6 +188,12 @@ public struct GroupsFeature {
             "\(people.name(of: group.owner)) added you to \(group.name)"
         }
 
+        /// Takes out records of mine that were never stored, here and on the open group page.
+        mutating func drop(_ ids: Set<RecordID>) {
+            for id in ids { records[id] = nil }
+            detail?.drop(ids)
+        }
+
         /// Applies `roster`; when it applies, notes when each newly listed member joined and forgets
         /// my acceptance if it drops me. Returns whether it applied.
         mutating func apply(_ roster: SignedRecord<RosterBody>) -> Bool {

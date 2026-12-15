@@ -95,6 +95,12 @@ public struct GroupDetailFeature {
             }
         }
 
+        /// Takes out records of mine that were never stored, and whatever they did to the page.
+        mutating func drop(_ ids: Set<RecordID>) {
+            for id in ids { records[id] = nil }
+            refold()
+        }
+
         mutating func refold() {
             let scope = self.scope
             let hidden = blocked.union(banned)

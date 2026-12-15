@@ -211,6 +211,8 @@ final class AppPhone {
     let signer = Signer.ephemeral()
     var me: IdentityHash { signer.identity }
     let recordStore: RecordStore
+    /// This device's storage under the record store: it can be full, or fail to read the rosters.
+    let disk = PhoneDisk()
     /// This device's local group acceptances (kept across `relaunch`).
     let acceptances = GroupAcceptances.inMemory()
     /// Every notification snapshot the app wrote, oldest first.
@@ -238,7 +240,16 @@ final class AppPhone {
         self.name = name
         self.world = world
         mediaLimits = media
-        let recordStore = try! RecordStore.inMemory()
+        var recordStore = try! RecordStore.inMemory()
+        let (append, all) = (recordStore.append, recordStore.all)
+        recordStore.append = { [disk] record, receivedAt in
+            try disk.write()
+            return try await append(record, receivedAt)
+        }
+        recordStore.all = { [disk] kinds in
+            try disk.read(kinds)
+            return try await all(kinds)
+        }
         self.recordStore = recordStore
         var blobs = BlobStore.inMemory()
         let read = blobs.data
@@ -730,6 +741,29 @@ struct Picture: Codable, Equatable, Sendable {
         for (name, bytes) in photo.bytes { blobs[photo.hash(name)] = bytes }
         return EncodedPhoto(item: photo.item, blobs: blobs)
     })
+}
+
+/// A phone's storage under its record store. Full: every record is refused with an error, as SQLite
+/// does, and what is held can still be read. Only records are modelled: the outbox, the block list
+/// and the photo files go on working.
+final class PhoneDisk: Sendable {
+    struct Failure: Error {}
+
+    let isFull = LockIsolated(false)
+    /// The stored rosters cannot be read (Sync's load at launch).
+    let rostersUnreadable = LockIsolated(false)
+    /// How many times the app tried to store a record while it was full.
+    let refusals = LockIsolated(0)
+
+    func write() throws {
+        guard isFull.value else { return }
+        refusals.withValue { $0 += 1 }
+        throw Failure()
+    }
+
+    func read(_ kinds: [RecordKind]) throws {
+        if rostersUnreadable.value, kinds == [.roster] { throw Failure() }
+    }
 }
 
 /// Holds a phone's reads of photo bytes while closed: a slow disk, so that answers to blob requests
