@@ -3,9 +3,10 @@ import Foundation
 /// The one rule that must hold: a record is served only to a reader allowed by `mayRead`, and
 /// accepted only if `mayWrite` holds. Both are pure over the circles I hold.
 public enum Authorization {
-    /// Answers to a post: what a member who is not the owner may write in a `friends` or `personal`
+    /// Answers to a post (an `rsvp` too): what a member who is not the owner may write in a `friends` or `personal`
     /// circle, and anyone in someone else's public log.
-    public static let memberAnswerKinds: Set<RecordKind> = [.comment, .reaction, .retract]
+    /// Not `eventEdit`: only the post's owner changes an event.
+    public static let memberAnswerKinds: Set<RecordKind> = [.comment, .reaction, .retract, .rsvp]
 
     /// Whether `reader` may be served records in `scope`.
     ///
@@ -60,11 +61,12 @@ public enum Authorization {
     ///   its owner and it must not be dissolved (the roster fold then requires a higher revision).
     /// - `circle`, kind `leave`: a current member.
     /// - `circle` of kind `friends` or `personal`: the owner writes any kind; any other current
-    ///   member writes only `comment`, `reaction` and `retract` (so a friend can answer my Friends
-    ///   post); `post` and `roster` stay owner-only. Whether a retract may remove its target (only
+    ///   member writes only `comment`, `reaction`, `rsvp` and `retract` (so a friend can answer my Friends
+    ///   post); `post`, `eventEdit` and `roster` stay owner-only. Whether a retract may remove its target (only
     ///   its own author's records, in the same scope) is the feed fold's rule (`FeedFold`), not
     ///   this one.
-    /// - `circle` of kind `group`, any other kind: any current member.
+    /// - `circle` of kind `group`, any other kind: any current member. An `eventEdit` by a member
+    ///   who did not write the post is stored but ignored by the feed fold.
     ///   Unknown or dissolved circle: refused (the caller may hold the record until a roster arrives).
     public static func mayWrite(_ record: RecordEnvelope, book: CircleBook) -> Bool {
         if circleOnlyKinds.contains(record.kind) {

@@ -54,7 +54,7 @@ public struct FeedComment: Equatable, Sendable, Identifiable {
     }
 }
 
-/// The feed, folded from stored `post`, `comment`, `reaction` and `retract` records.
+/// The feed, folded from stored `post`, `comment`, `reaction`, `rsvp`, `eventEdit` and `retract` records.
 ///
 /// - Only records in a scope `canRead` accepts count; the rest are dropped first.
 /// - A `retract` removes its target only if the retract's author is the target's author and both
@@ -71,7 +71,48 @@ public struct FeedComment: Equatable, Sendable, Identifiable {
 /// - Photos: a post carries its `media` when every photo is valid (`MediaItem.isValid`) and there
 ///   are at most `maxPhotos`. Otherwise the photos are left out: the post shows as text when it
 ///   has text, and is dropped when it has none.
+/// - Events: a post carries its `event` when it is valid (`EventDetails.isValid`, judged as sent,
+///   not tidied). Otherwise the event is left out, as invalid photos are: the post shows with its
+///   text or valid photos, and is dropped when it has neither.
+/// - An `rsvp` or `eventEdit` counts only in its post's scope and when the post has an event. One
+///   that arrives before its post counts once the post is in `records`.
+/// - Answers (`rsvp`): per person, the latest by `(issuedAt, id)`, as for reactions; `none` takes
+///   the answer back. `going` and `cantGo` list people by that answer's `(issuedAt, id)`.
+/// - Changes (`eventEdit`): only the post's own author's, and only valid ones (`isValid`; an
+///   invalid one is ignored whole, its `cancelled` too). The details are the latest change's by
+///   `(issuedAt, id)`, or the post's with none. Any counted change with `cancelled` cancels it for
+///   good. Retracting a change removes it, as for any record.
+/// - `changedSinceMyAnswer`: my answer is `going`, I am not the host, and the latest change whose
+///   start, end or place differs from the details before it (in `(issuedAt, id)` order) is later
+///   than my answer.
 public enum FeedFold {
+    /// What orders answers, reactions and changes: the later `issuedAt`, ties by the larger id.
+    typealias Stamp = (issuedAt: UInt64, id: RecordID)
+
+    /// A reaction, answer or change aimed at a post, with what makes it the latest.
+    struct Aimed<Value> {
+        var post: RecordID
+        var scope: Scope
+        var author: IdentityHash
+        var value: Value
+        var issuedAt: UInt64
+        var id: RecordID
+        var stamp: Stamp { (issuedAt, id) }
+    }
+
+    /// Per post and author, the entry with the greatest `(issuedAt, id)`, among those in a known
+    /// post's scope.
+    static func latestPerAuthor<Value>(_ entries: [Aimed<Value>], posts: [RecordID: FeedItem])
+        -> [RecordID: [IdentityHash: Aimed<Value>]] {
+        var latest: [RecordID: [IdentityHash: Aimed<Value>]] = [:]
+        for entry in entries {
+            guard posts[entry.post]?.scope == entry.scope else { continue }
+            if let current = latest[entry.post]?[entry.author], current.stamp >= entry.stamp { continue }
+            latest[entry.post, default: [:]][entry.author] = entry
+        }
+        return latest
+    }
+
     public static func items(
         me: IdentityHash,
         records: [(RecordEnvelope, receivedAt: UInt64)],
@@ -98,23 +139,35 @@ public enum FeedFold {
 
         var posts: [RecordID: FeedItem] = [:]
         var comments: [(post: RecordID, scope: Scope, comment: FeedComment)] = []
-        struct Reaction { var post: RecordID; var scope: Scope; var author: IdentityHash; var emoji: String; var issuedAt: UInt64; var id: RecordID }
-        var reactions: [Reaction] = []
+        var reactions: [Aimed<String>] = []
+        var answers: [Aimed<RSVPBody.Answer>] = []
+        var changes: [Aimed<EventEditBody>] = []
 
         for (envelope, receivedAt) in byID.values where !isRetracted(envelope) {
             let time = min(envelope.issuedAt, receivedAt)
+            func aimed<Value>(at post: RecordID, _ value: Value) -> Aimed<Value> {
+                Aimed(post: post, scope: envelope.scope, author: envelope.author, value: value,
+                      issuedAt: envelope.issuedAt, id: envelope.id)
+            }
             switch envelope.kind {
             case .post:
                 guard let record = envelope.decode(PostBody.self) else { continue }
                 var media = record.body.media
-                if media.count > maxPhotos || !media.allSatisfy(\.isValid) {
-                    // Photos I cannot trust: the words still count, a post of nothing else does not.
-                    guard !record.body.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
-                    media = []
+                let mediaBroken = media.count > maxPhotos || !media.allSatisfy(\.isValid)
+                if mediaBroken { media = [] }
+                var details = record.body.event
+                let eventBroken = details.map { !$0.isValid } ?? false
+                if eventBroken { details = nil }
+                // Photos or an event I cannot trust: the words and whatever else is valid still
+                // count; a post of nothing else does not.
+                if mediaBroken || eventBroken, media.isEmpty, details == nil,
+                   record.body.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    continue
                 }
                 posts[envelope.id] = FeedItem(
                     id: envelope.id, author: envelope.author, scope: envelope.scope,
-                    text: record.body.text, sortTime: time, media: media)
+                    text: record.body.text, sortTime: time, media: media,
+                    event: details.map { FeedEvent(details: $0) })
             case .comment:
                 guard let record = envelope.decode(CommentBody.self) else { continue }
                 comments.append((record.body.post, envelope.scope, FeedComment(
@@ -125,9 +178,15 @@ public enum FeedFold {
                 // earlier reaction stands.
                 let emoji = record.body.emoji
                 guard emoji.isEmpty || ReactionBody.isValidEmoji(emoji) else { continue }
-                reactions.append(Reaction(
-                    post: record.body.target, scope: envelope.scope, author: envelope.author,
-                    emoji: record.body.emoji, issuedAt: envelope.issuedAt, id: envelope.id))
+                reactions.append(aimed(at: record.body.target, emoji))
+            case .rsvp:
+                // An answer that does not decode (say, one this version does not know) is as if it
+                // never arrived, so the person's earlier answer stands.
+                guard let record = envelope.decode(RSVPBody.self) else { continue }
+                answers.append(aimed(at: record.body.post, record.body.answer))
+            case .eventEdit:
+                guard let record = envelope.decode(EventEditBody.self) else { continue }
+                changes.append(aimed(at: record.body.post, record.body))
             default:
                 continue
             }
@@ -138,20 +197,46 @@ public enum FeedFold {
             posts[entry.post]?.comments.append(entry.comment)
         }
 
-        var latest: [RecordID: [IdentityHash: Reaction]] = [:]
-        for reaction in reactions {
-            guard posts[reaction.post]?.scope == reaction.scope else { continue }
-            if let current = latest[reaction.post]?[reaction.author],
-               (current.issuedAt, current.id) >= (reaction.issuedAt, reaction.id) {
-                continue
+        for (post, byAuthor) in latestPerAuthor(reactions, posts: posts) {
+            for (author, reaction) in byAuthor where !reaction.value.isEmpty {
+                posts[post]?.reactions[reaction.value, default: 0] += 1
+                if author == me { posts[post]?.myReaction = reaction.value }
             }
-            latest[reaction.post, default: [:]][reaction.author] = reaction
         }
-        for (post, byAuthor) in latest {
-            for (author, reaction) in byAuthor where !reaction.emoji.isEmpty {
-                posts[post]?.reactions[reaction.emoji, default: 0] += 1
-                if author == me { posts[post]?.myReaction = reaction.emoji }
+
+        // Events. A change counts only from the post's author, in its scope, and when valid.
+        var changesByPost: [RecordID: [Aimed<EventEditBody>]] = [:]
+        for change in changes {
+            guard let post = posts[change.post], post.scope == change.scope, post.author == change.author,
+                  change.value.event.isValid
+            else { continue }
+            changesByPost[change.post, default: []].append(change)
+        }
+        let latestAnswers = latestPerAuthor(answers, posts: posts)
+        for (id, post) in posts {
+            guard var event = post.event else { continue }
+            // The details before each change decide whether it moved the time or place.
+            var lastMove: Stamp?
+            for change in (changesByPost[id] ?? []).sorted(by: { $0.stamp < $1.stamp }) {
+                let next = change.value.event
+                if next.start != event.details.start || next.end != event.details.end
+                    || next.place != event.details.place {
+                    lastMove = change.stamp
+                }
+                event.details = next
+                if change.value.cancelled { event.cancelled = true }
             }
+            let byAuthor = latestAnswers[id] ?? [:]
+            let inOrder = byAuthor.values.sorted { $0.stamp < $1.stamp }
+            event.going = inOrder.filter { $0.value == .going }.map(\.author)
+            event.cantGo = inOrder.filter { $0.value == .cantGo }.map(\.author)
+            if let mine = byAuthor[me] {
+                event.myAnswer = mine.value
+                if mine.value == .going, me != post.author, let lastMove, lastMove > mine.stamp {
+                    event.changedSinceMyAnswer = true
+                }
+            }
+            posts[id]?.event = event
         }
 
         return posts.values
@@ -164,10 +249,12 @@ public enum FeedFold {
     }
 
     /// `items` without other people's posts and comments that contain a hidden word. Mine stay.
+    /// A post's event counts as its words too: its current title and place, each on its own.
     public static func hiding(_ words: HiddenWords, me: IdentityHash, in items: [FeedItem]) -> [FeedItem] {
         guard !words.isEmpty else { return items }
         return items.compactMap { item in
-            guard item.author == me || !words.match(item.text) else { return nil }
+            let texts = [item.text, item.event?.details.title, item.event?.details.place].compactMap { $0 }
+            guard item.author == me || !texts.contains(where: words.match) else { return nil }
             var item = item
             item.comments.removeAll { $0.author != me && words.match($0.text) }
             return item

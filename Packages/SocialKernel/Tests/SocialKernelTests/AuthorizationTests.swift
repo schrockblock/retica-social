@@ -144,6 +144,30 @@ let writeTable: [WriteRow] = [
     WriteRow(writer: .nonMember, target: "personal", kind: .comment, allowed: false),
     WriteRow(writer: .nonMember, target: "personal", kind: .reaction, allowed: false),
     WriteRow(writer: .member, target: "personal", kind: .roster, allowed: false),
+    // Events: anyone who may comment may answer (`rsvp`); only the post's owner may change or
+    // cancel (`eventEdit`), except in a group, where any member's is stored and the feed fold
+    // ignores it unless its author wrote the post.
+    WriteRow(writer: .member, target: "friends", kind: .rsvp, allowed: true),
+    WriteRow(writer: .member, target: "personal", kind: .rsvp, allowed: true),
+    WriteRow(writer: .member, target: "publicLog", kind: .rsvp, allowed: true),
+    WriteRow(writer: .nonMember, target: "publicLog", kind: .rsvp, allowed: true),
+    WriteRow(writer: .owner, target: "friends", kind: .rsvp, allowed: true),
+    WriteRow(writer: .owner, target: "publicLog", kind: .rsvp, allowed: true),
+    WriteRow(writer: .nonMember, target: "friends", kind: .rsvp, allowed: false),
+    WriteRow(writer: .nonMember, target: "personal", kind: .rsvp, allowed: false),
+    WriteRow(writer: .member, target: "group", kind: .rsvp, allowed: true),
+    WriteRow(writer: .removed, target: "group", kind: .rsvp, allowed: false),
+    WriteRow(writer: .nonMember, target: "group", kind: .rsvp, allowed: false),
+    WriteRow(writer: .owner, target: "friends", kind: .eventEdit, allowed: true),
+    WriteRow(writer: .owner, target: "personal", kind: .eventEdit, allowed: true),
+    WriteRow(writer: .owner, target: "publicLog", kind: .eventEdit, allowed: true),
+    WriteRow(writer: .member, target: "friends", kind: .eventEdit, allowed: false),
+    WriteRow(writer: .member, target: "personal", kind: .eventEdit, allowed: false),
+    WriteRow(writer: .member, target: "publicLog", kind: .eventEdit, allowed: false),
+    WriteRow(writer: .nonMember, target: "publicLog", kind: .eventEdit, allowed: false),
+    WriteRow(writer: .owner, target: "group", kind: .eventEdit, allowed: true),
+    WriteRow(writer: .member, target: "group", kind: .eventEdit, allowed: true),
+    WriteRow(writer: .nonMember, target: "group", kind: .eventEdit, allowed: false),
 ]
 
 @Suite struct AuthorizationTests {
@@ -348,6 +372,20 @@ let writeTable: [WriteRow] = [
         #expect(!Authorization.mayWrite(try post(banned), book: book))
         // A moderator who has not joined is not a participant.
         #expect(!Authorization.mayWrite(try post(g.moderator), book: book))
+    }
+
+    /// A public group: any participant may answer an event or store a change (the feed fold
+    /// ignores a change unless its author wrote the post); a stranger or a banned person may not.
+    @Test func aParticipantAnswersAndChangesEventsAndOutsidersDoNot() throws {
+        for kind in [RecordKind.rsvp, .eventEdit] {
+            #expect(Authorization.mayWrite(try post(g.alice, kind: kind), book: book))
+            #expect(!Authorization.mayWrite(try post(stranger, kind: kind), book: book))
+            #expect(!Authorization.mayWrite(try post(banned, kind: kind), book: book))
+        }
+    }
+
+    @Test func answersIncludeRSVPButNotChanges() {
+        #expect(Authorization.memberAnswerKinds == [.comment, .reaction, .retract, .rsvp])
     }
 
     @Test func joinAndBanInAPrivateGroupAreRefused() throws {
