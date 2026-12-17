@@ -22,8 +22,11 @@ import ReTiCA
 //    invalid -> "Ada posted in Hill Street" "Bring a dish", as the fold drops the event and keeps
 //    the text): title 1 / 80 valid, 0 / 81 invalid; untrimmed title; title with a line break or
 //    BEL; title with ZWJ valid; place 1 / 120 valid, 121 / "" / untrimmed invalid; place absent or
-//    null valid; end = S invalid, S + 1 valid, end < S invalid, end null valid; start negative,
-//    string, fraction invalid; event not an object invalid; title a number invalid.
+//    absent valid; end = S invalid, S + 1 valid, end < S invalid; end S + 31 days valid, one second
+//    more invalid; start or end after 9999-12-31 23:59:59 UTC invalid.
+//    Unreadable, so SocialKernel drops the whole post and it is silent (RecordEnvelope.decode
+//    re-checks the typed body): place or end an explicit null; an unknown key; start negative,
+//    string, fraction; event not an object or null; title a number.
 //    Empty or blank text + no photos + invalid event: silent (the fold drops the post).
 //    Empty text + photos + invalid event: "Ada posted in Hill Street" "" (today's photo rule; the
 //    judge does not check photos). Empty text, no photos, no event: unchanged, "... posted" "".
@@ -42,6 +45,7 @@ import ReTiCA
 //    | Cy     | C (Cy hosts)    | inline | valid   | false     | "<cy8> changed ..." (the host is enough)|
 //    | Dee    | D (Dee hosts)   | inline | valid   | both      | silent (blocked)                        |
 //    | Ada    | E               | inline | invalid | both      | silent (the fold ignores it)            |
+//    | Ada    | E               | inline | unreadable (null, unknown key) or an unknown key on the edit | silent |
 //    | Ada    | E               | inline | cancelled missing / not a bool | silent           |
 //    | Ada    | E as uppercase / short hex | inline | valid | false | silent                       |
 //    Body cut: a 120-character place makes the body over 140: cut to 140 with an ellipsis.
@@ -133,6 +137,9 @@ extension NotifyFixture {
         var name: String
         var valid: Bool
         var event: PacketJSONValue
+        /// SocialKernel cannot read the post at all (`RecordEnvelope.decode` re-checks the typed
+        /// body): the fold drops it whole, so it is silent.
+        var unreadable = false
         var testDescription: String { name }
     }
 
@@ -153,21 +160,29 @@ extension NotifyFixture {
         Sample(name: "title line break", valid: false, event: event(title: .string("Pot\nluck"))),
         Sample(name: "title BEL", valid: false, event: event(title: .string("Pot\u{7}luck"))),
         Sample(name: "title ZWJ", valid: true, event: event(title: .string("Pot\u{200D}luck"))),
-        Sample(name: "title a number", valid: false, event: event(title: .uint(7))),
+        Sample(name: "title a number", valid: false, event: event(title: .uint(7)), unreadable: true),
         Sample(name: "place 1", valid: true, event: event(place: .string("x"))),
         Sample(name: "place 120", valid: true, event: event(place: .string(String(repeating: "p", count: 120)))),
         Sample(name: "place 121", valid: false, event: event(place: .string(String(repeating: "p", count: 121)))),
         Sample(name: "place empty", valid: false, event: event(place: .string(""))),
         Sample(name: "place untrimmed", valid: false, event: event(place: .string("Elm St "))),
-        Sample(name: "place null", valid: true, event: event(place: .null)),
+        Sample(name: "place null", valid: false, event: event(place: .null), unreadable: true),
         Sample(name: "end at start", valid: false, event: event(end: .uint(F.start))),
         Sample(name: "end after start", valid: true, event: event(end: .uint(F.start + 1))),
         Sample(name: "end before start", valid: false, event: event(end: .uint(F.start - 1))),
-        Sample(name: "end null", valid: true, event: event(end: .null)),
-        Sample(name: "start negative", valid: false, event: event(start: .int(-1))),
-        Sample(name: "start a string", valid: false, event: event(start: .string("\(F.start)"))),
-        Sample(name: "start a fraction", valid: false, event: event(start: .double(1.5))),
-        Sample(name: "not an object", valid: false, event: .string("Potluck")),
+        Sample(name: "end null", valid: false, event: event(end: .null), unreadable: true),
+        Sample(name: "end 31 days on", valid: true, event: event(end: .uint(F.start + 31 * 86_400))),
+        Sample(name: "end 31 days and a second on", valid: false, event: event(end: .uint(F.start + 31 * 86_400 + 1))),
+        Sample(name: "start after 9999", valid: false, event: event(start: .uint(253_402_300_800))),
+        Sample(name: "end after 9999", valid: false,
+               event: event(start: .uint(253_402_300_799), end: .uint(253_402_300_800))),
+        Sample(name: "start negative", valid: false, event: event(start: .int(-1)), unreadable: true),
+        Sample(name: "start a string", valid: false, event: event(start: .string("\(F.start)")), unreadable: true),
+        Sample(name: "start a fraction", valid: false, event: event(start: .double(1.5)), unreadable: true),
+        Sample(name: "an unknown key", valid: false, event: .object(["title": .string("Potluck"), "start": .uint(F.start),
+                                                                    "extra": .bool(true)]), unreadable: true),
+        Sample(name: "not an object", valid: false, event: .string("Potluck"), unreadable: true),
+        Sample(name: "null", valid: false, event: .null, unreadable: true),
     ]
 
     @Test(arguments: samples)
@@ -175,7 +190,9 @@ extension NotifyFixture {
         // Handed the record directly: a 120-character place does not fit in one inline packet.
         let decision = try F.judgeRecord(F.EventPost(text: "Bring a dish", event: sample.event), kind: "post",
                                          scope: F.circle(F.group), by: F.ada)
-        if sample.valid {
+        if sample.unreadable {
+            #expect(decision == .silent)
+        } else if sample.valid {
             guard case let .banner(title, body) = decision else {
                 Issue.record("silent")
                 return
@@ -279,6 +296,8 @@ extension NotifyFixture {
         #expect(body.hasSuffix("…"))
     }
 
+    struct ExtraEdit: Codable { var post: String; var event: F.Event; var cancelled: Bool; var note: String }
+
     @Test(arguments: [false, true])
     func changesThatMustNotBannerAreSilent(_ cancelled: Bool) throws {
         var noGoing = F.goingSnapshot
@@ -294,6 +313,17 @@ extension NotifyFixture {
             ("invalid event", try edit(F.Event(title: "Potluck", start: F.start, end: F.start), cancelled: cancelled),
              F.goingSnapshot),
             ("event not an object", try edit("Potluck", cancelled: cancelled), F.goingSnapshot),
+            ("event with a null place", try edit(Self.event(place: .null), cancelled: cancelled), F.goingSnapshot),
+            ("event with an unknown key",
+             try edit(PacketJSONValue.object(["title": .string("Potluck"), "start": .uint(F.start), "x": .bool(true)]),
+                      cancelled: cancelled), F.goingSnapshot),
+            ("event lasting over 31 days",
+             try edit(F.Event(title: "Potluck", start: F.start, end: F.start + 31 * 86_400 + 1), cancelled: cancelled),
+             F.goingSnapshot),
+            ("edit with an unknown key", try F.pushed(ExtraEdit(post: F.hex(F.eventPost), event: Self.changed,
+                                                                cancelled: cancelled, note: "x"),
+                                                      kind: "eventEdit", scope: F.circle(F.group), by: F.ada),
+             F.goingSnapshot),
             ("uppercase post id", try F.pushed(F.EventEdit(post: F.hex(F.eventPost).uppercased(), event: Self.changed,
                                                            cancelled: cancelled),
                                                kind: "eventEdit", scope: F.circle(F.group), by: F.ada), F.goingSnapshot),

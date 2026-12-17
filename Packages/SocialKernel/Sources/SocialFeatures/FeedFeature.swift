@@ -38,7 +38,7 @@ public enum AudienceBadge {
 /// Whatever I publish here is merged into the fold at once and handed up as `delegate(.publish)`.
 ///
 /// Events: a card's answer buttons send `answerTapped` (`EventAnswering`; my first answer ever on
-/// a Public event asks first, `publicAnswerAlert`). "Coming up" is `State.upcoming(now:calendar:)`;
+/// a Public event or one in a public group asks first, `publicAnswerAlert`). "Coming up" is `State.upcoming(now:calendar:)`;
 /// its row sends `comingUpTapped`, and a row of the list `postTapped`.
 @Reducer
 public struct FeedFeature {
@@ -51,6 +51,9 @@ public struct FeedFeature {
         public var readable: Set<SocialKernel.Scope>
         /// Names of the group circles I know, for audience badges.
         public var circleNames: [CircleID: String]
+        /// The names of the public groups among them: an event in one asks before my first answer,
+        /// as a Public event does.
+        public var openGroups: [CircleID: String]
         /// The raw material of the fold: `foldedKinds` records by id.
         public var records: [RecordID: ReceivedRecord]
         public var composer: ComposerFeature.State
@@ -77,6 +80,7 @@ public struct FeedFeature {
             self.people = people
             self.readable = readable
             circleNames = Self.names(of: groups)
+            openGroups = Self.names(of: groups.filter { $0.kind == .open })
             records = [:]
             items = []
             composer = ComposerFeature.State(me: me, groups: groups)
@@ -118,7 +122,7 @@ public struct FeedFeature {
         mutating func openPost(_ id: RecordID, focusComment: Bool) {
             guard let item = items[id: id] else { return }
             detail = PostDetailFeature.State(me: me, item: item, people: people, circleNames: circleNames,
-                                             focusComment: focusComment)
+                                             openGroups: openGroups, focusComment: focusComment)
         }
 
         mutating func merge(_ incoming: [ReceivedRecord]) {
@@ -156,6 +160,7 @@ public struct FeedFeature {
                 updated.item = item
                 updated.people = people
                 updated.circleNames = circleNames
+                updated.openGroups = openGroups
                 detail = updated
             } else {
                 // Retracted, or no longer readable.
@@ -274,6 +279,9 @@ public struct FeedFeature {
                 let names = State.names(of: groups)
                 state.circleNames = names
                 state.detail?.circleNames = names
+                let open = State.names(of: groups.filter { $0.kind == .open })
+                state.openGroups = open
+                state.detail?.openGroups = open
                 return .send(.composer(.groupsChanged(groups)))
 
             case let .blockedChanged(blocked):
@@ -311,7 +319,8 @@ public struct FeedFeature {
             case let .answerTapped(post, answer):
                 guard let item = state.items[id: post], item.event != nil else { return .none }
                 switch EventAnswering.answer(answer, to: item, me: state.me, people: state.people,
-                                             agreed: state.publicAnswersAgreed, now: now, calendar: calendar) {
+                                             openGroups: state.openGroups, agreed: state.publicAnswersAgreed,
+                                             now: now, calendar: calendar) {
                 case .refused:
                     return .none
                 case let .ask(alert):

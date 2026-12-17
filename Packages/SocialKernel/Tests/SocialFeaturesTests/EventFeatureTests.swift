@@ -683,8 +683,9 @@ enum EventTestKit {
 
     // MARK: Group page
 
-    func makeGroup(now: Date = FeedUITestKit.now) -> (TestStoreOf<GroupDetailFeature>, FeedItem) {
-        let circle = Circle(id: CircleID(unchecked: Data(repeating: 7, count: CircleID.length)), kind: .open,
+    func makeGroup(_ kind: CircleKind = .group,
+                   now: Date = FeedUITestKit.now) -> (TestStoreOf<GroupDetailFeature>, FeedItem) {
+        let circle = Circle(id: CircleID(unchecked: Data(repeating: 7, count: CircleID.length)), kind: kind,
                             owner: host.identity, name: "Hikers", members: [host.identity, me], revision: 1)
         var state = GroupDetailFeature.State(me: me, circle: circle)
         let item = EventTestKit.item(author: host.identity, scope: .circle(circle.id))
@@ -716,6 +717,97 @@ enum EventTestKit {
     @Test func aGroupPageRefusesAnEndedEvent() async {
         let (store, item) = makeGroup(now: Date(timeIntervalSince1970: TimeInterval(EventTestKit.nowSeconds + 7_200)))
         await store.send(.answerTapped(item.id, .going))
+    }
+
+    static func groupAlert(_ answer: RSVPBody.Answer, _ post: RecordID) -> AlertState<PublicAnswerAlert> {
+        AlertState {
+            TextState("Answer in public?")
+        } actions: {
+            ButtonState(action: .answer(post, answer)) { TextState(answer == .cantGo ? "Can't go" : "I'm going") }
+            ButtonState(role: .cancel) { TextState("Cancel") }
+        } message: {
+            TextState("Anyone can see your answer in Hikers.")
+        }
+    }
+
+    /// Anyone may join a public group and see my answer there, as anyone with the host's ID sees
+    /// one on a Public event: the same question, remembered by the same yes.
+    @Test func aPublicGroupPageAsksFirstAndRemembersTheYes() async throws {
+        let (store, item) = makeGroup(.open)
+        await store.send(.answerTapped(item.id, .cantGo)) {
+            $0.publicAnswerAlert = Self.groupAlert(.cantGo, item.id)
+        }
+        store.exhaustivity = .off
+        await store.send(.publicAnswerAlert(.presented(.answer(item.id, .cantGo))))
+        var envelope: RecordEnvelope?
+        await store.receive({ action in
+            guard case let .delegate(.publish(published)) = action else { return false }
+            envelope = published
+            return true
+        })
+        #expect(envelope?.scope == item.scope)
+        #expect(envelope?.decode(RSVPBody.self)?.body == RSVPBody(post: item.id, answer: .cantGo))
+        #expect(store.state.publicAnswersAgreed)
+        // The yes is shared: a Public event's page no longer asks.
+        let next = EventTestKit.item(2, author: host.identity, scope: .publicLog(host.identity))
+        #expect(PostDetailFeature.State(me: me, item: next).publicAnswersAgreed)
+    }
+
+    @Test func noToThePublicGroupQuestionSendsNothing() async {
+        let (store, item) = makeGroup(.open)
+        await store.send(.answerTapped(item.id, .going)) {
+            $0.publicAnswerAlert = Self.groupAlert(.going, item.id)
+        }
+        await store.send(.publicAnswerAlert(.dismiss)) {
+            $0.publicAnswerAlert = nil
+        }
+        #expect(!store.state.publicAnswersAgreed)
+    }
+
+    /// A post's page opened from a public group, or from the feed, asks as the group page does.
+    @Test func aPublicGroupEventsPageAndTheFeedAskToo() async throws {
+        let (group, item) = makeGroup(.open)
+        group.exhaustivity = .off
+        await group.send(.postTapped(item.id))
+        let page = try #require(group.state.post)
+        #expect(page.openGroups == [group.state.circle.id: "Hikers"])
+        let detail = TestStore(initialState: page) { PostDetailFeature() } withDependencies: { [signer] in
+            $0.signer = signer
+            $0.date.now = FeedUITestKit.now
+            $0.calendar = EventTestKit.utc
+        }
+        await detail.send(.answerTapped(item.id, .going)) {
+            $0.publicAnswerAlert = Self.groupAlert(.going, item.id)
+        }
+
+        let circle = group.state.circle
+        var feed = FeedFeature.State(me: me, groups: [circle])
+        feed.items = [item]
+        let feedStore = TestStore(initialState: feed) { FeedFeature() } withDependencies: { [signer] in
+            $0.signer = signer
+            $0.date.now = FeedUITestKit.now
+            $0.calendar = EventTestKit.utc
+        }
+        await feedStore.send(.answerTapped(item.id, .going)) {
+            $0.publicAnswerAlert = Self.groupAlert(.going, item.id)
+        }
+        // A private group's event, on the feed: no question.
+        var privateCircle = circle
+        privateCircle.kind = .group
+        var privateFeed = FeedFeature.State(me: me, groups: [privateCircle])
+        privateFeed.items = [item]
+        let quiet = TestStore(initialState: privateFeed) { FeedFeature() } withDependencies: { [signer] in
+            $0.signer = signer
+            $0.date.now = FeedUITestKit.now
+            $0.calendar = EventTestKit.utc
+        }
+        quiet.exhaustivity = .off
+        await quiet.send(.answerTapped(item.id, .going))
+        #expect(quiet.state.publicAnswerAlert == nil)
+        await quiet.receive({ action in
+            if case .delegate(.publish) = action { return true }
+            return false
+        })
     }
 }
 
@@ -789,6 +881,40 @@ enum EventTestKit {
         // Taking it back: no longer told.
         _ = try await store.append(try record(RSVPBody(post: post.id, answer: .none), .rsvp, by: ada, at: 8), 1)
         #expect(await Interest.of(change, friends: [], store: store) == [bea.identity])
+    }
+
+    /// The fold takes an edit only from the post's author in the post's scope, and an answer only
+    /// in the post's scope: anything else goes to nobody first, so a forger cannot pick who hears.
+    @Test func aForgedOrMisplacedEditOrAnswerGoesToNobody() async throws {
+        let store = try RecordStore.inMemory()
+        let elsewhere = SocialKernel.Scope.circle(CircleID(unchecked: Data(repeating: 8, count: CircleID.length)))
+        let post = try record(PostBody(text: "", event: EventDetails(title: "Potluck", start: 10)), .post, by: host, at: 1)
+        _ = try await store.append(post, 1)
+        _ = try await store.append(try record(RSVPBody(post: post.id, answer: .going), .rsvp, by: ada, at: 2), 1)
+        // Ada also "going" in another scope, where a misplaced edit would look.
+        _ = try await store.append(try FeedUITestKit.envelope(RSVPBody(post: post.id, answer: .going), kind: .rsvp,
+                                                              scope: elsewhere, issuedAt: 2, by: ada), 1)
+        let details = EventDetails(title: "Potluck", start: 20)
+        // The host's own edit in the post's scope: Ada.
+        let real = try record(EventEditBody(post: post.id, event: details, cancelled: false), .eventEdit, by: host, at: 3)
+        #expect(await Interest.of(real, friends: [], store: store) == [ada.identity])
+        // Someone else's edit of the host's post: nobody.
+        let forged = try record(EventEditBody(post: post.id, event: details, cancelled: true), .eventEdit, by: cy, at: 3)
+        #expect(await Interest.of(forged, friends: [], store: store) == [])
+        // The host's edit in another scope: nobody.
+        let misplaced = try FeedUITestKit.envelope(EventEditBody(post: post.id, event: details, cancelled: false),
+                                                   kind: .eventEdit, scope: elsewhere, issuedAt: 3, by: host)
+        #expect(await Interest.of(misplaced, friends: [], store: store) == [])
+        // An edit of a post this phone does not hold: nobody.
+        let unknown = try record(EventEditBody(post: EventTestKit.id(9), event: details, cancelled: false), .eventEdit,
+                                 by: host, at: 3)
+        #expect(await Interest.of(unknown, friends: [], store: store) == [])
+        // An answer in another scope than the post's: nobody (in the post's scope: the host).
+        let stray = try FeedUITestKit.envelope(RSVPBody(post: post.id, answer: .going), kind: .rsvp,
+                                               scope: elsewhere, issuedAt: 4, by: bea)
+        #expect(await Interest.of(stray, friends: [], store: store) == [])
+        let answer = try record(RSVPBody(post: post.id, answer: .going), .rsvp, by: bea, at: 4)
+        #expect(await Interest.of(answer, friends: [], store: store) == [host.identity])
     }
 
     @Test func theNoticeNamesAnAnswerAndAnEventChange() throws {

@@ -17,7 +17,8 @@ import SocialNotify
 ///   `SpreadLimits.largeAbove` participants it is marked `large` and lists no members (there may
 ///   be 100,000), and its participants get no name or key here.
 /// - `names`: the display name (from the newest profile, when valid) of every friend, every member
-///   of a listed circle, and everyone with a pending request to me.
+///   of a listed circle, everyone with a pending request to me, and the host of every event in
+///   `going` (who may be a stranger in a large public group).
 /// - `myPosts`: my newest `myPostsLimit` post ids, for "commented on your post".
 /// - `threads`: the posts in `feedItems` I commented on, by my newest comment first, at most
 ///   `threadsLimit`, for "also commented" in large public groups.
@@ -72,8 +73,14 @@ public enum NotifySnapshotBuilder {
             if participants.contains(me) { coMembers.formUnion(participants) }
         }
 
+        let going = going(in: feedItems, now: now, calendar: calendar)
+        // The hosts of the events I am going to, so a stranger's change or cancellation (a host in
+        // a large public group, which lists no members) names them.
+        let hosts = feedItems.filter { going[$0.id.hex] != nil }.map(\.author)
+
         var names: [String: String] = [:]
-        for person in friends.union(members).union(requesters) where person != me && !blocked.contains(person) {
+        for person in friends.union(members).union(requesters).union(hosts)
+        where person != me && !blocked.contains(person) {
             if let name = people.profile(of: person).flatMap({ ProfileBody.validDisplayName($0.displayName) }) {
                 names[person.hex] = name
             }
@@ -94,7 +101,7 @@ public enum NotifySnapshotBuilder {
             threads: threads(me: me, in: feedItems).map(\.bytes),
             keys: snapshotKeys,
             hiddenWords: hiddenWords.entries,
-            going: going(in: feedItems, now: now, calendar: calendar))
+            going: going)
     }
 
     /// The events in `items` I am going to that are not over at `now` in `calendar`, cancelled or

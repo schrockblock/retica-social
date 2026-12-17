@@ -74,6 +74,30 @@ import Testing
         #expect(EventDetails.valid(title: "T", start: 100, end: nil, place: nil)?.end == nil)
     }
 
+    @Test func timesAreAtMostTheEndOfTheYear9999() {
+        let latest: UInt64 = 253_402_300_799   // 9999-12-31 23:59:59 UTC
+        #expect(EventDetails.latestTime == latest)
+        #expect(EventDetails.valid(title: "T", start: latest, end: nil, place: nil) != nil)
+        #expect(EventDetails.valid(title: "T", start: latest + 1, end: nil, place: nil) == nil)
+        #expect(EventDetails.valid(title: "T", start: .max, end: nil, place: nil) == nil)
+        #expect(EventDetails.valid(title: "T", start: latest - 1, end: latest, place: nil)?.end == latest)
+        #expect(EventDetails.valid(title: "T", start: latest - 1, end: latest + 1, place: nil) == nil)
+        #expect(EventDetails.valid(title: "T", start: latest, end: .max, place: nil) == nil)
+        // What another phone sent is held to the same bound.
+        #expect(EventDetails(title: "T", start: latest).isValid)
+        #expect(!EventDetails(title: "T", start: latest + 1).isValid)
+        #expect(!EventDetails(title: "T", start: latest - 1, end: latest + 1).isValid)
+    }
+
+    @Test func anEventLastsAtMostThirtyOneDays() {
+        let month: UInt64 = 31 * 86_400
+        #expect(EventDetails.longestDuration == month)
+        #expect(EventDetails.valid(title: "T", start: 100, end: 100 + month, place: nil)?.end == 100 + month)
+        #expect(EventDetails.valid(title: "T", start: 100, end: 100 + month + 1, place: nil) == nil)
+        #expect(EventDetails(title: "T", start: 100, end: 100 + month).isValid)
+        #expect(!EventDetails(title: "T", start: 100, end: 100 + month + 1).isValid)
+    }
+
     // MARK: isValid
 
     @Test func isValidAcceptsWhatValidGives() throws {

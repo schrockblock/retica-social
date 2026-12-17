@@ -43,6 +43,11 @@ public struct GroupDetailFeature {
         public var memberPagingDone = true
         /// My contact, for "Share code" (the code names me as the member to fetch from).
         public var myContact: ContactID?
+        /// The question before my first answer ever where anyone may see it: in a public group, as
+        /// on a Public event.
+        @Presents public var publicAnswerAlert: AlertState<PublicAnswerAlert>?
+        /// I said yes to that question on this device.
+        @Shared(.publicEventAnswersAgreed) public var publicAnswersAgreed: Bool
 
         /// A public group's code with me as `via`; nil for a private group or without my contact.
         public var shareLink: GroupLink? {
@@ -84,13 +89,15 @@ public struct GroupDetailFeature {
         }
         public var prompt: String { "Write something to \(circle.name)…" }
         public var circleNames: [CircleID: String] { [circle.id: circle.name] }
+        /// This group's name when it is public (its events ask before my first answer), else none.
+        public var openGroups: [CircleID: String] { isPublic ? circleNames : [:] }
 
         /// Opens the post's page (a card, or its React button), with the comment field focused for
         /// the Comment button. A post no longer listed opens nothing.
         mutating func openPost(_ id: RecordID, focusComment: Bool) {
             guard let item = items[id: id] else { return }
             post = PostDetailFeature.State(me: me, item: item, people: people, circleNames: circleNames,
-                                           focusComment: focusComment)
+                                           openGroups: openGroups, focusComment: focusComment)
         }
 
         mutating func merge(_ incoming: [ReceivedRecord]) {
@@ -123,6 +130,7 @@ public struct GroupDetailFeature {
                 updated.item = item
                 updated.people = people
                 updated.circleNames = circleNames
+                updated.openGroups = openGroups
                 post = updated
             } else {
                 post = nil
@@ -150,9 +158,11 @@ public struct GroupDetailFeature {
         case authorTapped(IdentityHash)
         case membersTapped
         /// "I'm going" (`going`) or "Can't go" (`cantGo`) on a card's event. Tapping my current
-        /// answer takes it back. Ignored for a cancelled or ended event (`EventAnswering`). A
-        /// group's events are in its circle, never Public, so nothing is asked first.
+        /// answer takes it back. Ignored for a cancelled or ended event (`EventAnswering`). In a
+        /// public group, where anyone may see the answer, my first answer ever asks first
+        /// (`publicAnswerAlert`), as on a Public event; in a private group nothing is asked.
         case answerTapped(RecordID, RSVPBody.Answer)
+        case publicAnswerAlert(PresentationAction<PublicAnswerAlert>)
         case delegate(Delegate)
 
         @CasePathable
@@ -249,16 +259,28 @@ public struct GroupDetailFeature {
                 return .none
 
             case let .answerTapped(post, answer):
-                guard let item = state.items[id: post], item.event != nil,
-                      case let .send(body) = EventAnswering.answer(
-                        answer, to: item, me: state.me, people: state.people,
-                        // The group's circle: the Public question never applies.
-                        agreed: true, now: now, calendar: calendar),
-                      let envelope = EventAnswering.sign(body, in: item.scope, signer: signer, at: nowMillis)
+                guard let item = state.items[id: post], item.event != nil else { return .none }
+                switch EventAnswering.answer(answer, to: item, me: state.me, people: state.people,
+                                             openGroups: state.openGroups, agreed: state.publicAnswersAgreed,
+                                             now: now, calendar: calendar) {
+                case .refused:
+                    return .none
+                case let .ask(alert):
+                    state.publicAnswerAlert = alert
+                    return .none
+                case let .send(body):
+                    return publishAnswer(body, in: item.scope, &state)
+                }
+
+            case let .publicAnswerAlert(.presented(.answer(post, answer))):
+                state.$publicAnswersAgreed.withLock { $0 = true }
+                guard let item = state.items[id: post],
+                      let body = EventAnswering.confirmed(answer, to: item, now: now, calendar: calendar)
                 else { return .none }
-                state.merge([ReceivedRecord(envelope, receivedAt: nowMillis)])
-                state.refold()
-                return .send(.delegate(.publish(envelope)))
+                return publishAnswer(body, in: item.scope, &state)
+
+            case .publicAnswerAlert:
+                return .none
 
             case .delegate:
                 return .none
@@ -270,6 +292,16 @@ public struct GroupDetailFeature {
         .ifLet(\.$members, action: \.members) {
             GroupMembersFeature()
         }
+        .ifLet(\.$publicAnswerAlert, action: \.publicAnswerAlert)
+    }
+
+    /// Signs my answer in the post's scope, keeps it in the fold at once and hands it up.
+    private func publishAnswer(_ body: RSVPBody, in scope: SocialKernel.Scope,
+                               _ state: inout State) -> Effect<Action> {
+        guard let envelope = EventAnswering.sign(body, in: scope, signer: signer, at: nowMillis) else { return .none }
+        state.merge([ReceivedRecord(envelope, receivedAt: nowMillis)])
+        state.refold()
+        return .send(.delegate(.publish(envelope)))
     }
 
     private var nowMillis: UInt64 { UInt64(max(0, now.timeIntervalSince1970 * 1000)) }

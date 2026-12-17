@@ -20,11 +20,17 @@ public struct EventDetails: Codable, Equatable, Sendable {
     public static let titleLimit = 1...80
     /// A place is 1 to 120 characters after trimming.
     public static let placeLimit = 1...120
+    /// The latest a start or end may be: 9999-12-31 23:59:59 UTC, the last second every date
+    /// formatter and calendar can show.
+    public static let latestTime: UInt64 = 253_402_300_799
+    /// The longest an event may last, `end` minus `start`: 31 days.
+    public static let longestDuration: UInt64 = 31 * 86_400
 
     /// The same details trimmed, an empty place nil; or nil when they break a limit.
     /// Limits: title 1 to 80 characters and place 1 to 120 (Swift `Character`s, after trimming
     /// whitespace and newlines), neither with a control character (general category Cc, so a line
-    /// break counts; Cf such as ZWJ does not), and `end`, when given, after `start`.
+    /// break counts; Cf such as ZWJ does not); `start` and `end` at most `latestTime`; and `end`,
+    /// when given, after `start` and at most `longestDuration` after it.
     public static func valid(title: String, start: UInt64, end: UInt64?, place: String?) -> EventDetails? {
         let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard titleLimit.contains(title.count), !hasControl(title) else { return nil }
@@ -36,7 +42,10 @@ public struct EventDetails: Codable, Equatable, Sendable {
                 trimmedPlace = trimmed
             }
         }
-        if let end, end <= start { return nil }
+        guard start <= latestTime else { return nil }
+        if let end {
+            guard end > start, end <= latestTime, end - start <= longestDuration else { return nil }
+        }
         return EventDetails(title: title, start: start, end: end, place: trimmedPlace)
     }
 

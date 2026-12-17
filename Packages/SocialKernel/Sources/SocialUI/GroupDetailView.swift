@@ -79,6 +79,7 @@ public struct GroupDetailView: View {
         .navigationDestination(item: $store.scope(state: \.members, action: \.members)) { membersStore in
             GroupMembersView(store: membersStore)
         }
+        .alert($store.scope(state: \.publicAnswerAlert, action: \.publicAnswerAlert))
         .sheet(item: $sharing) { shared in
             NavigationStack {
                 MyCodeView(link: shared.link)

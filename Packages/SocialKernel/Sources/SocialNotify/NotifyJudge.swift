@@ -32,10 +32,13 @@ public enum NotifyDecision: Equatable, Sendable {
 ///   nonce), or "<Name> invited you to a group" for a nudge;
 /// - a post with a valid event (`NotifyEvent`), inline: as a post above, with "posted an event"
 ///   for "posted", and the body "<title>, <day and time>"; an invalid event is left out, and a
-///   post with nothing else (blank text, no photos) is silent, as the fold drops it;
+///   post with nothing else (blank text, no photos) is silent, as the fold drops it; a post whose
+///   `event` SocialKernel cannot read at all (`NotifyEvent.isReadable`) is silent, as the fold
+///   drops it whole;
 /// - an event change, inline, from the host of an event the snapshot lists in `going`:
 ///   "<Name> changed <new title>", body "<day and time>[, <place>]", or "<Name> cancelled
-///   <title>", body "<day and time>". A nudge, an `rsvp`, anyone else's change: silent.
+///   <title>", body "<day and time>". A nudge, an `rsvp`, anyone else's change, and a change
+///   SocialKernel cannot read (an unknown key, an unreadable event): silent.
 /// The body is the post or comment text (inline only, cut to `bodyLimit`), else empty.
 /// A post, comment or invitation whose text or group name has a hidden word is silent (a nudge
 /// carries no text to look in), as is an event whose title or place has one.
@@ -79,6 +82,9 @@ public enum NotifyJudge {
             var posted = "posted"
             if let fields = item.body {
                 guard let text = fields["text"]?.string, !hidden.match(text) else { return .silent }
+                // An `event` SocialKernel cannot read (a `null`, an unknown key, a wrong type)
+                // makes the whole post unreadable there: the fold drops it.
+                if let event = fields["event"], !NotifyEvent.isReadable(event) { return .silent }
                 if let event = NotifyEvent(fields["event"]) {
                     guard !hides(hidden, event.title, event.place) else { return .silent }
                     posted = "posted an event"
@@ -86,8 +92,7 @@ public enum NotifyJudge {
                 } else {
                     // SocialKernel's fold drops a post with an invalid event and nothing else to
                     // show: no text and no photos. (Photos are not checked here, as before events.)
-                    if let event = fields["event"], event != .null,
-                       text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !hasMedia(fields) {
+                    if fields["event"] != nil, text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !hasMedia(fields) {
                         return .silent
                     }
                     body = excerpt(text)
@@ -181,8 +186,9 @@ public enum NotifyJudge {
         case "eventEdit":
             // Only to people going, only from the host, inline only: a nudge names no post (and
             // has no body to show), so it is silent. The details must be valid, as the fold
-            // ignores an invalid edit.
-            guard let fields = item.body,
+            // ignores an invalid edit, and readable as SocialKernel reads it: no key it does not
+            // know, here or in the event (`NotifyEvent`), or it drops the edit.
+            guard let fields = item.body, Set(fields.keys).isSubset(of: ["post", "event", "cancelled"]),
                   let postHex = fields["post"]?.string, let post = Data(pushHex: postHex),
                   post.count == 32, postHex == post.pushHex,
                   let going = snapshot.going?[postHex], going.host == sender,

@@ -40,16 +40,26 @@ public enum EventAnswering {
 
     /// What tapping `tapped` on `item` does. Tapping my current answer takes it back (`none`);
     /// tapping the other changes it. The question is asked only for a `going` or `cantGo` on
-    /// someone else's Public event, until I say yes once (`agreed`).
+    /// someone else's event where anyone may see my answer, until I say yes once (`agreed`): a
+    /// Public event, or one in a public group (`openGroups`, the public groups' names by id).
     public static func answer(
         _ tapped: RSVPBody.Answer, to item: FeedItem, me: IdentityHash, people: People,
-        agreed: Bool, now: Date, calendar: Calendar
+        openGroups: [CircleID: String], agreed: Bool, now: Date, calendar: Calendar
     ) -> Outcome {
         guard let event = item.event, isOpen(event, now: now, calendar: calendar) else { return .refused }
         let chosen: RSVPBody.Answer = tapped == event.myAnswer ? .none : tapped
         guard chosen != event.myAnswer else { return .refused }
-        if chosen != .none, !agreed, item.author != me, case .publicLog = item.scope {
-            return .ask(alert(chosen, to: item, hostName: people.name(of: item.author)))
+        if chosen != .none, !agreed, item.author != me {
+            switch item.scope {
+            case .publicLog:
+                return .ask(alert(chosen, to: item, hostName: people.name(of: item.author)))
+            case let .circle(id):
+                if let group = openGroups[id] {
+                    return .ask(alert(chosen, to: item, message: publicGroupAnswerMessage(groupName: group)))
+                }
+            case .direct:
+                break
+            }
         }
         return .send(RSVPBody(post: item.id, answer: chosen))
     }
@@ -74,7 +84,16 @@ public enum EventAnswering {
         "Anyone with \(hostName)'s ID can see your answer."
     }
 
+    /// "Anyone can see your answer in <group name>." (an event in a public group).
+    public static func publicGroupAnswerMessage(groupName: String) -> String {
+        "Anyone can see your answer in \(groupName)."
+    }
+
     static func alert(_ answer: RSVPBody.Answer, to item: FeedItem, hostName: String) -> AlertState<PublicAnswerAlert> {
+        alert(answer, to: item, message: publicAnswerMessage(hostName: hostName))
+    }
+
+    static func alert(_ answer: RSVPBody.Answer, to item: FeedItem, message: String) -> AlertState<PublicAnswerAlert> {
         AlertState {
             TextState("Answer in public?")
         } actions: {
@@ -85,7 +104,7 @@ public enum EventAnswering {
                 TextState("Cancel")
             }
         } message: {
-            TextState(publicAnswerMessage(hostName: hostName))
+            TextState(message)
         }
     }
 }
@@ -107,12 +126,15 @@ public struct PostDetailFeature {
         public var people: People
         /// The names of group circles, for the audience badge.
         public var circleNames: [CircleID: String]
+        /// The public groups' names by id: an event in one asks before my first answer, as a
+        /// Public event does.
+        public var openGroups: [CircleID: String]
         public var commentDraft: String
         /// The comment field has focus (true when the page was opened by a card's Comment button).
         public var focusComment: Bool
         public var error: String?
         @Presents public var confirmDelete: ConfirmationDialogState<Action.ConfirmDelete>?
-        /// The question before my first answer ever on a Public event.
+        /// The question before my first answer ever on a Public event or one in a public group.
         @Presents public var publicAnswerAlert: AlertState<PublicAnswerAlert>?
         /// I said yes to that question on this device.
         @Shared(.publicEventAnswersAgreed) public var publicAnswersAgreed: Bool
@@ -122,12 +144,13 @@ public struct PostDetailFeature {
         @Presents public var confirmEvent: AlertState<Action.ConfirmEvent>?
 
         public init(me: IdentityHash, item: FeedItem, people: People = People(),
-                    circleNames: [CircleID: String] = [:], commentDraft: String = "",
-                    focusComment: Bool = false) {
+                    circleNames: [CircleID: String] = [:], openGroups: [CircleID: String] = [:],
+                    commentDraft: String = "", focusComment: Bool = false) {
             self.me = me
             self.item = item
             self.people = people
             self.circleNames = circleNames
+            self.openGroups = openGroups
             self.commentDraft = commentDraft
             self.focusComment = focusComment
             error = nil
@@ -317,7 +340,8 @@ public struct PostDetailFeature {
             case let .answerTapped(post, answer):
                 guard post == state.item.id, state.item.event != nil else { return .none }
                 switch EventAnswering.answer(answer, to: state.item, me: state.me, people: state.people,
-                                             agreed: state.publicAnswersAgreed, now: now, calendar: calendar) {
+                                             openGroups: state.openGroups, agreed: state.publicAnswersAgreed,
+                                             now: now, calendar: calendar) {
                 case .refused:
                     return .none
                 case let .ask(alert):

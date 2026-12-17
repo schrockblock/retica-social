@@ -585,22 +585,124 @@ func judge(_ row: NotifyJudgeCase) throws {
         for end in Self.ends { try check("Potluck", Self.start, end, "Elm St garden") }
         try check("Potluck", 0, nil, nil)
         try check("Potluck", .max, nil, nil)
+        // The time bounds: the end of the year 9999 UTC, and 31 days long.
+        let latest: UInt64 = 253_402_300_799, month: UInt64 = 31 * 86_400
+        try check("Potluck", latest, nil, nil)
+        try check("Potluck", latest + 1, nil, nil)
+        try check("Potluck", latest - 1, latest, nil)
+        try check("Potluck", latest - 1, latest + 1, nil)
+        try check("Potluck", latest, .max, nil)
+        try check("Potluck", Self.start, Self.start + month, nil)
+        try check("Potluck", Self.start, Self.start + month + 1, nil)
+        try check("Potluck", 0, month, nil)
+        try check("Potluck", 0, month + 1, nil)
         // Both sides are exercised.
         #expect(valid > 5 && checked - valid > 5)
     }
 
-    /// JSON SocialKernel cannot decode as `EventDetails` makes no event in SocialNotify either.
-    @Test(arguments: [
-        #"{"title":"P","start":1}"#, #"{"title":"P","start":1,"place":null,"end":null}"#,
-        #"{"title":"P","start":-1}"#, #"{"title":"P","start":1.5}"#, #"{"title":"P","start":"1"}"#,
-        #"{"title":7,"start":1}"#, #"{"title":"P"}"#, #"{"start":1}"#, #"{"title":"P","start":1,"end":"2"}"#,
-        #"{"title":"P","start":1,"place":5}"#, #"{"title":"P","start":1,"end":2,"extra":true}"#, #""P""#,
-    ])
-    func malformedJSONAgrees(_ json: String) throws {
-        let data = Data(json.utf8)
-        let kernel = (try? JSONDecoder().decode(EventDetails.self, from: data))?.isValid ?? false
-        let notify = NotifyEvent(try JSONDecoder().decode(PacketJSONValue.self, from: data)) != nil
-        #expect(notify == kernel)
+    /// `event` values for the strict-reading checks: readable and valid, readable and invalid, and
+    /// unreadable in every way a signed record can carry (explicit `null`, an unknown key, a wrong
+    /// type, a fraction, a negative, not an object).
+    static let eventSamples: [String] = [
+        #"{"title":"Potluck","start":\#(start)}"#,
+        #"{"title":"Potluck","start":\#(start),"end":\#(start + 7_200),"place":"Elm St garden"}"#,
+        #"{"title":" Potluck","start":\#(start)}"#,
+        #"{"title":"Potluck","start":\#(start),"end":\#(start)}"#,
+        #"{"title":"Potluck","start":\#(start),"end":\#(start + 31 * 86_400 + 1)}"#,
+        #"{"title":"Potluck","start":253402300800}"#,
+        #"{"title":"Potluck","start":\#(start),"place":null}"#,
+        #"{"title":"Potluck","start":\#(start),"end":null}"#,
+        #"{"title":"Potluck","start":\#(start),"place":null,"end":null}"#,
+        #"{"title":"Potluck","start":\#(start),"extra":true}"#,
+        #"{"title":"Potluck","start":\#(start),"place":5}"#,
+        #"{"title":"Potluck","start":\#(start),"end":"\#(start + 1)"}"#,
+        #"{"title":"Potluck","start":"\#(start)"}"#,
+        #"{"title":"Potluck","start":\#(start).5}"#,
+        #"{"title":"Potluck","start":\#(start).0}"#,
+        #"{"title":"Potluck","start":-1}"#,
+        #"{"title":7,"start":\#(start)}"#,
+        #"{"title":"Potluck"}"#,
+        #"{"start":\#(start)}"#,
+        #"{}"#, #"[]"#, #""Potluck""#, #"null"#, #"true"#,
+    ]
+
+    /// `json` as a SocialKernel `JSONValue`, for a signed body built by hand.
+    static func kernelJSON(_ json: String) throws -> JSONValue {
+        try JSONDecoder().decode(JSONValue.self, from: Data(json.utf8))
+    }
+
+    /// Whether SocialNotify reads `json` as an event the way SocialKernel does: through a real
+    /// signed `post` carrying it, decoded as `PostBody` (`RecordEnvelope.decode` re-checks the
+    /// typed body against the signature). The judge is silent exactly for the posts the fold drops.
+    @Test(arguments: eventSamples)
+    func aPostsEventIsReadAsStrictlyAsTheFoldReadsIt(_ json: String) throws {
+        let ada = Signer.ephemeral(), me = Signer.ephemeral()
+        let scope = SocialKernel.Scope.publicLog(ada.identity)
+        let event = try Self.kernelJSON(json)
+        let body = JSONValue.object(["text": .string("Bring a dish"), "blobs": .array([]), "event": event])
+        let post = try #require(RecordEnvelope(try ada.sign(body, kind: .post, scope: scope, issuedAt: 1_800_000_000_000)))
+        let kernel = post.decode(PostBody.self)?.body
+        let packetEvent = try JSONDecoder().decode(PacketJSONValue.self, from: Data(json.utf8))
+        #expect(NotifyEvent.isReadable(packetEvent) == (kernel != nil))
+        #expect((NotifyEvent(packetEvent) != nil) == (kernel?.event?.isValid == true))
+
+        var people = People()
+        people.add([try #require(RecordEnvelope(try ada.sign(ProfileBody(displayName: "Ada"), kind: .profile,
+                                                             scope: scope, issuedAt: 1)))])
+        let snapshot = NotifySnapshotBuilder.build(
+            me: me.identity, friends: [ada.identity], blocked: [], requesters: [], people: people, book: CircleBook(),
+            hidden: [], myPosts: [], keys: [:], limits: SpreadLimits())
+        let decision = NotifyJudge.decide(.inline(recordJSON: post.bytes), snapshot: snapshot,
+                                          timeZone: TimeZone(identifier: "UTC")!, locale: Locale(identifier: "en_GB"))
+        switch kernel {
+        case nil:
+            #expect(decision == .silent)
+        case let body? where body.event?.isValid == true:
+            #expect(decision.title == "Ada posted an event")
+        case _?:
+            // Readable but invalid: the fold leaves the event out and keeps the post.
+            #expect(decision == .banner(title: "Ada posted", body: "Bring a dish"))
+        }
+    }
+
+    /// The same for the host's change: the judge banners exactly the edits the fold takes, and an
+    /// edit with a key `EventEditBody` does not know is dropped by both.
+    @Test(arguments: eventSamples + ["unknown key"])
+    func anEditIsReadAsStrictlyAsTheFoldReadsIt(_ sample: String) throws {
+        let ada = Signer.ephemeral(), me = Signer.ephemeral()
+        let scope = SocialKernel.Scope.publicLog(ada.identity)
+        let postID = RecordID(unchecked: Data(repeating: 0x01, count: 32))
+        let template = try CanonicalJSON.encode(
+            EventEditBody(post: postID, event: EventDetails(title: "Potluck", start: Self.start), cancelled: false))
+        guard case var .object(fields) = try JSONDecoder().decode(JSONValue.self, from: template) else {
+            Issue.record("not an object")
+            return
+        }
+        if sample == "unknown key" {
+            fields["note"] = .string("x")
+        } else {
+            fields["event"] = try Self.kernelJSON(sample)
+        }
+        let edit = try #require(RecordEnvelope(try ada.sign(JSONValue.object(fields), kind: .eventEdit, scope: scope,
+                                                            issuedAt: 1_800_000_000_000)))
+        let kernel = edit.decode(EventEditBody.self)?.body
+
+        var people = People()
+        people.add([try #require(RecordEnvelope(try ada.sign(ProfileBody(displayName: "Ada"), kind: .profile,
+                                                             scope: scope, issuedAt: 1)))])
+        let item = FeedItem(id: postID, author: ada.identity, scope: scope, text: "", sortTime: Self.start,
+                            event: FeedEvent(details: EventDetails(title: "Potluck", start: Self.start), myAnswer: .going))
+        let snapshot = NotifySnapshotBuilder.build(
+            me: me.identity, friends: [ada.identity], blocked: [], requesters: [], people: people, book: CircleBook(),
+            hidden: [], myPosts: [], keys: [:], feedItems: [item], limits: SpreadLimits(),
+            now: Date(timeIntervalSince1970: TimeInterval(Self.start - 3_600)), calendar: Self.utc)
+        let decision = NotifyJudge.decide(.inline(recordJSON: edit.bytes), snapshot: snapshot,
+                                          timeZone: TimeZone(identifier: "UTC")!, locale: Locale(identifier: "en_GB"))
+        if kernel?.event.isValid == true {
+            #expect(decision.title?.hasPrefix("Ada changed") == true)
+        } else {
+            #expect(decision == .silent)
+        }
     }
 
     // MARK: Real records, judged against the built snapshot
@@ -668,5 +770,55 @@ func judge(_ row: NotifyJudgeCase) throws {
         #expect(judgeCancel(at: Self.start - 3_600) == .banner(title: "Ada cancelled Potluck", body: "Sat 19 Dec at 17:00"))
         #expect(judgeCancel(at: Self.start + 7_199) != .silent)       // under way
         #expect(judgeCancel(at: Self.start + 7_200) == .silent)       // over
+    }
+
+    /// A host who is a stranger in a large public group (which lists no members, so names nobody)
+    /// is named in the change and cancel banners of an event I am going to. Another stranger whose
+    /// profile I hold, whose event I am not going to, still gets no name.
+    @Test func aStrangerHostInALargePublicGroupIsNamed() throws {
+        let fixture = try OpenCircleFixture(participants: 65)
+        let me = fixture.me, sid = fixture.joiners[2], tia = fixture.joiners[3]
+        let square = SocialKernel.Scope.circle(fixture.id)
+        var people = People()
+        for (signer, name) in [(sid, "Sid"), (tia, "Tia")] {
+            people.add([try #require(RecordEnvelope(try signer.sign(ProfileBody(displayName: name), kind: .profile,
+                                                                    scope: .publicLog(signer.identity), issuedAt: 1)))])
+        }
+        let details = EventDetails(title: "Potluck", start: Self.start)
+        let post = try #require(RecordEnvelope(try sid.sign(PostBody(text: "", event: details), kind: .post,
+                                                            scope: square, issuedAt: 1_800_000_000_000)))
+        let tiasPost = try #require(RecordEnvelope(try tia.sign(PostBody(text: "", event: details), kind: .post,
+                                                                scope: square, issuedAt: 1_800_000_000_000)))
+        let items = [
+            FeedItem(id: post.id, author: sid.identity, scope: square, text: "", sortTime: Self.start,
+                     event: FeedEvent(details: details, myAnswer: .going)),
+            FeedItem(id: tiasPost.id, author: tia.identity, scope: square, text: "", sortTime: Self.start,
+                     event: FeedEvent(details: details, myAnswer: .cantGo)),
+        ]
+        let snapshot = NotifySnapshotBuilder.build(
+            me: me.identity, friends: [], blocked: [], requesters: [], people: people, book: fixture.book,
+            hidden: [], myPosts: [], keys: [:], feedItems: items, limits: SpreadLimits(),
+            now: Date(timeIntervalSince1970: TimeInterval(Self.start - 3_600)), calendar: Self.utc)
+        #expect(snapshot.circles[fixture.id.hex]?.large == true)
+        #expect(snapshot.names == [sid.identity.hex: "Sid"])
+        func judge<B: Codable & Equatable & Sendable>(_ body: B) throws -> NotifyDecision {
+            let record = try #require(RecordEnvelope(try sid.sign(body, kind: .eventEdit, scope: square,
+                                                                  issuedAt: 1_800_000_000_001)))
+            return NotifyJudge.decide(.inline(recordJSON: record.bytes), snapshot: snapshot,
+                                      timeZone: TimeZone(identifier: "UTC")!, locale: Locale(identifier: "en_GB"))
+        }
+        let moved = EventDetails(title: "Potluck", start: Self.start + 3_600)
+        #expect(try judge(EventEditBody(post: post.id, event: moved, cancelled: false))
+                == .banner(title: "Sid changed Potluck", body: "Sat 19 Dec at 23:00"))
+        #expect(try judge(EventEditBody(post: post.id, event: details, cancelled: true))
+                == .banner(title: "Sid cancelled Potluck", body: "Sat 19 Dec at 22:00"))
+    }
+}
+
+extension NotifyDecision {
+    /// The banner's title; nil when silent.
+    fileprivate var title: String? {
+        guard case let .banner(title, _) = self else { return nil }
+        return title
     }
 }

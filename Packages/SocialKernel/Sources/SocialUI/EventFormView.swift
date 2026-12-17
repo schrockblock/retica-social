@@ -47,7 +47,8 @@ struct EventFormFields: View {
     }
 
     /// Why the draft cannot be sent yet, once there is something to say: a title or place over its
-    /// limit, a line break or other control character, or an end not after the start. nil while the
+    /// limit, a line break or other control character, an end not after the start or more than 31
+    /// days after it, or a date after the year 9999. nil while the
     /// title is just empty (Post or Save is simply off).
     static func hint(_ draft: EventDraft) -> String? {
         guard draft.details == nil else { return nil }
@@ -61,6 +62,13 @@ struct EventFormFields: View {
         }
         if let end = draft.end, EventDraft.seconds(end) <= EventDraft.seconds(draft.start) {
             return "The end must be after the start."
+        }
+        if let end = draft.end,
+           EventDraft.seconds(end) - EventDraft.seconds(draft.start) > EventDetails.longestDuration {
+            return "An event can last up to 31 days."
+        }
+        if max(EventDraft.seconds(draft.start), draft.end.map(EventDraft.seconds) ?? 0) > EventDetails.latestTime {
+            return "Pick a date before the year 10000."
         }
         if hasControl(title) || hasControl(place) {
             return "The title and place must be on one line."
