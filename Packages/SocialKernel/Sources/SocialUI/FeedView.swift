@@ -24,6 +24,9 @@ public struct FeedView: View {
             LazyVStack(spacing: 10) {
                 ComposerView(store: store.scope(state: \.composer, action: \.composer),
                              prompt: store.prompt, myName: store.people.name(of: store.me))
+                ComingUpRow(upcoming: { store.state.upcoming(now: $0, calendar: .current) }) {
+                    store.send(.comingUpTapped)
+                }
                 if store.items.isEmpty {
                     emptyState
                 } else {
@@ -43,7 +46,9 @@ public struct FeedView: View {
                                 }
                             },
                             onReact: { store.send(.postTapped(item.id)) },
-                            onComment: { store.send(.commentTapped(item.id)) })
+                            onComment: { store.send(.commentTapped(item.id)) },
+                            onAnswer: { store.send(.answerTapped(item.id, $0)) },
+                            people: store.people)
                     }
                 }
             }
@@ -58,6 +63,27 @@ public struct FeedView: View {
         .navigationTitle("Feed")
         .navigationDestination(item: $store.scope(state: \.detail, action: \.detail)) { detailStore in
             PostDetailView(store: detailStore)
+        }
+        .alert($store.scope(state: \.publicAnswerAlert, action: \.publicAnswerAlert))
+        .sheet(isPresented: Binding(
+            get: { store.showsUpcoming },
+            set: { if !$0 { store.send(.comingUpDismissed) } })) {
+            NavigationStack {
+                UpcomingEventsView(
+                    upcoming: { store.state.upcoming(now: $0, calendar: .current) },
+                    authorName: { store.people.name(of: $0) },
+                    onOpen: { id in
+                        // Close the list, then open the post on the feed's own stack.
+                        store.send(.comingUpDismissed)
+                        store.send(.postTapped(id))
+                    })
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") { store.send(.comingUpDismissed) }
+                            .accessibilityIdentifier("comingUp.done")
+                    }
+                }
+            }
         }
         .accessibilityIdentifier("feed")
     }

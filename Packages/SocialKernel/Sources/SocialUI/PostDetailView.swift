@@ -26,7 +26,12 @@ public struct PostDetailView: View {
                     // The open post is on screen: its screen-size photos are wanted.
                     onPhotosVisible: { isVisible in
                         if isVisible { store.send(.postsVisible([store.item.id])) }
-                    })
+                    },
+                    onAnswer: { store.send(.answerTapped(store.item.id, $0)) },
+                    people: store.people)
+                if let event = store.item.event {
+                    eventActions(event)
+                }
                 reactionBar
                 if store.item.author == store.me {
                     Button(role: .destructive) {
@@ -53,6 +58,70 @@ public struct PostDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         #endif
         .confirmationDialog($store.scope(state: \.confirmDelete, action: \.confirmDelete))
+        .alert($store.scope(state: \.publicAnswerAlert, action: \.publicAnswerAlert))
+        .modifier(EventAlertAfterDialog(store: store, inEditSheet: false))
+        .sheet(isPresented: Binding(
+            get: { store.eventEdit != nil },
+            set: { if !$0, store.eventEdit != nil { store.send(.eventEditDismissed) } })) {
+            if let editing = store.eventEdit {
+                // Not `Binding($store.eventEdit)`: that force-unwraps while the sheet is closing.
+                EventEditSheet(draft: Binding(
+                    get: { store.eventEdit ?? editing },
+                    set: { draft in if store.eventEdit != nil { $store.eventEdit.wrappedValue = draft } }),
+                               canSave: store.canSaveEventEdit, error: store.error,
+                               onSave: { store.send(.eventEditSaveTapped) },
+                               onCancel: { store.send(.eventEditDismissed) })
+                    // "Change this event?" comes up over the sheet.
+                    .modifier(EventAlertAfterDialog(store: store, inEditSheet: true))
+            }
+        }
+    }
+
+    /// Under an event's card: the "changed since you said you were going" note, "Add to Calendar",
+    /// and for the host "Edit event" and "Cancel event". Re-checked every minute, so the calendar
+    /// button goes when the event is over.
+    private func eventActions(_ event: FeedEvent) -> some View {
+        TimelineView(.everyMinute) { _ in
+            let open = !event.cancelled && !EventText.isOver(event.details, now: .now)
+            VStack(alignment: .leading, spacing: 10) {
+                if event.changedSinceMyAnswer, !event.cancelled {
+                    Label(Self.changedNote, systemImage: "exclamationmark.triangle.fill")
+                        .font(.subheadline)
+                        .foregroundStyle(.orange)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .accessibilityIdentifier("event.changedNote")
+                }
+                if open {
+                    AddToCalendarButton(details: event.details, notes: store.item.text)
+                }
+                if store.canChangeEvent {
+                    eventRowButton("Edit event", systemImage: "pencil", id: "event.edit.open") {
+                        store.send(.editEventTapped)
+                    }
+                    eventRowButton("Cancel event", systemImage: "calendar.badge.minus", id: "event.cancel",
+                                   role: .destructive) {
+                        store.send(.cancelEventTapped)
+                    }
+                }
+            }
+        }
+    }
+
+    static let changedNote =
+        "The time or place changed after you said you were going. A copy in your calendar won't update."
+
+    private func eventRowButton(_ title: String, systemImage: String, id: String, role: ButtonRole? = nil,
+                                action: @escaping () -> Void) -> some View {
+        Button(role: role, action: action) {
+            Label(title, systemImage: systemImage)
+                .font(.subheadline.weight(.semibold))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(role == .destructive ? Color.red : FeedStyle.accent)
+        .padding(.horizontal, 4)
+        .accessibilityIdentifier(id)
     }
 
     /// The five offered emoji, then any other emoji the post has, sideways-scrolling; then "+",
@@ -210,5 +279,34 @@ public struct PostDetailView: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
         .background(.bar)
+    }
+}
+
+/// The event's confirmations ("Change this event?", "Cancel this event?"), shown from the page, or
+/// from the "Edit event" sheet while it is open, never both.
+///
+/// "Cancel Event" in the delete dialog closes the dialog and asks "Cancel this event?" in the same
+/// step. iOS cannot present an alert while the dialog is still going away, so the alert is held
+/// back until the dialog has had time to leave.
+private struct EventAlertAfterDialog: ViewModifier {
+    @Bindable var store: StoreOf<PostDetailFeature>
+    let inEditSheet: Bool
+    @State private var holding = false
+
+    func body(content: Content) -> some View {
+        let scoped = $store.scope(state: \.confirmEvent, action: \.confirmEvent)
+        let here = inEditSheet == (store.eventEdit != nil)
+        content
+            .alert(Binding(
+                get: { here && !holding ? scoped.wrappedValue : nil },
+                set: { scoped.wrappedValue = $0 }))
+            .onChange(of: store.confirmDelete == nil) { _, closed in
+                guard closed, !inEditSheet else { return }
+                holding = true
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(450))
+                    holding = false
+                }
+            }
     }
 }

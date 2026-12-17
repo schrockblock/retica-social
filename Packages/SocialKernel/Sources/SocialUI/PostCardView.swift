@@ -14,6 +14,9 @@ enum FeedStyle {
 /// "Comment" buttons when the caller wants them. Plain values in, callbacks out, so the feed,
 /// a profile timeline and a group page can all show it.
 ///
+/// Event: a block above the text (`EventBlockView`): when, title, place, the count, and "I'm going" /
+/// "Can't go" when `onAnswer` is set. Its count line opens the names when `people` is given.
+///
 /// Photos: a grid under the text (`PhotoGridView`); the text line is left out of a post that is
 /// photos alone. Which tiers are held comes from the environment (`PhotoEnvironment`).
 public struct PostCardView: View {
@@ -31,11 +34,16 @@ public struct PostCardView: View {
     let onReact: (() -> Void)?
     /// The card's "Comment" button.
     let onComment: (() -> Void)?
+    /// An event's "I'm going" / "Can't go". nil: the event shows no buttons.
+    let onAnswer: ((RSVPBody.Answer) -> Void)?
+    /// Names for the event's "who is going" list. nil: the count line opens nothing.
+    let people: People?
 
     public init(item: FeedItem, authorName: String, audienceLabel: String,
                 onAuthorTap: @escaping () -> Void, onOpen: (() -> Void)? = nil,
                 onPhotoTap: ((Int) -> Void)? = nil, onPhotosVisible: ((Bool) -> Void)? = nil,
-                onReact: (() -> Void)? = nil, onComment: (() -> Void)? = nil) {
+                onReact: (() -> Void)? = nil, onComment: (() -> Void)? = nil,
+                onAnswer: ((RSVPBody.Answer) -> Void)? = nil, people: People? = nil) {
         self.item = item
         self.authorName = authorName
         self.audienceLabel = audienceLabel
@@ -45,11 +53,16 @@ public struct PostCardView: View {
         self.onPhotosVisible = onPhotosVisible
         self.onReact = onReact
         self.onComment = onComment
+        self.onAnswer = onAnswer
+        self.people = people
     }
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             header
+            if let event = item.event {
+                EventBlockView(event: event, people: people, onAnswer: onAnswer)
+            }
             if !item.text.isEmpty {
                 Text(item.text)
                     .font(.body)

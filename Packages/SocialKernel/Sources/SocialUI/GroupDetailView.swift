@@ -62,7 +62,9 @@ public struct GroupDetailView: View {
                                 }
                             },
                             onReact: { store.send(.postTapped(item.id)) },
-                            onComment: { store.send(.commentTapped(item.id)) })
+                            onComment: { store.send(.commentTapped(item.id)) },
+                            onAnswer: { store.send(.answerTapped(item.id, $0)) },
+                            people: store.people)
                     }
                 }
             }

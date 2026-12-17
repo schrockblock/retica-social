@@ -36,7 +36,7 @@ private struct DraftThumbnail: View {
 }
 
 /// The box at the top of the feed: "What's on your mind, <name>?", the chosen photos, the audience
-/// menu, "Add photos", Post, and the live note saying whether the post will arrive at once.
+/// menu, "Add photos", "Event" (its form opens in the box), Post, and the live note saying whether the post will arrive at once.
 public struct ComposerView: View {
     @Bindable var store: StoreOf<ComposerFeature>
     let prompt: String
@@ -64,6 +64,16 @@ public struct ComposerView: View {
                     .accessibilityIdentifier("composer.text")
                     .padding(.top, 8)
             }
+            if let event = store.event {
+                // Not `Binding($store.event)`: that force-unwraps, and the fields still read it for a
+                // moment after posting clears the draft, which crashed the app.
+                ComposerEventForm(draft: Binding(
+                    get: { store.event ?? event },
+                    set: { draft in if store.event != nil { $store.event.wrappedValue = draft } }),
+                                  disabled: store.isPosting) {
+                    store.send(.removeEventTapped)
+                }
+            }
             if !store.photoOrder.isEmpty {
                 photoStrip
             }
@@ -74,33 +84,26 @@ public struct ComposerView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .accessibilityIdentifier("composer.photoError")
             }
-            HStack(spacing: 12) {
-                if store.fixedAudience == nil {
-                    audienceMenu
-                } else {
-                    AudienceBadgeView(label: store.audienceLabel)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+            // One row when it fits; on a phone, with "Event" too, the audience and Post go on a
+            // second row rather than squeezing every label onto two lines.
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) {
+                    audienceControl
+                    attachButtons
+                    Spacer(minLength: 0)
+                    postButton
                 }
-                addPhotosButton
-                Spacer()
-                Button {
-                    store.send(.postTapped)
-                } label: {
-                    HStack(spacing: 6) {
-                        if store.isPosting {
-                            ProgressView().controlSize(.small)
-                        }
-                        Text("Post")
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 12) {
+                        attachButtons
+                        Spacer(minLength: 0)
                     }
-                    .font(.subheadline.weight(.semibold))
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 6)
+                    HStack(spacing: 12) {
+                        audienceControl
+                        Spacer(minLength: 0)
+                        postButton
+                    }
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(FeedStyle.accent)
-                .disabled(!store.canPost)
-                .accessibilityIdentifier("composer.post")
             }
             Group {
                 if let error = store.error {
@@ -118,6 +121,50 @@ public struct ComposerView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(.background, in: .rect(cornerRadius: FeedStyle.cardCorner))
         .overlay(RoundedRectangle(cornerRadius: FeedStyle.cardCorner).stroke(Color.gray.opacity(0.25)))
+    }
+
+    @ViewBuilder
+    private var audienceControl: some View {
+        if store.fixedAudience == nil {
+            audienceMenu
+                .fixedSize()
+        } else {
+            AudienceBadgeView(label: store.audienceLabel)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize()
+        }
+    }
+
+    @ViewBuilder
+    private var attachButtons: some View {
+        addPhotosButton
+            .fixedSize()
+        if store.event == nil {
+            eventButton
+                .fixedSize()
+        }
+    }
+
+    private var postButton: some View {
+        Button {
+            store.send(.postTapped)
+        } label: {
+            HStack(spacing: 6) {
+                if store.isPosting {
+                    ProgressView().controlSize(.small)
+                }
+                Text("Post")
+            }
+            .font(.subheadline.weight(.semibold))
+            .padding(.horizontal, 16)
+            .padding(.vertical, 6)
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(FeedStyle.accent)
+        .disabled(!store.canPost)
+        .accessibilityIdentifier("composer.post")
+        .fixedSize()
     }
 
     /// How many more photos this post can take.
@@ -155,6 +202,23 @@ public struct ComposerView: View {
                 store.send(.photosPicked(files))
             }
         }
+    }
+
+    /// "Event": makes this post an event; its form opens in the box, starting at the next whole hour.
+    private var eventButton: some View {
+        Button {
+            store.send(.eventTapped)
+        } label: {
+            Label("Event", systemImage: "calendar")
+                .font(.caption.weight(.semibold))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Color.gray.opacity(0.15), in: .rect(cornerRadius: 4))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(store.isPosting)
+        .accessibilityIdentifier("composer.event.add")
     }
 
     /// The chosen photos in pick order, each with a remove button, then a spinner for each pick
