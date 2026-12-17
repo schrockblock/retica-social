@@ -48,6 +48,15 @@ import SocialPush
 /// (`SyncFeature` reports `photoPostSeeded`, `MediaFeature` fetches). A phone whose app is not
 /// running is modelled only as a phone off the air (`sleep()`); a phone that is on the air always
 /// runs its app, so "the seed's app was not running" has no separate model here.
+///
+/// Events (`EventScenarios`, `docs/testing/event-scenarios.md`): every phone has its OWN calendar
+/// (`\.calendar`, UTC unless the scenario gives a time zone) and its OWN app storage
+/// (`\.defaultAppStorage`, where the Public-answer "yes" is remembered), both kept across
+/// `relaunch`. A notification is what the shipped `NotifyJudge` says for the packet the mesh would
+/// send (inline or nudge, by `InMemoryFabric.travelsInline`), against a snapshot the phone wrote.
+/// Not modelled: the notification extension process itself, the views (the event block, the form,
+/// "Coming up"'s `TimelineView`), the calendar sheet, and a phone's clock or time zone changing
+/// while it runs.
 @MainActor
 final class AppWorld {
     let fabric = InMemoryFabric()
@@ -66,9 +75,10 @@ final class AppWorld {
     }
 
     /// A phone that has been through onboarding with `name`. `media`: photo limits for this phone
-    /// alone (a phone with a smaller cache, say).
-    func phone(_ name: String, media: MediaLimits? = nil) async -> AppPhone {
-        let phone = AppPhone(name: name, world: self, media: media ?? self.media)
+    /// alone (a phone with a smaller cache, say). `timeZone`: the zone this phone's calendar is
+    /// in (UTC unless a scenario puts the phone somewhere else).
+    func phone(_ name: String, media: MediaLimits? = nil, timeZone: TimeZone = TimeZone(identifier: "UTC")!) async -> AppPhone {
+        let phone = AppPhone(name: name, world: self, media: media ?? self.media, timeZone: timeZone)
         phones.append(phone)
         await phone.onboard()
         await settle()
@@ -237,11 +247,20 @@ final class AppPhone {
     private(set) var mesh: MeshClient
     /// This launch's radio: on the air or off, and the hold after a photo post.
     private(set) var radio: PhoneRadio
+    /// This device's calendar (`\.calendar`): its own time zone, kept across `relaunch`. Events
+    /// read it for "over" (`EventDetails.over(in:)`) and the next whole hour.
+    let calendar: Calendar
+    /// This device's app storage (`\.defaultAppStorage`, its own in-memory suite, kept across
+    /// `relaunch`): the Public-answer "yes" is remembered here, per device.
+    let appStorage = UserDefaults.inMemory
 
-    init(name: String, world: AppWorld, media: MediaLimits) {
+    init(name: String, world: AppWorld, media: MediaLimits, timeZone: TimeZone) {
         self.name = name
         self.world = world
         mediaLimits = media
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        self.calendar = calendar
         var recordStore = try! RecordStore.inMemory()
         let (append, all) = (recordStore.append, recordStore.all)
         recordStore.append = { [disk] record, receivedAt in
@@ -264,14 +283,16 @@ final class AppPhone {
         (store, mesh) = Self.makeStore(signer: signer, recordStore: recordStore, acceptances: acceptances,
                                        hiddenWords: hiddenWords,
                                        snapshots: snapshots, blockStore: blockStore, blobStore: blobs,
-                                       photoReader: photoReader, media: media, radio: radio, world: world)
+                                       photoReader: photoReader, media: media, radio: radio,
+                                       calendar: calendar, appStorage: appStorage, world: world)
     }
 
     private static func makeStore(signer: Signer, recordStore: RecordStore, acceptances: GroupAcceptances,
                                   hiddenWords: HiddenWordsStore,
                                   snapshots: LockIsolated<[NotifySnapshot]>, blockStore: BlockStore,
                                   blobStore: BlobStore, photoReader: PhotoReader, media: MediaLimits,
-                                  radio: PhoneRadio, world: AppWorld) -> (StoreOf<AppFeature>, MeshClient) {
+                                  radio: PhoneRadio, calendar: Calendar, appStorage: UserDefaults,
+                                  world: AppWorld) -> (StoreOf<AppFeature>, MeshClient) {
         let mesh = world.fabric.register(signer.identity)
         let outboxStore = world.outbox(of: signer.identity)
         let pagingStore = world.pagingStore(of: signer.identity)
@@ -309,6 +330,8 @@ final class AppPhone {
             $0.blobStore = blobStore
             $0.photoReader = photoReader
             $0.photoEncoder = Picture.encoder
+            $0.calendar = calendar
+            $0.defaultAppStorage = appStorage
         }
         return (store, mesh)
     }
@@ -325,7 +348,8 @@ final class AppPhone {
         (store, mesh) = Self.makeStore(signer: signer, recordStore: recordStore, acceptances: acceptances,
                                        hiddenWords: hiddenWords,
                                        snapshots: snapshots, blockStore: blockStore, blobStore: blobStore,
-                                       photoReader: photoReader, media: mediaLimits, radio: radio, world: world)
+                                       photoReader: photoReader, media: mediaLimits, radio: radio,
+                                       calendar: calendar, appStorage: appStorage, world: world)
         store.send(.task)
         _ = await poll { await MainActor.run { self.store.withState { $0.isLaunched } } }
     }
@@ -1009,4 +1033,161 @@ extension AppPhone {
 
     /// Blob requests I made that reached an online phone, whatever the answer.
     var blobAsks: [InMemoryFabric.BlobAsk] { world.fabric.blobRequests.filter { $0.requester == me } }
+}
+
+// MARK: - Failure messages
+
+/// A failed `#expect` that mentions a phone or the world shows its name, not a dump of every
+/// store, phone and outbox it reaches (megabytes per failure, and slow enough to stall a run).
+extension AppPhone: CustomStringConvertible, CustomReflectable {
+    nonisolated var description: String { "\(name)'s phone" }
+    nonisolated var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
+extension AppWorld: CustomStringConvertible, CustomReflectable {
+    nonisolated var description: String { "AppWorld" }
+    nonisolated var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
+// MARK: - Events (`EventScenarios`, `docs/testing/event-scenarios.md`)
+
+extension AppPhone {
+    /// The composer: pick the audience, "Event", fill in the form, type the description (if any),
+    /// Post. Returns the new post's id.
+    @discardableResult
+    func postEvent(_ title: String, start: UInt64, end: UInt64? = nil, place: String = "", text: String = "",
+                   to audience: Audience = .friends) -> RecordID {
+        let scope = scope(of: audience)
+        store.send(.feed(.composer(.audienceSelected(scope))))
+        store.send(.feed(.composer(.eventTapped)))
+        let draft = EventDraft(title: title, start: Date(timeIntervalSince1970: TimeInterval(start)),
+                               end: end.map { Date(timeIntervalSince1970: TimeInterval($0)) }, place: place)
+        store.send(.feed(.composer(.binding(.set(\.event, draft)))))
+        store.send(.feed(.composer(.binding(.set(\.text, text)))))
+        store.send(.feed(.composer(.postTapped)))
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let mine = store.withState { state in
+            state.feed.records.values.map(\.envelope)
+                .filter { $0.author == me && $0.kind == .post && $0.decode(PostBody.self)?.body.event?.title == trimmed }
+                .max { ($0.issuedAt, $0.id) < ($1.issuedAt, $1.id) }
+        }
+        guard let mine else {
+            Issue.record("\(name) has no event \"\(trimmed.prefix(30))\": \(composerError ?? "no error shown")")
+            return RecordID(unchecked: Data(count: RecordID.length))
+        }
+        if mine.scope != scope { Issue.record("\(name)'s event went to \(mine.scope.wire), not \(scope.wire)") }
+        return mine.id
+    }
+
+    /// The scope an audience posts in.
+    func eventScope(_ audience: Audience) -> SocialKernel.Scope { scope(of: audience) }
+
+    /// A card's "I'm going" (`going`) or "Can't go" (`cantGo`) in the feed; tapping my current
+    /// answer takes it back. If the Public question comes up, `agree` taps its yes (else it is
+    /// dismissed). Returns whether the question came up.
+    @discardableResult
+    func answer(_ post: RecordID, _ answer: RSVPBody.Answer, agree: Bool = true) -> Bool {
+        store.send(.feed(.answerTapped(post, answer)))
+        guard store.withState({ $0.feed.publicAnswerAlert != nil }) else { return false }
+        if agree {
+            store.send(.feed(.publicAnswerAlert(.presented(.answer(post, answer)))))
+        } else {
+            store.send(.feed(.publicAnswerAlert(.dismiss)))
+        }
+        return true
+    }
+
+    /// The same buttons on a card of the group page.
+    func answerOnGroupPage(_ group: CircleID, _ post: RecordID, _ answer: RSVPBody.Answer) {
+        openGroup(group)
+        store.send(.groups(.detail(.presented(.answerTapped(post, answer)))))
+    }
+
+    /// The same buttons on the post's own page (opened from the feed).
+    func answerOnPostPage(_ post: RecordID, _ answer: RSVPBody.Answer) {
+        openPost(post)
+        store.send(.feed(.detail(.presented(.answerTapped(post, answer)))))
+    }
+
+    /// The open post (from the feed) > "Edit event": the form filled in with `details`, Save,
+    /// then Save on "Change this event?".
+    func editEvent(_ post: RecordID, to details: EventDetails) {
+        openPost(post)
+        store.send(.feed(.detail(.presented(.editEventTapped))))
+        guard store.withState({ $0.feed.detail?.eventEdit != nil }) else {
+            Issue.record("\(name) has no Edit event on that post")
+            return
+        }
+        store.send(.feed(.detail(.presented(.binding(.set(\.eventEdit, EventDraft(details)))))))
+        store.send(.feed(.detail(.presented(.eventEditSaveTapped))))
+        guard store.withState({ $0.feed.detail?.confirmEvent != nil }) else {
+            Issue.record("\(name) was not asked to confirm the change")
+            return
+        }
+        store.send(.feed(.detail(.presented(.confirmEvent(.presented(.save(details)))))))
+    }
+
+    /// The open post (from the feed) > "Cancel event" > "Cancel Event".
+    func cancelEvent(_ post: RecordID) {
+        openPost(post)
+        store.send(.feed(.detail(.presented(.cancelEventTapped))))
+        guard store.withState({ $0.feed.detail?.confirmEvent != nil }) else {
+            Issue.record("\(name) has no Cancel event on that post")
+            return
+        }
+        store.send(.feed(.detail(.presented(.confirmEvent(.presented(.cancel))))))
+    }
+
+    /// Whether the open post's page offers "Edit event" and "Cancel event".
+    func offersEventChanges(_ post: RecordID) -> Bool {
+        openPost(post)
+        return store.withState { $0.feed.detail?.canChangeEvent ?? false }
+    }
+
+    /// The event block on a feed card, as this phone folds it; nil when the card is not shown or
+    /// is not an event.
+    func event(_ post: RecordID) -> FeedEvent? { feedItem(post)?.event }
+
+    /// "Coming up": the ids of the events listed, soonest first, as the feed's row would list them
+    /// at `now` (this phone's wall clock unless given).
+    func upcoming(at now: Date? = nil) -> [RecordID] {
+        store.withState { $0.feed.upcoming(now: now ?? world.wallClock.value, calendar: calendar).map(\.id) }
+    }
+
+    /// My stored records of `kind` in `scope`, oldest first.
+    func myRecords(_ kind: RecordKind, in scope: SocialKernel.Scope) async -> [RecordEnvelope] {
+        let records = (try? await recordStore.records(scope)) ?? []
+        return records.filter { $0.kind == kind && $0.author == me }.sorted { ($0.issuedAt, $0.id) < ($1.issuedAt, $1.id) }
+    }
+
+    /// Hands `record` to this phone's sync layer as if it had just arrived from `sender`.
+    func receive(_ record: RecordEnvelope, from sender: AppPhone) {
+        store.send(.sync(.mesh(.recordReceived(record.bytes, from: sender.me))))
+    }
+
+    /// What this phone's notification extension would show for `record` arriving from `sender`:
+    /// the packet the mesh would send (inline when it fits one packet, else a nudge), judged by the
+    /// shipped `NotifyJudge` against the snapshot this phone last wrote, in this phone's time zone
+    /// and en_GB.
+    func notification(for record: RecordEnvelope, from sender: AppPhone? = nil) -> NotifyDecision {
+        notification(for: record, from: sender, against: snapshot)
+    }
+
+    /// The same, judged against a snapshot this phone wrote earlier (one taken before the record
+    /// reached the app: what a push arriving first would be judged against).
+    func notification(for record: RecordEnvelope, from sender: AppPhone? = nil,
+                      against snapshot: NotifySnapshot?) -> NotifyDecision {
+        let from = sender?.me ?? record.author
+        let packet: SyncPacket = world.fabric.travelsInline(record)
+            ? .inline(recordJSON: record.bytes)
+            : .nudge(scopeWire: record.scope.wire, recordID: record.id.bytes, sender: from.bytes,
+                     kind: record.kind.rawValue)
+        return NotifyJudge.decide(packet, snapshot: snapshot, timeZone: calendar.timeZone,
+                                  locale: Locale(identifier: "en_GB"))
+    }
+
+    /// An event's start as this phone's banners show it.
+    func when(_ start: UInt64) -> String {
+        NotifyJudge.when(start, timeZone: calendar.timeZone, locale: Locale(identifier: "en_GB"))
+    }
 }

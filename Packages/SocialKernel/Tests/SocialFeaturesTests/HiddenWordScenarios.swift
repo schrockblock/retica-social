@@ -89,6 +89,54 @@ import SocialNotify
         #expect(s.ada.store.withState { $0.groups.detail?.items.map(\.text) == ["A spoiler"] })
     }
 
+    // MARK: - Events
+
+    enum EventField: String, CaseIterable, Sendable, CustomTestStringConvertible {
+        case title, place
+        var testDescription: String { rawValue }
+    }
+
+    /// An event with a hidden word in its title or place is nowhere (feed, "Coming up") and has no
+    /// banner; a change that brings the word into an event I am going to hides it and is silent
+    /// too; removing the word brings both back, and then the change would banner.
+    @Test(arguments: Place.allCases, EventField.allCases)
+    func anEventWithAHiddenWordInItsTitleOrPlaceIsNowhereAndSilent(_ place: Place, _ field: EventField) async throws {
+        let s = await setUp()
+        s.ada.hide("spoiler")
+        await s.world.settle()
+        let start = EventScenarios.start
+        let bad = field == .title
+            ? s.bob.postEvent("Spoiler night", start: start, place: "Elm St", to: s.audience(place))
+            : s.bob.postEvent("Film night", start: start, place: "The Spoiler café", to: s.audience(place))
+        await s.world.tick()
+        let good = s.bob.postEvent("Quiz night", start: start + 3600, place: "Elm St", to: s.audience(place))
+        await s.world.settle()
+        #expect(!s.ada.sees(bad))
+        #expect(s.ada.sees(good))
+        #expect(s.ada.upcoming() == [good])
+        #expect(s.ada.notification(for: try #require(try await s.bob.recordStore.record(bad))) == .silent)
+        #expect(s.ada.notification(for: try #require(try await s.bob.recordStore.record(good))) != .silent)
+
+        s.ada.answer(good, .going)
+        await s.world.settle()
+        let changed = field == .title
+            ? EventDetails(title: "Quiz night: spoiler edition", start: start + 3600, place: "Elm St")
+            : EventDetails(title: "Quiz night", start: start + 3600, place: "Spoiler café")
+        s.bob.editEvent(good, to: changed)
+        await s.world.settle()
+        #expect(!s.ada.sees(good))
+        #expect(s.ada.upcoming().isEmpty)
+        let change = try #require(await s.bob.newestRecord(.eventEdit, in: s.bob.eventScope(s.audience(place))))
+        #expect(s.ada.notification(for: change) == .silent)
+        #expect(await s.ada.stores(change.id), "hidden, not refused")
+
+        s.ada.unhide("spoiler")
+        await s.world.settle()
+        #expect(s.ada.sees(bad))
+        #expect(s.ada.event(good)?.details == changed)
+        #expect(s.ada.notification(for: change) != .silent)
+    }
+
     // MARK: - Comments, and what is mine
 
     @Test(arguments: Place.allCases)

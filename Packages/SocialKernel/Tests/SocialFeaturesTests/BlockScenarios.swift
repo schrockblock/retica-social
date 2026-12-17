@@ -265,6 +265,74 @@ import SocialNotify
         #expect(s.cal.sees(mine))
     }
 
+    // MARK: - Events
+
+    /// A blocked person is neither counted nor named on an event I can see (Cal's, in the group):
+    /// their "going" leaves my count at once, their later "Can't go" never shows, and Cal still
+    /// sees both. Unblocking brings them back.
+    @Test(arguments: [Relation.coMember, .groupMember])
+    func aBlockedPersonIsNeitherCountedNorNamedOnAnEvent(_ relation: Relation) async throws {
+        let s = await setUp(relation)
+        let group = try #require(s.group)
+        let post = s.cal.postEvent("Potluck", start: EventScenarios.start, place: "Elm St", to: .group(group))
+        await s.world.settle()
+        s.bob.answer(post, .going)
+        await s.world.tick()
+        s.cal.answer(post, .going)
+        await s.world.settle()
+        #expect(s.ada.event(post)?.going == [s.bob.me, s.cal.me])
+        s.ada.block(s.bob)
+        #expect(s.ada.event(post)?.going == [s.cal.me])        // at once
+        await s.world.settle()
+        s.bob.answer(post, .cantGo)
+        await s.world.settle()
+        #expect(s.ada.event(post)?.going == [s.cal.me])
+        #expect(s.ada.event(post)?.cantGo == [])
+        s.ada.openGroup(group)
+        #expect(s.ada.store.withState { $0.groups.detail?.items[id: post]?.event?.cantGo } == [])
+        #expect(s.cal.event(post)?.cantGo == [s.bob.me])        // the block is Ada's alone
+        s.ada.unblock(s.bob)
+        await s.world.settle()
+        withKnownIssue("""
+            An answer a blocked person gives while blocked is dropped on arrival (MeshClient.blocking, \
+            BlockingMesh.swift, incoming inline records by a blocked author), so on unblock the fold \
+            has only their answer from before the block: Ada sees Bob as going though he said \
+            Can't go, until something refetches the post's scope. Owner to decide: refetch the \
+            scopes a person shares with me on unblock, or accept it as for posts.
+            """) {
+            #expect(s.ada.event(post)?.going == [s.cal.me])
+            #expect(s.ada.event(post)?.cantGo == [s.bob.me])
+        }
+        // A pull to refresh fetches it from Cal.
+        s.ada.store.send(.feed(.refreshPulled))
+        await s.world.settle()
+        #expect(s.ada.event(post)?.going == [s.cal.me])
+        #expect(s.ada.event(post)?.cantGo == [s.bob.me])
+    }
+
+    /// A blocked host's event leaves my feed and "Coming up", and their change to it is silent on
+    /// my phone though I was going; Cal, also going, is told.
+    @Test func aBlockedHostsEventLeavesAndTheirChangeIsSilent() async throws {
+        let s = await setUp(.groupOwner)
+        let group = try #require(s.group)
+        let post = s.bob.postEvent("Potluck", start: EventScenarios.start, place: "Elm St", to: .group(group))
+        await s.world.settle()
+        s.ada.answer(post, .going)
+        s.cal.answer(post, .going)
+        await s.world.settle()
+        #expect(s.ada.snapshot?.going?[post.hex] != nil)
+        s.ada.block(s.bob)
+        await s.world.settle()
+        #expect(!s.ada.sees(post))
+        #expect(!s.ada.upcoming().contains(post))
+        s.bob.editEvent(post, to: EventScenarios.moved)
+        await s.world.settle()
+        let change = try #require(await s.bob.newestRecord(.eventEdit, in: .circle(group)))
+        #expect(s.ada.notification(for: change) == .silent)
+        #expect(s.cal.notification(for: change) != .silent)
+        #expect(s.cal.event(post)?.details == EventScenarios.moved)
+    }
+
     // MARK: - Friend row
 
     @Test func aBlockedFriendIsUnfriendedAndNeitherGetsTheOthersNewPosts() async {
