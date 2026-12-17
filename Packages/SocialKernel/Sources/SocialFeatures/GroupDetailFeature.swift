@@ -18,7 +18,7 @@ public struct GroupDetailFeature {
         public var me: IdentityHash
         public var circle: Circle
         public var items: IdentifiedArrayOf<FeedItem>
-        /// The raw material of the fold: this group's post, comment, reaction and retract records.
+        /// The raw material of the fold: this group's `FeedFeature.State.foldedKinds` records.
         public var records: [RecordID: ReceivedRecord]
         public var people: People
         /// My friends, for the member list's Add.
@@ -148,17 +148,24 @@ public struct GroupDetailFeature {
         case commentTapped(RecordID)
         case authorTapped(IdentityHash)
         case membersTapped
+        /// "I'm going" (`going`) or "Can't go" (`cantGo`) on a card's event. Tapping my current
+        /// answer takes it back. Ignored for a cancelled or ended event (`EventAnswering`). A
+        /// group's events are in its circle, never Public, so nothing is asked first.
+        case answerTapped(RecordID, RSVPBody.Answer)
         case delegate(Delegate)
 
         @CasePathable
         public enum Delegate: Equatable {
-            /// A record I signed here (post, comment, reaction or retract), to store and send.
+            /// A record I signed here (post, comment, reaction, retract, rsvp or eventEdit), to
+            /// store and send.
             case publish(RecordEnvelope)
             case openProfile(IdentityHash)
         }
     }
 
     @Dependency(\.date.now) var now
+    @Dependency(\.signer) var signer
+    @Dependency(\.calendar) var calendar
 
     public static let publicGroupText = "Public group"
 
@@ -239,6 +246,18 @@ public struct GroupDetailFeature {
                     me: state.me, circle: state.circle, people: state.people, friends: state.friends,
                     participants: state.participants, banned: state.banned, blocked: state.blocked)
                 return .none
+
+            case let .answerTapped(post, answer):
+                guard let item = state.items[id: post], item.event != nil,
+                      case let .send(body) = EventAnswering.answer(
+                        answer, to: item, me: state.me, people: state.people,
+                        // The group's circle: the Public question never applies.
+                        agreed: true, now: now, calendar: calendar),
+                      let envelope = EventAnswering.sign(body, in: item.scope, signer: signer, at: nowMillis)
+                else { return .none }
+                state.merge([ReceivedRecord(envelope, receivedAt: nowMillis)])
+                state.refold()
+                return .send(.delegate(.publish(envelope)))
 
             case .delegate:
                 return .none

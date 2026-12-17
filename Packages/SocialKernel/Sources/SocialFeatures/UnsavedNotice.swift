@@ -6,8 +6,8 @@ import SocialKernel
 public struct UnsavedNotice: Equatable, Sendable {
     public var title: String
     public var message: String
-    /// "Discard" when letting go takes something off the screens (a post, comment, reaction or
-    /// deletion). "Not Now" for any other change, which stays in effect until the app quits.
+    /// "Discard" when letting go takes something off the screens (a post, comment, reaction,
+    /// answer, event change or deletion). "Not Now" for any other change, which stays in effect until the app quits.
     public var letGo: String
 
     public static let retry = "Try Again"
@@ -34,6 +34,8 @@ public struct UnsavedNotice: Equatable, Sendable {
         case .post: "Your post wasn't saved"
         case .comment: "Your comment wasn't saved"
         case .reaction: "Your reaction wasn't saved"
+        case .rsvp: "Your answer wasn't saved"
+        case .eventEdit: "Your event change wasn't saved"
         default: "It wasn't deleted"
         }
     }

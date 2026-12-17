@@ -9,6 +9,9 @@ public enum Interest {
     /// - `comment`: the post's author, then the authors of earlier comments on that post, oldest
     ///   first;
     /// - `reaction`, `retract`: the target's author;
+    /// - `rsvp`: the event's host (the post's author);
+    /// - `eventEdit`: everyone going to the event: per person their latest `rsvp` on the post in
+    ///   its scope (by `issuedAt`, then id) is `going`; ordered by when they answered, then id;
     /// - anything else: nobody.
     /// Never the record's own author; no duplicates.
     public static func of(_ record: RecordEnvelope, friends: Set<IdentityHash>,
@@ -30,6 +33,25 @@ public enum Interest {
         case .retract:
             guard let target = record.decode(RetractBody.self)?.body.target else { return [] }
             if let found = try? await store.record(target) { people.append(found.author) }
+        case .rsvp:
+            guard let post = record.decode(RSVPBody.self)?.body.post else { return [] }
+            if let found = try? await store.record(post) { people.append(found.author) }
+        case .eventEdit:
+            guard let post = record.decode(EventEditBody.self)?.body.post else { return [] }
+            var latest: [IdentityHash: (issuedAt: UInt64, id: RecordID, answer: RSVPBody.Answer)] = [:]
+            for answer in (try? await store.records(record.scope)) ?? [] where answer.kind == .rsvp {
+                guard let body = answer.decode(RSVPBody.self)?.body, body.post == post else { continue }
+                if let current = latest[answer.author], (current.issuedAt, current.id) >= (answer.issuedAt, answer.id) {
+                    continue
+                }
+                latest[answer.author] = (answer.issuedAt, answer.id, body.answer)
+            }
+            people = latest
+                .filter { $0.value.answer == .going }
+                .sorted { a, b in
+                    a.value.issuedAt != b.value.issuedAt ? a.value.issuedAt < b.value.issuedAt : a.key < b.key
+                }
+                .map(\.key)
         default:
             return []
         }

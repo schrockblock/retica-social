@@ -17,6 +17,51 @@ public struct AudienceChoice: Equatable, Sendable, Identifiable {
     }
 }
 
+/// An event as it is being typed: in the composer's "Event" form, and in the host's "Edit event".
+/// Only `details` (the trimmed, checked `EventDetails`) is ever sent, never these raw fields.
+public struct EventDraft: Equatable, Sendable {
+    public var title: String
+    public var start: Date
+    /// nil: no end time (the event is over at the end of the day it starts).
+    public var end: Date?
+    /// Empty: no place.
+    public var place: String
+
+    public init(title: String = "", start: Date, end: Date? = nil, place: String = "") {
+        self.title = title
+        self.start = start
+        self.end = end
+        self.place = place
+    }
+
+    /// The draft of details already sent (the host's "Edit event").
+    public init(_ details: EventDetails) {
+        title = details.title
+        start = Date(timeIntervalSince1970: TimeInterval(details.start))
+        end = details.end.map { Date(timeIntervalSince1970: TimeInterval($0)) }
+        place = details.place ?? ""
+    }
+
+    /// What would be sent: `EventDetails.valid` of these fields (times in whole Unix seconds,
+    /// rounded down), or nil while they break a limit.
+    public var details: EventDetails? {
+        EventDetails.valid(title: title, start: Self.seconds(start), end: end.map(Self.seconds), place: place)
+    }
+
+    public var isValid: Bool { details != nil }
+
+    static func seconds(_ date: Date) -> UInt64 {
+        UInt64(max(0, date.timeIntervalSince1970.rounded(.down)))
+    }
+
+    /// The first whole hour strictly after `now` in `calendar` (at 4:00 sharp, 5:00).
+    public static func nextWholeHour(after now: Date, in calendar: Calendar) -> Date {
+        calendar.nextDate(after: now, matching: DateComponents(minute: 0, second: 0, nanosecond: 0),
+                          matchingPolicy: .nextTime)
+            ?? now.addingTimeInterval(3_600)
+    }
+}
+
 /// The "What's on your mind?" box: text, audience, and the live one-packet note.
 ///
 /// Posting trims the text, checks it is 1 to 5,000 characters, signs a `post` record in the chosen
@@ -31,6 +76,11 @@ public struct AudienceChoice: Equatable, Sendable, Identifiable {
 /// with photos may have no text. Posting one first stores every tier in the `BlobStore` as mine,
 /// under the post's id, and only then hands the post up: by the time anyone can pull the post,
 /// this phone can serve its photos.
+///
+/// Event: "Event" (`eventTapped`) adds a draft whose start is the next whole hour; the post then
+/// carries `EventDraft.details` and its text (the description) may be empty. A draft that breaks a
+/// limit keeps Post disabled. The draft is kept through `postFailed` and cleared by posting, as
+/// photos are. An event that has already started may be posted.
 @Reducer
 public struct ComposerFeature {
     /// One picked photo, encoded and waiting to be posted.
@@ -65,6 +115,8 @@ public struct ComposerFeature {
         public var photoOrder: [UUID] = []
         /// The tiers of a photo post are being stored; the post goes up when they are.
         public var isPosting = false
+        /// The event this post will be, if "Event" was tapped; nil for an ordinary post.
+        public var event: EventDraft?
 
         public init(me: IdentityHash, text: String = "", groups: [Circle] = [],
                     fixedAudience: SocialKernel.Scope? = nil) {
@@ -102,14 +154,16 @@ public struct ComposerFeature {
         public var encodingCount: Int { photoOrder.count - photos.count }
 
         /// True when there is something postable: text of a postable length, or at least one photo
-        /// with no text or text of a postable length; and no pick is still being encoded and no
-        /// post is on its way. (`PostBody.isValid`; the photo count is held to the limit as they
-        /// are picked, and checked again on Post.)
+        /// or an event with no text or text of a postable length; an event draft, if any, is valid;
+        /// and no pick is still being encoded and no post is on its way. (`PostBody.isValid`; the
+        /// photo count is held to the limit as they are picked, and checked again on Post.)
         public var canPost: Bool {
             guard !isPosting, encodingCount == 0 else { return false }
+            if let event, !event.isValid { return false }
+            guard photos.allSatisfy(\.encoded.item.isValid) else { return false }
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty { return !photos.isEmpty && photos.allSatisfy(\.encoded.item.isValid) }
-            return PostBody.textLimit.contains(trimmed.count) && photos.allSatisfy(\.encoded.item.isValid)
+            if trimmed.isEmpty { return !photos.isEmpty || event != nil }
+            return PostBody.textLimit.contains(trimmed.count)
         }
     }
 
@@ -124,6 +178,10 @@ public struct ComposerFeature {
         /// One pick came back from the encoder; nil when it could not be read as an image.
         case photoEncoded(UUID, EncodedPhoto?)
         case removePhotoTapped(UUID)
+        /// "Event": make this post an event, starting at the next whole hour. Nothing if it is one.
+        case eventTapped
+        /// Take the event off: the post goes back to an ordinary one.
+        case removeEventTapped
         /// A photo post's tiers are all stored: clear the composer and hand the post up.
         case posted(RecordEnvelope)
         /// A photo post's tiers could not be stored: nothing is published, the drafts stay.
@@ -142,6 +200,8 @@ public struct ComposerFeature {
     public static let unreadablePhotoMessage = "One photo couldn't be read."
     public static let stillEncodingMessage = "Your photos are still being prepared."
     public static let photoStoreFailedMessage = "The photos could not be saved. Try again."
+    public static let invalidEventMessage =
+        "An event needs a title of up to 80 characters, a place of up to 120, and an end after its start."
 
     /// "You can add up to 10 photos."
     public static func tooManyPhotosMessage(_ limit: Int) -> String {
@@ -154,6 +214,7 @@ public struct ComposerFeature {
     @Dependency(\.photoEncoder) var photoEncoder
     @Dependency(\.blobStore) var blobStore
     @Dependency(\.mediaLimits) var mediaLimits
+    @Dependency(\.calendar) var calendar
 
     private struct MissingTier: Error {}
 
@@ -192,18 +253,27 @@ public struct ComposerFeature {
                 }
                 let drafts = Array(state.photos)
                 let media = drafts.map(\.encoded.item)
-                guard PostBody.isValid(text: state.text, media: media, limits: mediaLimits) else {
+                var event: EventDetails?
+                if let draft = state.event {
+                    guard let details = draft.details else {
+                        state.error = Self.invalidEventMessage
+                        return .none
+                    }
+                    event = details
+                }
+                guard PostBody.isValid(text: state.text, media: media, event: event, limits: mediaLimits) else {
                     state.error = Self.invalidTextMessage
                     return .none
                 }
                 let text = state.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard let envelope = sign(text, media: media, in: state.audience) else {
+                guard let envelope = sign(text, media: media, event: event, in: state.audience) else {
                     state.error = Self.signingFailedMessage
                     return .none
                 }
                 state.error = nil
                 guard !drafts.isEmpty else {
                     state.text = ""
+                    state.event = nil
                     state.fitsOnePacket = true
                     return .send(.delegate(.publish(envelope)))
                 }
@@ -266,9 +336,24 @@ public struct ComposerFeature {
                 refit(&state)
                 return .none
 
+            case .eventTapped:
+                guard state.event == nil else { return .none }
+                state.event = EventDraft(start: EventDraft.nextWholeHour(after: now, in: calendar))
+                state.error = nil
+                refit(&state)
+                return .none
+
+            case .removeEventTapped:
+                guard !state.isPosting, state.event != nil else { return .none }
+                state.event = nil
+                state.error = nil
+                refit(&state)
+                return .none
+
             case let .posted(envelope):
                 state.isPosting = false
                 state.text = ""
+                state.event = nil
                 state.photos = []
                 state.photoOrder = []
                 state.photoError = nil
@@ -289,9 +374,10 @@ public struct ComposerFeature {
 
     private var nowMillis: UInt64 { UInt64(max(0, now.timeIntervalSince1970 * 1000)) }
 
-    private func sign(_ text: String, media: [MediaItem] = [], in scope: SocialKernel.Scope) -> RecordEnvelope? {
-        guard let record = try? signer.sign(PostBody(text: text, media: media), kind: .post, scope: scope,
-                                            issuedAt: nowMillis)
+    private func sign(_ text: String, media: [MediaItem] = [], event: EventDetails? = nil,
+                      in scope: SocialKernel.Scope) -> RecordEnvelope? {
+        guard let record = try? signer.sign(PostBody(text: text, media: media, event: event), kind: .post,
+                                            scope: scope, issuedAt: nowMillis)
         else { return nil }
         return RecordEnvelope(record)
     }
@@ -303,13 +389,15 @@ public struct ComposerFeature {
             return
         }
         let trimmed = state.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        // The event counts as typed; one that breaks a limit counts as nothing yet (Post is off).
+        let event = state.event?.details
         // Nothing to send yet: say the reassuring thing.
-        guard !trimmed.isEmpty else {
+        guard !trimmed.isEmpty || event != nil else {
             state.fitsOnePacket = true
             return
         }
         guard trimmed.count <= PostBody.textLimit.upperBound,
-              let envelope = sign(trimmed, in: state.audience)
+              let envelope = sign(trimmed, event: event, in: state.audience)
         else {
             state.fitsOnePacket = false
             return
