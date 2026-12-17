@@ -152,7 +152,8 @@ import SocialNotify
     @Test(arguments: Audience.allCases, Absence.allCases)
     func anEventFromPostedToDeletedEndsTheSameOnEveryPhone(_ audience: Audience, _ absence: Absence) async throws {
         let s = await setUp(audience, quickReconcile: true)
-        let isPublic = audience == .everyone
+        // Public events and public groups (large or not) ask before the first answer.
+        let isPublic = [.everyone, .publicGroup, .largePublicGroup].contains(audience)
 
         // Posted.
         let post = await step(absence, s, actor: s.ada, away: [s.bob], whileAway: {

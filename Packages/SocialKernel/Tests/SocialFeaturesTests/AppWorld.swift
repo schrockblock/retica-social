@@ -1097,16 +1097,26 @@ extension AppPhone {
         return true
     }
 
-    /// The same buttons on a card of the group page.
-    func answerOnGroupPage(_ group: CircleID, _ post: RecordID, _ answer: RSVPBody.Answer) {
+    /// The same buttons on a card of the group page (in a public group the question that comes
+    /// up first is answered yes). Returns whether it came up.
+    @discardableResult
+    func answerOnGroupPage(_ group: CircleID, _ post: RecordID, _ answer: RSVPBody.Answer) -> Bool {
         openGroup(group)
         store.send(.groups(.detail(.presented(.answerTapped(post, answer)))))
+        guard store.withState({ $0.groups.detail?.publicAnswerAlert != nil }) else { return false }
+        store.send(.groups(.detail(.presented(.publicAnswerAlert(.presented(.answer(post, answer)))))))
+        return true
     }
 
-    /// The same buttons on the post's own page (opened from the feed).
-    func answerOnPostPage(_ post: RecordID, _ answer: RSVPBody.Answer) {
+    /// The same buttons on the post's own page (opened from the feed); the question, if it comes
+    /// up, is answered yes. Returns whether it came up.
+    @discardableResult
+    func answerOnPostPage(_ post: RecordID, _ answer: RSVPBody.Answer) -> Bool {
         openPost(post)
         store.send(.feed(.detail(.presented(.answerTapped(post, answer)))))
+        guard store.withState({ $0.feed.detail?.publicAnswerAlert != nil }) else { return false }
+        store.send(.feed(.detail(.presented(.publicAnswerAlert(.presented(.answer(post, answer)))))))
+        return true
     }
 
     /// The open post (from the feed) > "Edit event": the form filled in with `details`, Save,

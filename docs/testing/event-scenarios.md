@@ -80,8 +80,8 @@ fault is real), then brings it back. In "restart" both sides quit and reopen aft
 | Step | Every phone shows | Banner (Bob's own snapshot) | Other checks |
 |---|---|---|---|
 | posted | the event, no answers; in "Coming up" | "Ada posted an event[ in Group]", "Potluck, <day and time>" | |
-| Bob: I'm going | going = [Bob] | Ada: none (an answer is silent) | Public: Bob is asked first, nowhere else; Bob's snapshot lists the event with Ada as host |
-| Cal: Can't go | going [Bob], can't go [Cal] | none | Public: Cal's phone asks too (the yes is per device) |
+| Bob: I'm going | going = [Bob] | Ada: none (an answer is silent) | Public, public group, large public group: Bob is asked first (he says yes); Friends and private group: never; Bob's snapshot lists the event with Ada as host |
+| Cal: Can't go | going [Bob], can't go [Cal] | none | the same three: Cal's phone asks too (the yes is per device) |
 | Bob changes to Can't go | going [], can't go [Cal, Bob] | none | never asked again, also after a restart |
 | Bob takes it back | can't go [Cal]; Bob's answer none | none | Bob's snapshot no longer lists it |
 | Bob going again | going [Bob] | none | |
@@ -156,7 +156,8 @@ phone reads 10:00 and it is over at Mon 00:00 UTC. One second either side of eac
 | Place | Test |
 |---|---|
 | feed card | every scenario above |
-| group page card (no Public question there) | `answersFromTheFeedTheGroupPageAndThePostPageAreTheSame` |
+| group page card, private group (no question there) | `answersFromTheFeedTheGroupPageAndThePostPageAreTheSame` |
+| group page card and post page in a PUBLIC group (since b973ff8 they ask first, with the same remembered yes) | gap: the helpers say yes if asked, but no scenario answers from those two places in a public group; `EventFeatureTests` covers the reducers |
 | the post's page | same |
 | profile card | n/a: profile cards have no buttons (`ProfileFeature` unchanged, features lane) |
 | Public question answered No | nothing sent; asked again next time: `sayingNoToThePublicQuestionSendsNothing` |
@@ -226,6 +227,21 @@ block cases.
 | an answer is sent twice | `FeedFeature.publishAnswer` |
 | answers and changes in a large group go to every participant, not the seeds | `Spread.seeds` |
 
+Fix round (after review), two more batches, each reverted from copies:
+
+| Mutation | Where | Failed |
+|---|---|---|
+| N1: a change counts from anyone, not only the post's author | `FeedFold` (the change filter) | `nobodyButTheHostCanChangeOrCancel` private, public and large public group: the forged cancel cancels it |
+| N2: no write check for `eventEdit` | `Authorization.mayWrite` | `nobodyButTheHostCanChangeOrCancel` Friends and Public: the forged records are stored on arrival |
+| P1: a cancelled event still takes answers | `EventAnswering.isOpen` | lifecycle 15/15: an answer is sent after the cancel |
+| P2: a blocked person's records are not filtered out | `FeedFeature.State.refold` | `aBlockedStrangerIsNeitherCountedNorNamedOnAFriendsOrPublicEvent` 2/2 |
+
+N1 and N2 together made all 5 host-only cases fail. Before the fix, that test sent the forged
+records through Bob's own `SyncFeature.publish`, whose write check kept them on his phone in Friends
+and Public, so the receiving side was never exercised there. The pulls bound in the large group's
+cost guard has no mutation of its own (no single change makes an answer cause pulls); it is a
+guard, not a proof.
+
 Two of the mutated runs nearly stopped (the test process at 0% CPU for minutes) and were killed;
 the evidence above is from the runs that finished. The unmutated run then did the same, and
 `swift-inspect dump-concurrency` showed why: the scenario was inside `TestClock.advance`, whose
@@ -238,8 +254,9 @@ harness property, not a product hang: see Gaps.
 Counted in every run of these suites (`withKnownIssue`).
 
 1. **An answer given while blocked is lost on unblock until a refresh.**
-   `BlockScenarios.aBlockedPersonIsNeitherCountedNorNamedOnAnEvent` (both cases, 2 known issues
-   each). Bob is going; Ada blocks him; he taps "Can't go"; Ada unblocks him. Ada sees Bob as
+   `BlockScenarios.aBlockedPersonIsNeitherCountedNorNamedOnAnEvent` (both cases) and
+   `aBlockedStrangerIsNeitherCountedNorNamedOnAFriendsOrPublicEvent` (Friends, Public): 2 known
+   issues per case, 8 in all. Bob is going; Ada blocks him; he taps "Can't go"; Ada unblocks him. Ada sees Bob as
    GOING (her count includes him) and not under "Can't go", until she pulls to refresh, which
    fetches his answer from Cal. Mechanism: the shipped `MeshClient.blocking` decorator
    (`BlockingMesh.swift`, incoming inline records by a blocked author) drops the answer on arrival,
@@ -293,6 +310,9 @@ What these scenarios do not cover, and limits accepted with their size.
   these are starved and a scenario can take many times longer than usual (above). This affects
   every `AppWorld` suite, and may be part of why the timing-sensitive tests flake under load. Run
   the scenarios on a quiet machine, or set `TASK_MEGA_YIELD_COUNT` lower; not changed here.
-- **Run time.** On a quiet machine, inside the whole target, the lifecycle scenario's 15 cases took
-  168 s and `EventScenarios` 251 s. These set the target's wall time, which was 251 s. Under heavy
-  load the lifecycle alone took about 9 minutes.
+- **Run time.** The lifecycle reconciles every minute (not 5) and once per step (not twice in the
+  offline and restart cases). The three large-group cases now take 432 five-second clock steps of
+  reconciliation, down from 3,096 (−86%); settles are unchanged. Wall time depends heavily on load,
+  so the two sets of numbers aren't a clean comparison. Before: 532 s alone (first run), 168 s inside
+  a quiet whole-target run. After: 337 s alone at a load average of about 130, and 119 s in a
+  filtered run of 25 tests.
