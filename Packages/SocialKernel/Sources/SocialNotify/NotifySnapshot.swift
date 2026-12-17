@@ -77,10 +77,11 @@ public struct NotifySnapshot: Codable, Equatable, Sendable {
         }
     }
 
-    /// Lowercase post id hex (32 bytes) to the event, for every event I am going to that is neither
-    /// cancelled nor over (when the app wrote the file), so "changed" and "cancelled" banners reach
-    /// only people going. Nil when there are none. Optional, so a file written before it existed
-    /// still loads and `currentVersion` stays 2.
+    /// Lowercase post id hex (32 bytes) to the event, for every event I am going to that is not
+    /// over (when the app wrote the file), so "changed" and "cancelled" banners reach only people
+    /// going. A cancelled event stays until it is over: the app may take in the cancellation, and
+    /// rewrite this file, before the cancellation's push arrives. Nil when there are none.
+    /// Optional, so a file written before it existed still loads and `currentVersion` stays 2.
     public var going: [String: GoingInfo]?
 
     public init(me: Data, friends: [Data] = [], blocked: [Data] = [], names: [String: String] = [:],

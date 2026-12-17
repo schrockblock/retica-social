@@ -24,9 +24,10 @@ import SocialNotify
 /// - `keys`: the public key, when known, of every friend and every co-member of a listed circle I
 ///   am in, so the extension can verify their nudges.
 /// - `hiddenWords`: the words I hide, so no banner shows a text that has one.
-/// - `going`: every event in `feedItems` I said I am going to that is neither cancelled nor over
-///   at `now` (`FeedFold.upcoming`), with its host (the post's author) and current title, so only
-///   the host's change or cancellation of one of them gives a banner.
+/// - `going`: every event in `feedItems` I said I am going to that is not over at `now`
+///   (`EventDetails.over(in:)`), cancelled or not, with its host (the post's author) and current
+///   title, so only the host's change or cancellation of one of them gives a banner. Cancelled
+///   events stay until they are over, so a cancellation the app took in before its push still banners.
 public enum NotifySnapshotBuilder {
     public static let myPostsLimit = 200
     public static let threadsLimit = 500
@@ -96,16 +97,20 @@ public enum NotifySnapshotBuilder {
             going: going(in: feedItems, now: now, calendar: calendar))
     }
 
-    /// The events in `items` I am going to that are neither cancelled nor over at `now` in
-    /// `calendar`, by post id hex. The clock and calendar dependencies are read only when needed.
+    /// The events in `items` I am going to that are not over at `now` in `calendar`, cancelled or
+    /// not, by post id hex. A cancelled one stays (unlike `FeedFold.upcoming`) because the app may
+    /// take in the cancellation over the mesh, and rewrite this, before its push arrives. The clock
+    /// and calendar dependencies are read only when needed.
     static func going(in items: [FeedItem], now: Date?, calendar: Calendar?) -> [String: NotifySnapshot.GoingInfo] {
         let mine = items.filter { $0.event?.myAnswer == .going }
         guard !mine.isEmpty else { return [:] }
         @Dependency(\.date.now) var dependencyNow
         @Dependency(\.calendar) var dependencyCalendar
+        let now = now ?? dependencyNow
+        let calendar = calendar ?? dependencyCalendar
         var going: [String: NotifySnapshot.GoingInfo] = [:]
-        for item in FeedFold.upcoming(in: mine, now: now ?? dependencyNow, calendar: calendar ?? dependencyCalendar) {
-            guard let event = item.event else { continue }
+        for item in mine {
+            guard let event = item.event, now < event.details.over(in: calendar) else { continue }
             going[item.id.hex] = NotifySnapshot.GoingInfo(host: item.author.bytes, title: event.details.title)
         }
         return going

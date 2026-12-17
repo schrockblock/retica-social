@@ -24,8 +24,10 @@ import ReTiCA
 //    BEL; title with ZWJ valid; place 1 / 120 valid, 121 / "" / untrimmed invalid; place absent or
 //    null valid; end = S invalid, S + 1 valid, end < S invalid, end null valid; start negative,
 //    string, fraction invalid; event not an object invalid; title a number invalid.
-//    Empty text + invalid event: "Ada posted in Hill Street" "" (what a photo post with no valid
-//    photo gives today). Empty text + valid event: the event banner.
+//    Empty or blank text + no photos + invalid event: silent (the fold drops the post).
+//    Empty text + photos + invalid event: "Ada posted in Hill Street" "" (today's photo rule; the
+//    judge does not check photos). Empty text, no photos, no event: unchanged, "... posted" "".
+//    Empty text + valid event: the event banner.
 // 3. Day and time: New York en_GB "Sat 19 Dec at 17:00"; Tokyo en_GB "Sun 20 Dec at 07:00" (another
 //    day); UTC en_US "Sat, Dec 19 at 10:00 PM" (12-hour clock).
 // 4. eventEdit:
@@ -185,13 +187,36 @@ extension NotifyFixture {
         }
     }
 
-    @Test func withNoTextAnInvalidEventIsABlankPostAndAValidOneIsTheEvent() throws {
-        let invalid = try F.pushed(F.EventPost(text: "", event: F.Event(title: "", start: F.start)), kind: "post",
-                                   scope: F.circle(F.group), by: F.ada)
-        #expect(F.judgeEvent(invalid) == .banner(title: "Ada posted in Hill Street", body: ""))
+    /// The fold drops a post with no text, no photo and an invalid event, so no banner announces it.
+    /// Blank text counts as none. A valid event with no text is the event.
+    @Test func withNoTextOrPhotoAnInvalidEventIsSilentAndAValidOneIsTheEvent() throws {
+        let bad = F.Event(title: "", start: F.start)
+        for text in ["", "  \n "] {
+            let invalid = try F.pushed(F.EventPost(text: text, event: bad), kind: "post",
+                                       scope: F.circle(F.group), by: F.ada)
+            #expect(F.judgeEvent(invalid) == .silent, "\(text.debugDescription)")
+        }
+        // An invalid event of the wrong type is no different.
+        let wrongType = try F.pushed(F.EventPost(text: "", event: "Potluck"), kind: "post",
+                                     scope: F.circle(F.group), by: F.ada)
+        #expect(F.judgeEvent(wrongType) == .silent)
         let valid = try F.pushed(F.EventPost(text: "", event: Self.potluck), kind: "post",
                                  scope: F.circle(F.group), by: F.ada)
         #expect(F.judgeEvent(valid) == .banner(title: "Ada posted an event in Hill Street", body: "Potluck, \(Self.day)"))
+    }
+
+    /// With photos, the post keeps today's photo rule (the judge does not check photos): it
+    /// banners as an ordinary post with no body, the invalid event left out. And a post with no
+    /// text, no photos and no event at all keeps its old banner too.
+    @Test func withAPhotoAnInvalidEventStillBannersAsAPost() throws {
+        struct Photo: Codable { var blob: String }
+        struct PhotoEventPost: Codable { var text: String; var blobs: [Data] = []; var media: [Photo]; var event: F.Event }
+        let withPhoto = try F.pushed(PhotoEventPost(text: "", media: [Photo(blob: "ab")],
+                                                    event: F.Event(title: "", start: F.start)),
+                                     kind: "post", scope: F.circle(F.group), by: F.ada)
+        #expect(F.judgeEvent(withPhoto) == .banner(title: "Ada posted in Hill Street", body: ""))
+        let noEvent = try F.pushed(F.Post(text: ""), kind: "post", scope: F.circle(F.group), by: F.ada)
+        #expect(F.judgeEvent(noEvent) == .banner(title: "Ada posted in Hill Street", body: ""))
     }
 
     // MARK: 3. Day and time in my own time zone and locale

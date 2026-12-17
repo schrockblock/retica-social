@@ -491,13 +491,16 @@ func judge(_ row: NotifyJudgeCase) throws {
             now: now.map { Date(timeIntervalSince1970: TimeInterval($0)) }, calendar: calendar)
     }
 
-    @Test func goingListsOnlyEventsIAmGoingToThatAreNotCancelledOrOver() {
+    /// Cancelled events stay listed until they are over, so a cancellation the app took in over the
+    /// mesh before its push arrived still banners (the rebuilt snapshot keeps the event).
+    @Test func goingListsEventsIAmGoingToThatAreNotOverCancelledOrNot() {
         let now = Self.start - 3_600
         let ahead = Self.item(0x01, title: "Potluck")
         let underWay = Self.item(0x02, by: Self.bob, title: "Walk", start: now - 60, end: now + 1)
+        let cancelled = Self.item(0x03, title: "Picnic", cancelled: true)
         let items = [
-            ahead, underWay,
-            Self.item(0x03, cancelled: true),
+            ahead, underWay, cancelled,
+            Self.item(0x09, start: now - 60, end: now, cancelled: true),   // cancelled and over
             Self.item(0x04, answer: .cantGo),
             Self.item(0x05, answer: .none),
             Self.item(0x06, start: now - 60, end: now),              // over exactly now
@@ -509,6 +512,7 @@ func judge(_ row: NotifyJudgeCase) throws {
         #expect(snapshot.going == [
             ahead.id.hex: .init(host: Self.ada.bytes, title: "Potluck"),
             underWay.id.hex: .init(host: Self.bob.bytes, title: "Walk"),
+            cancelled.id.hex: .init(host: Self.ada.bytes, title: "Picnic"),
         ])
     }
 
@@ -632,5 +636,37 @@ func judge(_ row: NotifyJudgeCase) throws {
                 == .banner(title: "Ada cancelled Potluck", body: day))
         #expect(judge(try sign(bob, EventEditBody(post: post.id, event: changed, cancelled: true), .eventEdit)) == .silent)
         #expect(judge(try sign(ada, RSVPBody(post: post.id, answer: .going), .rsvp)) == .silent)
+    }
+
+    /// The race: the app takes in Ada's cancellation over the mesh first and rewrites the snapshot
+    /// (the event now cancelled), then the push with the same cancellation arrives. It still
+    /// banners. Once the event is over, it no longer does.
+    @Test func aCancelTakenInBeforeItsPushStillBanners() throws {
+        let me = Signer.ephemeral(), ada = Signer.ephemeral()
+        let scope = SocialKernel.Scope.publicLog(ada.identity)
+        var people = People()
+        people.add([try #require(RecordEnvelope(try ada.sign(ProfileBody(displayName: "Ada"), kind: .profile,
+                                                             scope: scope, issuedAt: 1)))])
+        let details = EventDetails(title: "Potluck", start: Self.start, end: Self.start + 7_200)
+        let post = try #require(RecordEnvelope(try ada.sign(PostBody(text: "", event: details), kind: .post,
+                                                            scope: scope, issuedAt: 1_800_000_000_000)))
+        let cancel = try #require(RecordEnvelope(try ada.sign(
+            EventEditBody(post: post.id, event: details, cancelled: true), kind: .eventEdit, scope: scope,
+            issuedAt: 1_800_000_000_001)))
+        // The feed after the fold took in the cancellation.
+        let item = FeedItem(id: post.id, author: ada.identity, scope: scope, text: "", sortTime: Self.start,
+                            event: FeedEvent(details: details, cancelled: true, myAnswer: .going))
+        func judgeCancel(at now: UInt64) -> NotifyDecision {
+            let snapshot = NotifySnapshotBuilder.build(
+                me: me.identity, friends: [ada.identity], blocked: [], requesters: [], people: people,
+                book: CircleBook(), hidden: [], myPosts: [], keys: [:], feedItems: [item], limits: SpreadLimits(),
+                now: Date(timeIntervalSince1970: TimeInterval(now)), calendar: Self.utc)
+            return NotifyJudge.decide(.inline(recordJSON: cancel.bytes), snapshot: snapshot,
+                                      timeZone: TimeZone(identifier: "America/New_York")!,
+                                      locale: Locale(identifier: "en_GB"))
+        }
+        #expect(judgeCancel(at: Self.start - 3_600) == .banner(title: "Ada cancelled Potluck", body: "Sat 19 Dec at 17:00"))
+        #expect(judgeCancel(at: Self.start + 7_199) != .silent)       // under way
+        #expect(judgeCancel(at: Self.start + 7_200) == .silent)       // over
     }
 }

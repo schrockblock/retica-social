@@ -31,7 +31,8 @@ public enum NotifyDecision: Equatable, Sendable {
 ///   group named by the body's `GroupPointer` (silent when its id does not match owner and
 ///   nonce), or "<Name> invited you to a group" for a nudge;
 /// - a post with a valid event (`NotifyEvent`), inline: as a post above, with "posted an event"
-///   for "posted", and the body "<title>, <day and time>";
+///   for "posted", and the body "<title>, <day and time>"; an invalid event is left out, and a
+///   post with nothing else (blank text, no photos) is silent, as the fold drops it;
 /// - an event change, inline, from the host of an event the snapshot lists in `going`:
 ///   "<Name> changed <new title>", body "<day and time>[, <place>]", or "<Name> cancelled
 ///   <title>", body "<day and time>". A nudge, an `rsvp`, anyone else's change: silent.
@@ -83,6 +84,12 @@ public enum NotifyJudge {
                     posted = "posted an event"
                     body = excerpt("\(event.title), \(when(event.start, timeZone: timeZone, locale: locale))")
                 } else {
+                    // SocialKernel's fold drops a post with an invalid event and nothing else to
+                    // show: no text and no photos. (Photos are not checked here, as before events.)
+                    if let event = fields["event"], event != .null,
+                       text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !hasMedia(fields) {
+                        return .silent
+                    }
                     body = excerpt(text)
                 }
             } else {
@@ -195,6 +202,12 @@ public enum NotifyJudge {
             // leave, unfriend, profile, join, ban, groupCard, and any kind added later.
             return .silent
         }
+    }
+
+    /// Whether a post body names any photos (a non-empty `media`; valid or not is not checked).
+    static func hasMedia(_ fields: [String: PacketJSONValue]) -> Bool {
+        guard case let .array(items)? = fields["media"] else { return false }
+        return !items.isEmpty
     }
 
     /// Whether an event's title or place has a hidden word.
