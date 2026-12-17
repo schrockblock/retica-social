@@ -6,9 +6,10 @@ import SocialNotify
 /// One group's page: a header, a composer fixed to the group, the group's posts newest first, and
 /// the member list.
 ///
-/// The posts are a pure fold (`FeedFold.items`) over the post, comment, reaction and retract records
-/// in the group's scope that the parent hands down. Whatever I publish here (a post, a comment, a
-/// reaction, a retract) is merged into the fold at once and handed up as `delegate(.publish)`.
+/// The posts are a pure fold (`FeedFold.items`) over the post, comment, reaction, retract, rsvp and
+/// eventEdit records in the group's scope that the parent hands down. Whatever I publish here (a
+/// post, a comment, a reaction, a retract, an answer to an event) is merged into the fold at once
+/// and handed up as `delegate(.publish)`.
 /// Membership changes made in the member list are handled by `GroupsFeature`, which watches the
 /// member list's delegate actions.
 @Reducer

@@ -141,6 +141,14 @@ enum EventTestKit {
         #expect(envelope.decode(PostBody.self)?.body.event?.start == EventTestKit.nowSeconds - 1_800)
     }
 
+    @Test func noEventCanBeAddedWhileAPostIsOnItsWay() async {
+        var state = ComposerFeature.State(me: me)
+        state.isPosting = true
+        let store = makeStore(state)
+        // Exhaustive store: no draft appears (posting would clear it without sending it).
+        await store.send(.eventTapped)
+    }
+
     @Test func removingTheEventMakesAnOrdinaryPostAgain() async {
         var state = ComposerFeature.State(me: me)
         state.event = EventDraft(title: "Potluck", start: FeedUITestKit.now)
@@ -475,8 +483,13 @@ enum EventTestKit {
         await store.send(.deleteTapped(item.id)) {
             $0.confirmDelete = PostDetailFeature.deleteEventDialog(item.id)
         }
+        // "Cancel Event" there asks the same "can't be undone" question as the page's own button.
         await store.send(.confirmDelete(.presented(.cancelEvent))) {
             $0.confirmDelete = nil
+            $0.confirmEvent = PostDetailFeature.cancelEventAlert
+        }
+        await store.send(.confirmEvent(.presented(.cancel))) {
+            $0.confirmEvent = nil
         }
         let envelope = try #require(await published(store))
         #expect(envelope.decode(EventEditBody.self)?.body.cancelled == true)
@@ -654,6 +667,32 @@ enum EventTestKit {
     @Test func aGroupPageRefusesAnEndedEvent() async {
         let (store, item) = makeGroup(now: Date(timeIntervalSince1970: TimeInterval(EventTestKit.nowSeconds + 7_200)))
         await store.send(.answerTapped(item.id, .going))
+    }
+}
+
+// MARK: - The notification snapshot
+
+/// The snapshot's events-I-am-going-to list is rebuilt from the feed, so every way an answer or a
+/// host's change reaches the root must rewrite it: my own from the feed (its cards and the post
+/// page opened from it) and from a group page (its cards and its post page, which `GroupsFeature`
+/// hands up as its own `publish`), and anyone's once stored.
+@Suite struct EventSnapshotTriggerTests {
+    let host = Signer.ephemeral()
+    let scope = SocialKernel.Scope.circle(CircleID(unchecked: Data(repeating: 7, count: CircleID.length)))
+
+    @Test func answersAndChangesRewriteTheSnapshot() throws {
+        let answer = try FeedUITestKit.envelope(RSVPBody(post: EventTestKit.id(1), answer: .going), kind: .rsvp,
+                                                scope: scope, issuedAt: 1, by: host)
+        let edit = try FeedUITestKit.envelope(
+            EventEditBody(post: EventTestKit.id(1), event: EventDetails(title: "x", start: 1), cancelled: true),
+            kind: .eventEdit, scope: scope, issuedAt: 1, by: host)
+        for record in [answer, edit] {
+            for action: AppFeature.Action in [.feed(.delegate(.publish(record))),
+                                              .groups(.delegate(.publish(record))),
+                                              .sync(.delegate(.stored([record])))] {
+                #expect(AppFeature.mayChangeSnapshot(action), "\(record.kind) \(action)")
+            }
+        }
     }
 }
 

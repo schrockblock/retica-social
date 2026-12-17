@@ -337,7 +337,8 @@ public struct ComposerFeature {
                 return .none
 
             case .eventTapped:
-                guard state.event == nil else { return .none }
+                // Not while a post is on its way: posting it would clear the new draft unsent.
+                guard !state.isPosting, state.event == nil else { return .none }
                 state.event = EventDraft(start: EventDraft.nextWholeHour(after: now, in: calendar))
                 state.error = nil
                 refit(&state)

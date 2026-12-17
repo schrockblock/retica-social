@@ -276,7 +276,10 @@ public struct PostDetailFeature {
                 return .send(.delegate(.publish(envelope)))
 
             case .confirmDelete(.presented(.cancelEvent)):
-                return publishCancel(&state)
+                // The same "can't be undone" question as the page's own "Cancel event".
+                guard state.canChangeEvent else { return .none }
+                state.confirmEvent = Self.cancelEventAlert
+                return .none
 
             case .confirmDelete:
                 return .none
