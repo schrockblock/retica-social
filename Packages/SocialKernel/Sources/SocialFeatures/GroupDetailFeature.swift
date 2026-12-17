@@ -1,6 +1,7 @@
 import Foundation
 import ComposableArchitecture
 import SocialKernel
+import SocialNotify
 
 /// One group's page: a header, a composer fixed to the group, the group's posts newest first, and
 /// the member list.
@@ -28,6 +29,8 @@ public struct GroupDetailFeature {
         /// People I blocked: their posts, comments and reactions are left out of the fold. They stay
         /// in the member list (the owner removes members there).
         public var blocked: Set<IdentityHash>
+        /// Words I hide: other people's posts and comments with one are left out of the page.
+        public var hiddenWords: HiddenWords
         /// Who takes part: `circle.members` for a private group; for a public one, everyone joined
         /// and not banned, plus the owner (`CircleBook.participants(of:)`).
         public var participants: Set<IdentityHash>
@@ -50,7 +53,8 @@ public struct GroupDetailFeature {
 
         public init(me: IdentityHash, circle: Circle, records: [ReceivedRecord] = [], people: People = People(),
                     friends: Set<IdentityHash> = [], blocked: Set<IdentityHash> = [],
-                    participants: Set<IdentityHash>? = nil, banned: Set<IdentityHash> = []) {
+                    participants: Set<IdentityHash>? = nil, banned: Set<IdentityHash> = [],
+                    hiddenWords: HiddenWords = HiddenWords()) {
             self.me = me
             self.circle = circle
             self.people = people
@@ -58,6 +62,7 @@ public struct GroupDetailFeature {
             self.blocked = blocked
             self.participants = participants ?? circle.members
             self.banned = banned
+            self.hiddenWords = hiddenWords
             self.records = [:]
             items = []
             composer = ComposerFeature.State(me: me, groups: [circle], fixedAudience: .circle(circle.id))
@@ -110,7 +115,7 @@ public struct GroupDetailFeature {
                     .filter { !hidden.contains($0.envelope.author) }
                     .map { ($0.envelope, receivedAt: $0.receivedAt) },
                 canRead: { $0 == scope })
-            items = IdentifiedArray(uniqueElements: folded)
+            items = IdentifiedArray(uniqueElements: FeedFold.hiding(hiddenWords, me: me, in: folded))
             guard let open = post else { return }
             if let item = items[id: open.item.id] {
                 var updated = open

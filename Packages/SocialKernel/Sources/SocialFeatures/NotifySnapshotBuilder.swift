@@ -23,6 +23,7 @@ import SocialNotify
 ///   `threadsLimit`, for "also commented" in large public groups.
 /// - `keys`: the public key, when known, of every friend and every co-member of a listed circle I
 ///   am in, so the extension can verify their nudges.
+/// - `hiddenWords`: the words I hide, so no banner shows a text that has one.
 public enum NotifySnapshotBuilder {
     public static let myPostsLimit = 200
     public static let threadsLimit = 500
@@ -39,6 +40,7 @@ public enum NotifySnapshotBuilder {
         myPosts: [RecordID],
         keys: [IdentityHash: Data],
         feedItems: [FeedItem] = [],
+        hiddenWords: HiddenWords = HiddenWords(),
         limits: SpreadLimits? = nil
     ) -> NotifySnapshot {
         @Dependency(\.spreadLimits) var dependencyLimits
@@ -83,7 +85,8 @@ public enum NotifySnapshotBuilder {
             circles: circles,
             myPosts: myPosts.prefix(myPostsLimit).map(\.bytes),
             threads: threads(me: me, in: feedItems).map(\.bytes),
-            keys: snapshotKeys)
+            keys: snapshotKeys,
+            hiddenWords: hiddenWords.entries)
     }
 
     /// The posts in `items` I commented on, ordered by my newest comment on each (newest first,

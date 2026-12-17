@@ -4,7 +4,7 @@ import SocialFeatures
 import SocialKernel
 
 /// The Me tab: my profile (Edit, my friends, my posts) with the connection status, my code, the
-/// relay settings and Blocked people under the Edit button.
+/// relay settings, Blocked people and Hidden words under the Edit button.
 struct MeView: View {
     @Bindable var store: StoreOf<AppFeature>
 
@@ -56,6 +56,21 @@ struct MeView: View {
                         .contentShape(Rectangle())
                     }
                     .accessibilityIdentifier("me.blocked")
+                    NavigationLink {
+                        HiddenWordsView(store: store.scope(state: \.hiddenWords, action: \.hiddenWords))
+                    } label: {
+                        HStack {
+                            Label("Hidden words", systemImage: "eye.slash")
+                            Spacer()
+                            if !store.hiddenWords.words.isEmpty {
+                                Text("\(store.hiddenWords.words.entries.count)")
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .accessibilityIdentifier("me.hiddenWords")
                 }
             }
         }

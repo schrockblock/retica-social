@@ -1,6 +1,7 @@
 import Foundation
 import ComposableArchitecture
 import SocialKernel
+import SocialNotify
 
 /// The Groups tab: the groups I am in, creating one from my friends, and running the ones I own.
 ///
@@ -46,6 +47,9 @@ public struct GroupsFeature {
         /// shows nowhere until I unblock them); a group I accepted stays, and their posts in it
         /// are hidden on its page.
         public var blocked: Set<IdentityHash> = []
+        /// Words I hide (set by the parent): an invitation, or a group someone added me to, whose
+        /// name has one is not shown. A code I scanned myself, and a group I am in, still are.
+        public var hiddenWords = HiddenWords()
         /// Public groups I started joining whose charter has not arrived, by id. Kept across
         /// launches in `GroupAcceptances`' marks. Shown in the Groups tab as "Joining…".
         public var joining: [CircleID: Joining] = [:]
@@ -147,7 +151,7 @@ public struct GroupsFeature {
             var newest: [CircleID: (stamp: (UInt64, RecordID), invitation: Invitation)] = [:]
             for record in inviteRecords.values {
                 guard let pointer = record.decode(GroupPointer.self)?.body,
-                      shows(pointer, from: record.author)
+                      shows(pointer, from: record.author), !hiddenWords.match(pointer.name)
                 else { continue }
                 let stamp = (record.issuedAt, record.id)
                 if let current = newest[pointer.circle], current.stamp >= stamp { continue }
@@ -175,7 +179,9 @@ public struct GroupsFeature {
         }
 
         func pendingGroups() -> IdentifiedArrayOf<Circle> {
-            Self.byName(book.circles.values.filter { mine($0) && isPending($0) && !blocked.contains($0.owner) })
+            Self.byName(book.circles.values.filter {
+                mine($0) && isPending($0) && !blocked.contains($0.owner) && !hiddenWords.match($0.name)
+            })
         }
 
         /// "You were added by <owner>" for a group I did not create; nil for my own.
@@ -282,6 +288,8 @@ public struct GroupsFeature {
         case peopleChanged(People)
         /// The people I blocked now.
         case blockedChanged(Set<IdentityHash>)
+        /// The words I hide now (from the parent).
+        case hiddenWordsChanged(HiddenWords)
         case newGroupTapped
         case groupTapped(CircleID)
         case refusalDismissed
@@ -479,6 +487,14 @@ public struct GroupsFeature {
                 let before = state.groups
                 return refresh(&state, before: before)
 
+            case let .hiddenWordsChanged(words):
+                guard words != state.hiddenWords else { return .none }
+                state.hiddenWords = words
+                state.detail?.hiddenWords = words
+                state.detail?.refold()
+                let before = state.groups
+                return refresh(&state, before: before)
+
             case .newGroupTapped:
                 state.refusal = nil
                 state.newGroup = NewGroupFeature.State(friends: state.friends, people: state.people)
@@ -491,7 +507,8 @@ public struct GroupsFeature {
                     me: state.me, circle: circle,
                     records: state.records.values.filter { $0.envelope.scope == .circle(id) },
                     people: state.people, friends: state.friends, blocked: state.blocked,
-                    participants: state.book.participants(of: id), banned: state.book.open[id]?.banned ?? [])
+                    participants: state.book.participants(of: id), banned: state.book.open[id]?.banned ?? [],
+                    hiddenWords: state.hiddenWords)
                 let myContact = state.myContact
                 state.detail?.myContact = myContact
                 return .none

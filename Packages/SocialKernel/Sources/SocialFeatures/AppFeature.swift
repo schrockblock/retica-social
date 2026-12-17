@@ -92,6 +92,8 @@ extension DependencyValues {
 ///   before the records, handed to the mesh decorator's `BlockedPeople` and to Friends, Feed and
 ///   Groups (which hide), and to the snapshot. Block (from any profile) unfriends a friend first;
 ///   Unblock comes from a profile or Me > Blocked people.
+/// - Hidden words (`docs/testing/hidden-word-scenarios.md`): loaded with the blocks, and handed to
+///   Feed and Groups (which hide) and to the snapshot, at launch and on every change.
 @Reducer
 public struct AppFeature {
     public enum Tab: String, CaseIterable, Equatable, Sendable {
@@ -142,6 +144,8 @@ public struct AppFeature {
         public var relays: RelaySettingsFeature.State
         /// The people I blocked (Me tab > Blocked people), loaded from the `BlockStore` at launch.
         public var blocked = BlockedFeature.State()
+        /// The words I hide (Me tab > Hidden words), loaded from the `HiddenWordsStore` at launch.
+        public var hiddenWords = HiddenWordsFeature.State()
         /// Push registration and the inbox drain (`PushRouting`); nil unless the app installs it.
         public var push: PushRouting.State? = nil
         @Presents public var onboarding: OnboardingFeature.State?
@@ -193,7 +197,8 @@ public struct AppFeature {
                 hidden: Set(groups.pending.ids).union(groups.left),
                 myPosts: feed.items.filter { $0.author == me }.map(\.id),
                 keys: knownKeys,
-                feedItems: Array(feed.items))
+                feedItems: Array(feed.items),
+                hiddenWords: hiddenWords.words)
         }
     }
 
@@ -219,6 +224,7 @@ public struct AppFeature {
         case meProfile(ProfileFeature.Action)
         case relays(RelaySettingsFeature.Action)
         case blocked(BlockedFeature.Action)
+        case hiddenWords(HiddenWordsFeature.Action)
         case push(PushRouting.Action)
         case profile(PresentationAction<ProfileFeature.Action>)
         case profilePath(StackActionOf<ProfileFeature>)
@@ -246,6 +252,7 @@ public struct AppFeature {
     @Dependency(\.notifySnapshotWriter) var notifySnapshotWriter
     @Dependency(\.blockStore) var blockStore
     @Dependency(\.blockedPeople) var blockedPeople
+    @Dependency(\.hiddenWordsStore) var hiddenWordsStore
     @Dependency(\.spreadLimits) var spreadLimits
     @Dependency(\.mediaLimits) var mediaLimits
     @Dependency(\.blobStore) var blobStore
@@ -269,6 +276,7 @@ public struct AppFeature {
         ComposableArchitecture.Scope(state: \.meProfile, action: \.meProfile) { ProfileFeature() }
         ComposableArchitecture.Scope(state: \.relays, action: \.relays) { RelaySettingsFeature() }
         ComposableArchitecture.Scope(state: \.blocked, action: \.blocked) { BlockedFeature() }
+        ComposableArchitecture.Scope(state: \.hiddenWords, action: \.hiddenWords) { HiddenWordsFeature() }
         ComposableArchitecture.Scope(state: \.media, action: \.media) { MediaFeature() }
         Reduce { state, action in
             let effect = reduceRoot(&state, action)
@@ -331,7 +339,9 @@ public struct AppFeature {
 
         case let .blocksLoaded(rows):
             state.blocked.rows = rows
-            return applyBlocked(&state)
+            // The hidden words too, so nothing they hide shows even for a moment.
+            state.hiddenWords.words = hiddenWordsStore.load()
+            return .merge(applyBlocked(&state), applyHiddenWords(&state))
 
         case let .recordsLoaded(stored):
             let envelopes = stored.map(\.envelope)
@@ -640,6 +650,13 @@ public struct AppFeature {
         case .blocked:
             return .none
 
+        case .hiddenWords(.delegate(.changed)):
+            hiddenWordsStore.save(state.hiddenWords.words)
+            return applyHiddenWords(&state)
+
+        case .hiddenWords:
+            return .none
+
         case .push:
             return .none
         }
@@ -728,6 +745,15 @@ public struct AppFeature {
         let groups = run(GroupsFeature(), &state.groups, .blockedChanged(people), Action.groups)
         refreshProfiles(&state)
         return .merge(friends, feed, groups)
+    }
+
+    /// Hands the hidden words to the features that hide, then refreshes the open profiles.
+    private func applyHiddenWords(_ state: inout State) -> Effect<Action> {
+        let words = state.hiddenWords.words
+        let feed = run(FeedFeature(), &state.feed, .hiddenWordsChanged(words), Action.feed)
+        let groups = run(GroupsFeature(), &state.groups, .hiddenWordsChanged(words), Action.groups)
+        refreshProfiles(&state)
+        return .merge(feed, groups)
     }
 
     // MARK: - Routing helpers
@@ -932,7 +958,7 @@ public struct AppFeature {
              .feed(.delegate(.publish)), .friends(.delegate), .groups(.delegate),
              .groups(.acceptTapped), .groups(.declineTapped),
              .meProfile(.delegate), .profile(.presented(.delegate)), .profilePath(.element(id: _, action: .delegate)),
-             .blocksLoaded, .blocked(.delegate), .unsavedLetGoTapped, .friends(.path(.element(id: _, action: .delegate))):
+             .blocksLoaded, .blocked(.delegate), .hiddenWords(.delegate), .unsavedLetGoTapped, .friends(.path(.element(id: _, action: .delegate))):
             return true
         default:
             return false

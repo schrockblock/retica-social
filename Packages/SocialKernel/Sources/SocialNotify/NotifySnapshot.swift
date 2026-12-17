@@ -59,10 +59,13 @@ public struct NotifySnapshot: Codable, Equatable, Sendable {
     public var threads: [Data]
     /// Lowercase identity hex to the 64-byte public key, so the extension can verify nudges.
     public var keys: [String: Data]
+    /// The words I hide (`HiddenWords.entries`); nil when there are none. Optional, so a file
+    /// written before it existed still loads.
+    public var hiddenWords: [String]?
 
     public init(me: Data, friends: [Data] = [], blocked: [Data] = [], names: [String: String] = [:],
                 circles: [String: CircleInfo] = [:], myPosts: [Data] = [], threads: [Data] = [],
-                keys: [String: Data] = [:]) {
+                keys: [String: Data] = [:], hiddenWords: [String] = []) {
         self.version = Self.currentVersion
         self.me = me
         self.friends = friends
@@ -72,6 +75,7 @@ public struct NotifySnapshot: Codable, Equatable, Sendable {
         self.myPosts = myPosts
         self.threads = threads
         self.keys = keys
+        self.hiddenWords = hiddenWords.isEmpty ? nil : hiddenWords
     }
 }
 

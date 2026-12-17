@@ -1,6 +1,7 @@
 import Foundation
 import ComposableArchitecture
 import SocialKernel
+import SocialNotify
 
 /// A stored record and the moment this device received it (milliseconds since 1970).
 public struct ReceivedRecord: Equatable, Sendable {
@@ -56,6 +57,8 @@ public struct FeedFeature {
         /// Standing bans per public group (set by the parent): a banned author's records in that
         /// group are left out of the fold, as a blocked author's are everywhere.
         public var banned: [CircleID: Set<IdentityHash>] = [:]
+        /// Words I hide (set by the parent): other people's posts and comments with one are left out.
+        public var hiddenWords = HiddenWords()
 
         public init(me: IdentityHash, people: People = People(), readable: Set<SocialKernel.Scope> = [],
                     groups: [Circle] = []) {
@@ -129,7 +132,7 @@ public struct FeedFeature {
                     }
                     .map { ($0.envelope, receivedAt: $0.receivedAt) },
                 canRead: { canRead($0) })
-            items = IdentifiedArray(uniqueElements: folded)
+            items = IdentifiedArray(uniqueElements: FeedFold.hiding(hiddenWords, me: me, in: folded))
             guard let open = detail else { return }
             if let item = items[id: open.item.id] {
                 var updated = open
@@ -158,6 +161,8 @@ public struct FeedFeature {
         case blockedChanged(Set<IdentityHash>)
         /// The standing bans of the public groups I hold: banned authors' records there leave the feed.
         case bannedChanged([CircleID: Set<IdentityHash>])
+        /// The words I hide now: what contains one leaves (or rejoins) the feed.
+        case hiddenWordsChanged(HiddenWords)
         case postTapped(RecordID)
         /// A card's Comment button: open the post's page with the comment field focused.
         case commentTapped(RecordID)
@@ -252,6 +257,12 @@ public struct FeedFeature {
             case let .bannedChanged(banned):
                 guard banned != state.banned else { return .none }
                 state.banned = banned
+                state.refold()
+                return .none
+
+            case let .hiddenWordsChanged(words):
+                guard words != state.hiddenWords else { return .none }
+                state.hiddenWords = words
                 state.refold()
                 return .none
 

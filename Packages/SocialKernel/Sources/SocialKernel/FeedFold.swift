@@ -1,4 +1,5 @@
 import Foundation
+import SocialNotify
 
 /// A post as the feed shows it.
 public struct FeedItem: Equatable, Sendable, Identifiable {
@@ -157,6 +158,17 @@ public enum FeedFold {
                 return item
             }
             .sorted { $0.sortTime != $1.sortTime ? $0.sortTime > $1.sortTime : $0.id > $1.id }
+    }
+
+    /// `items` without other people's posts and comments that contain a hidden word. Mine stay.
+    public static func hiding(_ words: HiddenWords, me: IdentityHash, in items: [FeedItem]) -> [FeedItem] {
+        guard !words.isEmpty else { return items }
+        return items.compactMap { item in
+            guard item.author == me || !words.match(item.text) else { return nil }
+            var item = item
+            item.comments.removeAll { $0.author != me && words.match($0.text) }
+            return item
+        }
     }
 
     /// The person's own posts, in feed order.

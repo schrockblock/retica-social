@@ -215,6 +215,8 @@ final class AppPhone {
     let disk = PhoneDisk()
     /// This device's local group acceptances (kept across `relaunch`).
     let acceptances = GroupAcceptances.inMemory()
+    /// This device's hidden words (kept across `relaunch`).
+    let hiddenWords = HiddenWordsStore.inMemory()
     /// Every notification snapshot the app wrote, oldest first.
     let snapshots = LockIsolated<[NotifySnapshot]>([])
     /// This device's block list (a real in-memory SQLite `BlockStore`, kept across `relaunch`).
@@ -260,11 +262,13 @@ final class AppPhone {
         blobStore = blobs
         radio = PhoneRadio(me: signer.identity, world: world, hold: media.postHold)
         (store, mesh) = Self.makeStore(signer: signer, recordStore: recordStore, acceptances: acceptances,
+                                       hiddenWords: hiddenWords,
                                        snapshots: snapshots, blockStore: blockStore, blobStore: blobs,
                                        photoReader: photoReader, media: media, radio: radio, world: world)
     }
 
     private static func makeStore(signer: Signer, recordStore: RecordStore, acceptances: GroupAcceptances,
+                                  hiddenWords: HiddenWordsStore,
                                   snapshots: LockIsolated<[NotifySnapshot]>, blockStore: BlockStore,
                                   blobStore: BlobStore, photoReader: PhotoReader, media: MediaLimits,
                                   radio: PhoneRadio, world: AppWorld) -> (StoreOf<AppFeature>, MeshClient) {
@@ -295,6 +299,7 @@ final class AppPhone {
             $0.continuousClock = clock
             $0.date = DateGenerator { wallClock.value }
             $0.groupAcceptances = acceptances
+            $0.hiddenWordsStore = hiddenWords
             // A group's id nonce: random, as on a phone, so every phone's groups differ.
             $0.uuid = UUIDGenerator { UUID() }
             $0.notifySnapshotWriter = NotifySnapshotWriter { snapshot in
@@ -318,6 +323,7 @@ final class AppPhone {
         radio.end()
         radio = PhoneRadio(me: signer.identity, world: world, hold: mediaLimits.postHold)
         (store, mesh) = Self.makeStore(signer: signer, recordStore: recordStore, acceptances: acceptances,
+                                       hiddenWords: hiddenWords,
                                        snapshots: snapshots, blockStore: blockStore, blobStore: blobStore,
                                        photoReader: photoReader, media: mediaLimits, radio: radio, world: world)
         store.send(.task)
@@ -531,6 +537,15 @@ final class AppPhone {
         store.send(.feed(.detail(.presented(.deleteTapped(id)))))
         store.send(.feed(.detail(.presented(.confirmDelete(.presented(.delete(id)))))))
     }
+
+    /// Me > Hidden words: type `word`, Add.
+    func hide(_ word: String) {
+        store.send(.hiddenWords(.binding(.set(\.newWord, word))))
+        store.send(.hiddenWords(.addTapped))
+    }
+
+    /// Me > Hidden words: Remove beside `word`.
+    func unhide(_ word: String) { store.send(.hiddenWords(.removeTapped(word))) }
 
     func goOffline() { world.fabric.setOnline(me, false) }
     func comeOnline() { world.fabric.setOnline(me, true) }

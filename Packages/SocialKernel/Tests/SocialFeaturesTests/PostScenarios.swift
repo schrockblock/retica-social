@@ -303,6 +303,27 @@ import SocialKernel
         #expect(await ada.storedCount() == stored + 4)     // three posts and one Friends list
     }
 
+    /// A friend comments on and reacts to my Public post: I should get both, and they should not be
+    /// told it failed.
+    @Test func aFriendsCommentAndReactionOnMyPublicPostReachMe() async {
+        let world = AppWorld()
+        let ada = await world.phone("Ada")
+        let bob = await world.phone("Bob")
+        await world.befriend(ada, bob)
+        let post = ada.post("Open to all", to: .everyone)
+        await world.settle()
+        #expect(bob.sees(post))
+        bob.comment(on: post, "Nice")
+        bob.react(on: post, "👍")
+        await world.settle()
+        await world.wait(seconds: 1)
+        withKnownIssue("Only its owner may write to a public log (Authorization.mayWrite, .publicLog), so Sync refuses anyone else's comment or reaction on a Public post. The spec sends a comment to the post's audience.") {
+            #expect(ada.feedItem(post)?.comments.map(\.text) == ["Nice"])
+            #expect(ada.feedItem(post)?.reactions == ["👍": 1])
+            #expect(bob.store.withState { $0.unsavedNotice } == nil)
+        }
+    }
+
     @Test(arguments: [1, 3, 5])
     func costGuardOneShortFriendsPostIsNDeliveriesAndNoPulls(friendCount: Int) async {
         let world = AppWorld()

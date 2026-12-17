@@ -31,6 +31,8 @@ public enum NotifyDecision: Equatable, Sendable {
 ///   group named by the body's `GroupPointer` (silent when its id does not match owner and
 ///   nonce), or "<Name> invited you to a group" for a nudge.
 /// The body is the post or comment text (inline only, cut to `bodyLimit`), else empty.
+/// A post, comment or invitation whose text or group name has a hidden word is silent (a nudge
+/// carries no text to look in).
 /// Everything else is silent. No snapshot: "New activity" with no content, for anything that decoded.
 public enum NotifyJudge {
     public static let bodyLimit = 140
@@ -43,6 +45,7 @@ public enum NotifyJudge {
         let sender = item.sender
         guard sender != me, !snapshot.blocked.contains(sender) else { return .silent }
         let isFriend = snapshot.friends.contains(sender)
+        let hidden = HiddenWords(snapshot.hiddenWords ?? [])
         let name = snapshot.names[sender.pushHex] ?? String(sender.pushHex.prefix(8))
 
         /// The circle the record is in, if the snapshot holds it.
@@ -63,7 +66,7 @@ public enum NotifyJudge {
         case "post":
             let body: String
             if let fields = item.body {
-                guard let text = fields["text"]?.string else { return .silent }
+                guard let text = fields["text"]?.string, !hidden.match(text) else { return .silent }
                 body = excerpt(text)
             } else {
                 body = ""
@@ -110,7 +113,7 @@ public enum NotifyJudge {
             if let fields = item.body {
                 guard let postHex = fields["post"]?.string, let post = Data(pushHex: postHex),
                       post.count == 32, postHex == post.pushHex,
-                      let text = fields["text"]?.string
+                      let text = fields["text"]?.string, !hidden.match(text)
                 else { return .silent }
                 onMyPost = onMyPost || snapshot.myPosts.contains(post)
                 // A post I commented on counts in a large public group only.
@@ -137,7 +140,7 @@ public enum NotifyJudge {
             guard let fields = item.body else {
                 return .banner(title: "\(name) invited you to a group", body: "")
             }
-            guard let group = groupName(fields) else { return .silent }
+            guard let group = groupName(fields), !hidden.match(group) else { return .silent }
             return .banner(title: "\(name) invited you to \(group)", body: "")
 
         case "friendRequest", "friendAccept":
