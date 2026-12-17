@@ -72,13 +72,16 @@ and no new tab (*my call*).
 - Someone going, or who can't go: none; the host sees the count (*my call*, to avoid a buzz per guest).
 
 **Who can see my answer:** everyone who can see the event, by name. On a Public event that is anyone
-with the host's ID, so there the first tap on either answer asks first and says so.
+with the host's ID, so there the first tap on either answer asks first and says so. Added while
+building: a public group asks too ("Anyone can see your answer in <group name>."), since anyone can
+read it; one yes on the device covers both.
 
 ## How it works
 
 - `PostBody` gains an optional `event`: `title` (1 to 80 characters), `start`, `end?`, `place?` (1 to
   120). Left out of the JSON when absent, so ordinary posts sign exactly as before, as `media` does.
-  `end` must be after `start`. With an event, the text may be empty.
+  `end` must be after `start`. With an event, the text may be empty. Added while building: no time
+  after the year 9999, and an event lasts at most 31 days, so nobody can post one that never ends.
 - New kind `rsvp`: `{post, answer}`, in the post's scope; `answer` is `going`, `cantGo` or `none` (taken
   back). The latest per person counts, as for reactions.
   It joins `Authorization.memberAnswerKinds`, so anyone who may comment may say they are going.
