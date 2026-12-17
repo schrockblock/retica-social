@@ -137,6 +137,11 @@ Tokyo. At one second before each phone's own "over": in "Coming up", an answer i
 snapshot lists it. At the moment: gone from "Coming up" with no relaunch, an answer is refused and
 nothing is sent.
 
+Review focus 5 ("an event leaves Coming up at its end with the app open") is proven at STATE
+level only: the scenarios call `FeedFeature.State.upcoming(now:calendar:)` with the moved clock,
+the same function the row calls. Whether the `TimelineView` actually redraws at that moment is not
+tested; it stays a gap (below).
+
 | Event | Ada (UTC) over at | Bob (Tokyo) over at |
 |---|---|---|
 | Sat 20:00 to 23:00 UTC | Sat 23:00 UTC | Sat 23:00 UTC |
@@ -179,15 +184,22 @@ have it after reconciliation.
 |---|---|
 | hidden word in an event's title / place, Friends, Public, group: not in the feed or "Coming up", no banner; a change bringing the word into an event I am going to hides it, silently; removing the word brings both back and the change would banner | `HiddenWordScenarios.anEventWithAHiddenWordInItsTitleOrPlaceIsNowhereAndSilent` (3 × 2) |
 | a blocked co-member (or member of my group) going, then can't go, on Cal's event: out of my count at once, never named, Cal sees both; on unblock his latest answer shows (KNOWN ISSUE 1: only after a pull to refresh) | `BlockScenarios.aBlockedPersonIsNeitherCountedNorNamedOnAnEvent` (coMember, groupMember) |
+| the same on Cal's Friends and on Cal's Public event, where Bob and I are both Cal's friends and strangers to each other; KNOWN ISSUE 1 here too | `BlockScenarios.aBlockedStrangerIsNeitherCountedNorNamedOnAFriendsOrPublicEvent` (Friends, Public) |
 | a blocked host: their event leaves my feed and "Coming up"; their change is silent for me though I was going; Cal, going, is told | `BlockScenarios.aBlockedHostsEventLeavesAndTheirChangeIsSilent` |
+
+No row for blocking a FRIEND of mine on my own Friends or Public event: blocking a friend unfriends
+them first (`block-scenarios.md`), so they no longer hold my Friends circle and their answer is
+refused on arrival like any non-member's; on my Public event their records are dropped by the block
+itself, the same path as the stranger row. A blocked host in Friends or Public: the host's posts are
+filtered by author whatever the scope (`FeedFeature.State.refold`), covered by the group row.
 
 ### 9. Guards
 
 | Guard | Bound | Test |
 |---|---|---|
-| only the host changes or cancels | another person's app offers neither; a change and a cancellation they sign are ignored on every phone, and silent for Cal, who is going (the host's own change, judged against the same snapshot, would banner) | `nobodyButTheHostCanChangeOrCancel` (5 audiences) |
+| only the host changes or cancels | another person's app offers neither. A change and a cancellation Bob signs and sends straight to every other phone over his own mesh client (as his own software could, past his app's checks; the test asserts they left his phone) change nothing on any phone and are silent for Cal, who is going. In Friends and Public every receiving phone refuses them on arrival (`Authorization.mayWrite`: `eventEdit` is owner-only there); in the private, public and large public group every receiving phone STORES them (any member may write) and the feed fold ignores them (a change counts only from the post's author). The host's own change, judged against the same snapshot, would banner | `nobodyButTheHostCanChangeOrCancel` (5 audiences) |
 | a blocked person neither counted nor named | section 8 | `BlockScenarios` |
-| one "going" costs what a reaction costs | outside the large group: equal deliveries for Bob's reaction and Bob's "going", one to each other phone that sees the event, no pulls; large group: the answerer sends the same as for its reaction and at most its 2 seeds, every other phone forwards at most 1 | `costGuardOneGoingCostsWhatAReactionCosts` (5 audiences) |
+| one "going" costs what a reaction costs | outside the large group: equal deliveries for Bob's reaction and Bob's "going", one to each other phone that sees the event, no pulls; large group: the answerer sends the same as for its reaction and at most its 2 seeds, every other phone forwards at most 1, and pulls over the window (two settles and one 5-minute reconciliation interval) stay within reconciliation's own: at most 6 phones × 3 peers × 2 rounds = 36, the same bound checked for the reaction (a loose bound: it catches an answer that sets phones catching up, not one extra pull) | `costGuardOneGoingCostsWhatAReactionCosts` (5 audiences) |
 | a change in a large group | the host sends at most its 2 seeds | section 7 |
 
 ## Checked against broken code (2026-12-17)

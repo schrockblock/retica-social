@@ -310,6 +310,45 @@ import SocialNotify
         #expect(s.ada.event(post)?.cantGo == [s.bob.me])
     }
 
+    /// The same on Cal's Friends or Public event, where Bob and I are both Cal's friends and
+    /// strangers to each other (blocking a friend of mine would first unfriend him, so on a Friends
+    /// event of MINE he could no longer answer at all; on Cal's he still can).
+    @Test(arguments: [false, true])
+    func aBlockedStrangerIsNeitherCountedNorNamedOnAFriendsOrPublicEvent(isPublic: Bool) async throws {
+        let audience: AppPhone.Audience = isPublic ? .everyone : .friends
+        let world = AppWorld()
+        let ada = await world.phone("Ada")
+        let bob = await world.phone("Bob")
+        let cal = await world.phone("Cal")
+        await world.befriend(cal, ada)
+        await world.befriend(cal, bob)
+        let post = cal.postEvent("Potluck", start: EventScenarios.start, place: "Elm St", to: audience)
+        await world.settle()
+        bob.answer(post, .going)
+        await world.tick()
+        cal.answer(post, .going)
+        await world.settle()
+        #expect(ada.event(post)?.going == [bob.me, cal.me])
+        ada.block(bob)
+        #expect(ada.event(post)?.going == [cal.me])        // at once
+        await world.settle()
+        bob.answer(post, .cantGo)
+        await world.settle()
+        #expect(ada.event(post)?.going == [cal.me])
+        #expect(ada.event(post)?.cantGo == [])
+        #expect(cal.event(post)?.cantGo == [bob.me])        // the block is Ada's alone
+        ada.unblock(bob)
+        await world.settle()
+        withKnownIssue("Known issue 1: an answer given while blocked is dropped on arrival (see the group rows)") {
+            #expect(ada.event(post)?.going == [cal.me])
+            #expect(ada.event(post)?.cantGo == [bob.me])
+        }
+        ada.store.send(.feed(.refreshPulled))
+        await world.settle()
+        #expect(ada.event(post)?.going == [cal.me])
+        #expect(ada.event(post)?.cantGo == [bob.me])
+    }
+
     /// A blocked host's event leaves my feed and "Coming up", and their change to it is silent on
     /// my phone though I was going; Cal, also going, is told.
     @Test func aBlockedHostsEventLeavesAndTheirChangeIsSilent() async throws {

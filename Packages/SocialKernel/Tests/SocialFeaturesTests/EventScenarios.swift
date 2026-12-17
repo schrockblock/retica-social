@@ -57,19 +57,29 @@ import SocialNotify
         /// How the group reads in a banner title: " in Hill Street", " in Allotment" or "".
         let inGroup: String
 
+        /// One reconciliation interval, in minutes (the world's `SpreadLimits.reconcileInterval`).
+        let reconcileMinutes: Int
+
         var everyone: [AppPhone] { [ada, bob, cal] + others }
         var scope: SocialKernel.Scope { ada.eventScope(appAudience) }
 
-        /// Lets everything arrive: settles, and in the large group lets reconciliation run.
-        func deliver() async {
+        /// Lets everything arrive: settles, and in the large group (unless `reconcile` is false)
+        /// lets one reconciliation interval pass, so the strangers have it too.
+        func deliver(reconcile: Bool = true) async {
             await world.settle()
-            if audience == .largePublicGroup { await world.advance(minutes: 5) }
+            if reconcile, audience == .largePublicGroup { await world.advance(minutes: reconcileMinutes) }
         }
     }
 
-    func setUp(_ audience: Audience) async -> Setup {
+    /// `quickReconcile`: the large group reconciles every minute instead of every 5 (for the
+    /// lifecycle, which lets reconciliation run after each of its steps). Not for a test that
+    /// checks who has a record BEFORE any reconciliation: a settle can take up to 2 minutes.
+    func setUp(_ audience: Audience, quickReconcile: Bool = false) async -> Setup {
         let large = audience == .largePublicGroup
-        let world = audience == .publicGroup || large ? AppWorld(limits: shrunkSpreadLimits()) : AppWorld()
+        var limits = shrunkSpreadLimits()
+        if quickReconcile { limits.reconcileInterval = .seconds(60) }
+        let reconcileMinutes = quickReconcile ? 1 : 5
+        let world = audience == .publicGroup || large ? AppWorld(limits: limits) : AppWorld()
         let ada = await world.phone("Ada")
         let bob = await world.phone("Bob")
         let cal = await world.phone("Cal")
@@ -88,7 +98,7 @@ import SocialNotify
             await world.befriend(ada, bob)
             await world.befriend(ada, cal)
             group = await PublicGroupScenarios.publicGroup(in: world, owner: ada, joiners: [bob, cal] + others)
-            if large { await world.advance(minutes: 6) }
+            if large { await world.advance(minutes: reconcileMinutes + 1) }
             inGroup = " in Allotment"
         }
         let appAudience: AppPhone.Audience = switch audience {
@@ -97,7 +107,7 @@ import SocialNotify
         case .privateGroup, .publicGroup, .largePublicGroup: .group(group!)
         }
         let s = Setup(world: world, audience: audience, ada: ada, bob: bob, cal: cal, others: others, group: group,
-                      appAudience: appAudience, inGroup: inGroup)
+                      appAudience: appAudience, inGroup: inGroup, reconcileMinutes: reconcileMinutes)
         if large {
             #expect(ada.snapshot?.circles[group!.hex]?.large == true, "the group is large on the host's phone")
         }
@@ -114,12 +124,13 @@ import SocialNotify
 
     /// Runs `action` by `actor`. With `offlineThenBack`, `away` is off the air during it (and
     /// `whileAway` checks it has not arrived), then comes back. With `restart`, `actor` and `away`
-    /// quit and open the app again once it has arrived.
+    /// quit and open the app again once it has arrived. Reconciliation (large group) runs once, in
+    /// the last delivery, before the step's checks on every phone.
     func step<T>(_ absence: Absence, _ s: Setup, actor: AppPhone, away: [AppPhone],
                  whileAway: () -> Void = {}, _ action: () -> T) async -> T {
         if absence == .offlineThenBack { for phone in away { phone.goOffline() } }
         let result = action()
-        await s.deliver()
+        await s.deliver(reconcile: absence == .online)
         if absence == .offlineThenBack {
             whileAway()
             for phone in away { phone.comeOnline() }
@@ -140,7 +151,7 @@ import SocialNotify
 
     @Test(arguments: Audience.allCases, Absence.allCases)
     func anEventFromPostedToDeletedEndsTheSameOnEveryPhone(_ audience: Audience, _ absence: Absence) async throws {
-        let s = await setUp(audience)
+        let s = await setUp(audience, quickReconcile: true)
         let isPublic = audience == .everyone
 
         // Posted.
@@ -238,9 +249,12 @@ import SocialNotify
         #expect(s.bob.notification(for: cancel, against: beforeCancel) == cancelled, "a push before the app took it in")
         #expect(s.bob.notification(for: cancel) == cancelled, "and after (a cancelled event stays in going until over)")
         #expect(s.cal.notification(for: cancel) == .silent, "Cal is not going")
-        // Answers are refused once it is cancelled.
+        // Answers are refused once it is cancelled: nothing is sent.
+        let answersBefore = await s.bob.myRecords(.rsvp, in: s.scope).count
         _ = s.bob.answer(post, .cantGo)
         await s.deliver()
+        #expect(await s.bob.myRecords(.rsvp, in: s.scope).count == answersBefore, "nothing sent")
+        #expect(s.bob.event(post)?.myAnswer == .going)
         #expect(s.ada.event(post)?.going == [s.bob.me])
 
         // Ada deletes it.
@@ -554,9 +568,13 @@ import SocialNotify
 
     // MARK: - Guards
 
-    /// Nobody but the host can change or cancel: Bob's app offers neither, and a change or
-    /// cancellation signed by him (as another app could) is ignored on every phone, with no banner
-    /// for Cal, who is going. Ada's own change, judged against the same snapshot, would banner.
+    /// Nobody but the host can change or cancel: Bob's app offers neither. A change and a
+    /// cancellation signed by him and sent straight to every other phone (as his own software
+    /// could, past his app's checks) change nothing anywhere, with no banner for Cal, who is going.
+    /// In Friends and Public each phone refuses them on arrival (`Authorization.mayWrite`); in a
+    /// group, where any member may write, each phone stores them and the feed fold ignores them
+    /// (a change counts only from the post's author). Ada's own change, judged against the same
+    /// snapshot, would banner.
     @Test(arguments: Audience.allCases)
     func nobodyButTheHostCanChangeOrCancel(_ audience: Audience) async throws {
         let s = await setUp(audience)
@@ -572,9 +590,20 @@ import SocialNotify
             EventEditBody(post: post, event: Self.details, cancelled: true), kind: .eventEdit, scope: s.scope, issuedAt: at + 1)))
         let genuine = try #require(RecordEnvelope(try s.ada.signer.sign(
             EventEditBody(post: post, event: Self.moved, cancelled: false), kind: .eventEdit, scope: s.scope, issuedAt: at)))
-        s.bob.store.send(.sync(.publish(forgedChange)))
-        s.bob.store.send(.sync(.publish(forgedCancel)))
+        let receivers = s.everyone.filter { $0 !== s.bob }
+        await s.bob.mesh.deliver(forgedChange, receivers.map(\.me))
+        await s.bob.mesh.deliver(forgedCancel, receivers.map(\.me))
         await s.deliver()
+        #expect(s.world.fabric.sent(of: forgedChange.id, from: s.bob.me) >= receivers.count, "it left Bob's phone")
+        #expect(s.world.fabric.sent(of: forgedCancel.id, from: s.bob.me) >= receivers.count, "it left Bob's phone")
+        let anyMemberWrites = audience != .friends && audience != .everyone
+        for phone in receivers {
+            for forged in [forgedChange, forgedCancel] {
+                let stored = try await phone.recordStore.record(forged.id) != nil
+                #expect(stored == anyMemberWrites,
+                        "\(phone.name): \(anyMemberWrites ? "stored, for the fold to ignore" : "refused on arrival")")
+            }
+        }
         for phone in s.everyone {
             #expect(phone.event(post)?.details == Self.details, "\(phone.name)")
             #expect(phone.event(post)?.cancelled == false, "\(phone.name)")
@@ -609,6 +638,13 @@ import SocialNotify
             for phone in s.everyone where phone !== s.bob {
                 #expect(s.world.fabric.sent(of: rsvp.id, from: phone.me) <= 1, "\(phone.name) forwards at most 1")
             }
+            // Pulls over the window (two settles and one 5-minute reconciliation interval, so at
+            // most 2 timer rounds): only reconciliation's own, at most `reconcilePeers` per phone
+            // per round, the same bound as for the reaction. An answer that made phones pull
+            // (a nudge, a catch-up) would add to it.
+            let bound = s.everyone.count * s.world.limits.reconcilePeers * 2
+            #expect(reacting.pulls <= bound, "reaction: \(reacting.pulls) pulls")
+            #expect(answering.pulls <= bound, "going: \(answering.pulls) pulls")
         } else {
             #expect(answering.deliveries == reacting.deliveries)
             #expect(answering.deliveries == s.everyone.count - 1, "one to each other phone")
