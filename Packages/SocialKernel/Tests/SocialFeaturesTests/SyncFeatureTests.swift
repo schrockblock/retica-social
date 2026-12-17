@@ -133,6 +133,57 @@ private func rosterRecord(_ owner: Signer, _ circle: CircleID, _ members: [Signe
                 == [owner.identity, bea.identity].sorted())
     }
 
+    /// An answer in someone else's public log goes to them and, when I am their friend, to their
+    /// other friends; never to mine.
+    @Test func anAnswerInAPublicLogGoesToItsOwnerAndTheirFriendsNotMine() throws {
+        let friendsCircle = FriendsCircle.id(of: owner.identity)
+        var book = CircleBook()
+        book.apply(try rosterRecord(owner, friendsCircle, [owner, ada, bea], kind: .friends, nonce: nil).0)
+        let scope = SocialKernel.Scope.publicLog(owner.identity)
+        let friends: Set = [owner.identity, stranger.identity]
+        let comment = try envelope(SyncTestBody(text: "me too"), by: ada, kind: .comment, scope: scope)
+        #expect(Recipients.of(comment, me: ada.identity, book: book, friends: friends)
+                == [owner.identity, bea.identity].sorted())
+        // Not their friend, with or without their old friends list: the owner only.
+        let outside = try envelope(SyncTestBody(text: "hello"), by: stranger, kind: .comment, scope: scope)
+        #expect(Recipients.of(outside, me: stranger.identity, book: book, friends: [ada.identity]) == [owner.identity])
+        #expect(Recipients.of(outside, me: stranger.identity, book: CircleBook(), friends: [ada.identity])
+                == [owner.identity])
+        // The owner's own comment goes to their friends, as their posts do.
+        let own = try envelope(SyncTestBody(text: "thanks"), by: owner, kind: .comment, scope: scope)
+        #expect(Recipients.of(own, me: owner.identity, book: book, friends: [ada.identity]) == [ada.identity])
+    }
+
+    /// A nudge about a public log: from its owner about anything, from anyone else only about an
+    /// answer, and only when the log is mine or a friend's.
+    @Test func nudgesAboutAPublicLog() throws {
+        var book = CircleBook()
+        book.apply(try rosterRecord(owner, FriendsCircle.id(of: owner.identity), [owner, ada], kind: .friends,
+                                    nonce: nil).0)
+        func plausible(_ kind: RecordKind, from sender: IdentityHash, log: IdentityHash, me: IdentityHash) -> Bool {
+            SyncFeature.nudgeIsPlausible(scope: .publicLog(log), kind: kind, sender: sender, me: me, book: book)
+        }
+        let (o, a, b, s) = (owner.identity, ada.identity, bea.identity, stranger.identity)
+        #expect(plausible(.post, from: o, log: o, me: a))
+        for kind in [RecordKind.comment, .reaction, .retract] {
+            #expect(plausible(kind, from: s, log: o, me: o), "an answer to me")
+            #expect(plausible(kind, from: b, log: o, me: a), "an answer to my friend")
+            #expect(!plausible(kind, from: b, log: o, me: s), "an answer to someone I don't know")
+        }
+        for kind in [RecordKind.post, .profile, .groupCard] {
+            #expect(!plausible(kind, from: s, log: o, me: o))
+            #expect(!plausible(kind, from: b, log: o, me: a))
+        }
+    }
+
+    /// I never ask myself for my own public log.
+    @Test func myPublicLogIsFetchedFromMyFriendsOnly() {
+        var state = SyncFeature.State(me: owner.identity)
+        state.friends = [ada.identity]
+        #expect(SyncFeature.servers(of: .publicLog(owner.identity), state: state) == [ada.identity])
+        #expect(SyncFeature.servers(of: .publicLog(bea.identity), state: state) == [bea.identity, ada.identity])
+    }
+
     // MARK: - Receive
 
     @Test func inlineRecordFromANonMemberIsDroppedAndNotStored() async throws {

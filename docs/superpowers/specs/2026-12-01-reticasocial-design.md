@@ -107,7 +107,7 @@ Rosters are distributed to their members. That is what lets a member see the fri
 Publishing a record:
 
 1. Sign it, store it, show it.
-2. Work out the recipients: the circle's roster minus me; for `direct`, the other person; for `public`, my friends (followers are a later plan).
+2. Work out the recipients: the circle's roster minus me; for `direct`, the other person; for `public`, my friends (followers are a later plan), or for my answer in someone else's public log, them and, if I am their friend, their other friends.
 3. For each recipient, send one packet to their `reticasocial.sync` destination. The packet holds the whole record if it fits (**inline**), otherwise a **nudge**: scope, record id, sender, signature. Each is signed for that recipient, as Nbhd's nudge v2 is.
 4. Recipients with no known path are queued; a path request goes out; the queue drains on `pathLearned`, on reconnect and on launch.
 
@@ -122,7 +122,7 @@ Pulling (anti-entropy), over a Link with identify, request path `reticasocial/sy
 - Reply: the records I lack, capped under 1 MB.
 - Runs after a nudge, when a peer becomes reachable, when the transport comes online, and every 10 minutes while in the foreground.
 
-**Authorization, the one rule that must hold.** A node serves a record to an identified requester only if the record's scope is `public`, or the requester is in the newest roster the node holds for that circle, or the requester is a party to that `direct` scope. A node accepts a record only if its signature verifies and its author may write to its scope: the owner for a Friends circle or a roster; any roster member for a group; the author for their own public log; either party for `direct`. Unidentified Links get public records only.
+**Authorization, the one rule that must hold.** A node serves a record to an identified requester only if the record's scope is `public`, or the requester is in the newest roster the node holds for that circle, or the requester is a party to that `direct` scope. A node accepts a record only if its signature verifies and its author may write to its scope: the owner for a Friends circle or a roster; any roster member for a group; the author for their own public log, where anyone else may only comment, react, or take back their own comment (changed 2026-12-16); either party for `direct`. Unidentified Links get public records only.
 
 ### Feed
 

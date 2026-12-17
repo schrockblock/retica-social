@@ -55,12 +55,10 @@ repeats are refused with a reason (`addingTrimsPutsNewestFirstAndRefusesWhatCann
 - The list not loaded at launch: `theListSurvivesARestart` fails. My own words hidden too: the
   comment test fails.
 
-## Known issue found here
+## Found here
 
-A friend's comment or reaction on my Public post never reaches me, and they are told it wasn't
-saved. Only a public log's owner may write to it (`Authorization.mayWrite`), while the design sends a
-comment to the post's audience. Not caused by hidden words. Recorded in
-`PostScenarios.aFriendsCommentAndReactionOnMyPublicPostReachMe`.
+A friend's comment or reaction on my Public post never reached me. Not caused by hidden words; fixed
+the same day (`post-scenarios.md`, "Closed").
 
 ## Gaps
 

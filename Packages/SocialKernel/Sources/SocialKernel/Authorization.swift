@@ -3,7 +3,8 @@ import Foundation
 /// The one rule that must hold: a record is served only to a reader allowed by `mayRead`, and
 /// accepted only if `mayWrite` holds. Both are pure over the circles I hold.
 public enum Authorization {
-    /// What a member who is not the owner may write in a `friends` or `personal` circle.
+    /// Answers to a post: what a member who is not the owner may write in a `friends` or `personal`
+    /// circle, and anyone in someone else's public log.
     public static let memberAnswerKinds: Set<RecordKind> = [.comment, .reaction, .retract]
 
     /// Whether `reader` may be served records in `scope`.
@@ -46,7 +47,9 @@ public enum Authorization {
 
     /// Whether `record`'s author may write to its scope. The envelope was verified when it was made.
     ///
-    /// - `publicLog(a)`: only `a`. A `groupCard` only with a valid `GroupPointer` body.
+    /// - `publicLog(a)`: `a` writes any kind that belongs there, a `groupCard` only with a valid
+    ///   `GroupPointer` body. Anyone else writes only answers (`memberAnswerKinds`): a Public post's
+    ///   audience is anyone. As below, whether a retract removes anything is the fold's rule.
     /// - `direct(a, b)`: `a` or `b`. An `invite` only with a valid `GroupPointer` body.
     /// - `groupCard` anywhere but a public log, `invite` anywhere but a direct scope, and `join`
     ///   or `ban` anywhere but an `open` circle: refused.
@@ -69,7 +72,7 @@ public enum Authorization {
         }
         switch record.scope {
         case let .publicLog(owner):
-            guard record.author == owner else { return false }
+            guard record.author == owner else { return memberAnswerKinds.contains(record.kind) }
             switch record.kind {
             case .groupCard: return hasValidPointer(record)
             case .invite: return false

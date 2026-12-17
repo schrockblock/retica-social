@@ -116,11 +116,7 @@ import SocialNotify
             #expect(s.ada.groupPageTexts(s.group).contains("My spoiler post"))
         }
         // Only Ada's phone hides it.
-        withKnownIssue("A comment on someone else's Public post is refused: PostScenarios.aFriendsCommentAndReactionOnMyPublicPostReachMe.") {
-            #expect(s.bob.feedItem(post)?.comments.count == 3)
-        } when: {
-            place == .everyone
-        }
+        #expect(s.bob.feedItem(post)?.comments.count == 3)
         #expect(s.bob.sees(mine))
         s.ada.unhide("spoiler")
         await s.world.settle()

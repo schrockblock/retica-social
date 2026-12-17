@@ -59,6 +59,26 @@ pull, reader offline, author offline); what is done (post, comment, reaction, de
 | delete (retract) my post | me | removed for every friend who had it, and for me | n/a | `aRetractRemovesThePostForEveryoneWhoHadIt` |
 | retract by someone else | | | | none here: `Authorization.mayWrite` lets a member write a `retract` in my Friends circle (to take back their own comment or reaction); whether it removes anything is the feed fold's rule, own records only, covered by `FeedFoldTests` |
 
+### Answers to a Public post (added 2026-12-16)
+
+Tests: `PublicAnswerScenarios`. Dimensions: who answers, how the answer travels, what is done.
+
+| Who answers | short (inline) | long (nudge and pull) | Reaches | Test |
+|---|---|---|---|---|
+| a friend | yes | yes | me and my other friends at once, still there after a restart; not the answerer's own friends | `aFriendsAnswerReachesMeAndMyFriendsAndStays` |
+| a stranger who opened my profile | yes | yes | me at once; anyone else when they next fetch my posts | `aStrangersAnswerReachesMeAndWhoeverFetchesMyPosts` |
+| someone I blocked | hidden from me, and they are not told | none: same filter | n/a | `aBlockedPersonsAnswerIsNotShownToMe` |
+| a friend, while I am offline | on my return | none: as online | me | `anAnswerMadeWhileIAmOfflineArrivesOnReturn` |
+| me | none: my own public log, as my posts | none | my friends | `anAnswerInAPublicLogGoesToItsOwnerAndTheirFriendsNotMine` |
+
+| What | Result | Test |
+|---|---|---|
+| comment, reaction | shown | the rows above |
+| taking back a comment or reaction | gone for everyone who had it | `anAnswerTakenBackLeavesEverywhere` |
+| a post in my name, or deleting my post | refused; my post stays | `nobodyElseCanPostInMyNameOrRemoveWhatIWrote` |
+| any other kind | refused | `AuthorizationTests.mayWrite` |
+| banner | a friend's, yes; a stranger's, none | `aFriendsAnswerHasABannerAndAStrangersHasNone` |
+
 ### My own post after a restart (added 2026-12-15)
 
 Dimension: whom I know when I post. Every row is run for a Friends and a Public post, with my own
@@ -78,6 +98,7 @@ comment and reaction on it, then a relaunch.
 | What | Bound | Test |
 |---|---|---|
 | three Friends posts with no friends, across a relaunch | nothing sent; one Friends list written | `costGuardFriendsPostsWithNoFriendsSendNothingAndWriteOneList` |
+| one short answer to a Public post, N friends of its author (N = 1, 3, 5) | exactly N deliveries, no pulls | `costGuardOneShortAnswerIsOneDeliveryEachAndNoPulls` |
 | one short Friends post, N friends (N = 1, 3, 5) | exactly N deliveries, no pulls | `costGuardOneShortFriendsPostIsNDeliveriesAndNoPulls` |
 
 ## Mutation runs (2026-12-01)
@@ -96,6 +117,19 @@ before and after.
 ## Known issues
 
 None open.
+
+### Closed: a comment or reaction on someone else's Public post reached no one (2026-12-16)
+
+Three faults, each enough alone. `Authorization.mayWrite` let only the owner write to a public log,
+so the answer was refused and its author told it wasn't saved. `Recipients.of` would have sent it to
+the answerer's friends, not to the post's author and theirs. `SyncFeature.nudgeIsPlausible` ignored a
+nudge about a public log from anyone but its owner, so a long comment would never have been fetched.
+Now anyone may write `comment`, `reaction` and `retract` there, and nothing else.
+
+Checked against broken code: before the fix all the scenarios fail except
+`nobodyElseCanPostInMyNameOrRemoveWhatIWrote`, the guard. With anyone allowed to write anything,
+blocks ignored and answers also sent to the answerer's friends, that guard, the blocked test and the
+friend's-answer test fail.
 
 ### Closed: a Friends post made with no friends vanished at the next launch (2026-12-15)
 
@@ -135,3 +169,10 @@ rows for both friends and personal circles.
   I follow or am friends with. Recorded, not asserted either way.
 - What happens when a post cannot be stored is in `save-failure-scenarios.md`.
 - Relaunch is covered for my own posts only. No clock skew or live-mesh run.
+- Anyone who has my ID may answer my Public posts. I can block them; I cannot delete their comment
+  for everyone, nor close a post to comments.
+- My reply to a stranger under my Public post is sent to my friends only; the stranger sees it when
+  they next open my profile.
+- An answer needs its author's phone (or someone holding it) and mine to meet. I do not ask friends
+  for answers I missed; the author's phone keeps trying to deliver.
+- A phone with the version before this one still refuses other people's answers on Public posts.

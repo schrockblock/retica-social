@@ -6,7 +6,9 @@ import SocialStore
 
 /// Who a published record goes to.
 public enum Recipients {
-    /// - `publicLog`: my friends (followers are a later plan).
+    /// - `publicLog`: mine, my friends (followers are a later plan). Someone else's, where I can only
+    ///   answer a post: its owner and, when I am their friend and so hold their Friends roster, their
+    ///   other friends.
     /// - `direct`: the other party.
     /// - `circle`: its participants (`CircleBook.participants(of:)`: the roster's members, or for an
     ///   `open` circle everyone joined and not banned); a `roster` record also goes to the members
@@ -19,6 +21,10 @@ public enum Recipients {
                           limits: SpreadLimits = .standard) -> [IdentityHash] {
         var out: Set<IdentityHash>
         switch record.scope {
+        case let .publicLog(owner) where owner != me:
+            let theirFriends = book.participants(of: FriendsCircle.id(of: owner))
+            out = theirFriends.contains(me) ? theirFriends : []
+            out.insert(owner)
         case .publicLog:
             out = friends
         case .direct:
@@ -1322,12 +1328,15 @@ public struct SyncFeature {
     /// Whether a nudge from `sender` about `scope` could name a record I may receive. A circle I do
     /// not know yet is plausible: the nudge may name the roster that adds me. So is a roster from
     /// the owner of a circle that dropped me: it may add me again. A known open circle: when I take
-    /// part in it or am joining it (`joining`); anyone may write there.
+    /// part in it or am joining it (`joining`); anyone may write there. A public log: from its owner,
+    /// or about an answer from anyone when the log is mine or a friend's.
     static func nudgeIsPlausible(scope: SocialKernel.Scope, kind: RecordKind, sender: IdentityHash, me: IdentityHash,
                                  book: CircleBook, joining: Set<CircleID> = []) -> Bool {
         switch scope {
         case let .publicLog(author):
-            return sender == author
+            if sender == author { return true }
+            return Authorization.memberAnswerKinds.contains(kind)
+                && (author == me || book.participants(of: FriendsCircle.id(of: author)).contains(me))
         case .direct:
             return Authorization.mayRead(scope, reader: me, book: book)
                 && Authorization.mayRead(scope, reader: sender, book: book)
@@ -1368,7 +1377,7 @@ public struct SyncFeature {
     }
 
     /// Who may serve `scope` to me: its participants other than me (circle), the other party
-    /// (direct), the author then my friends (public log).
+    /// (direct), the author then my friends (public log). Never me.
     static func servers(of scope: SocialKernel.Scope, state: State) -> [IdentityHash] {
         switch scope {
         case let .circle(id):
@@ -1377,7 +1386,7 @@ public struct SyncFeature {
             guard let parties = scope.parties else { return [] }
             return [parties.low, parties.high].filter { $0 != state.me }
         case let .publicLog(author):
-            return [author] + state.friends.subtracting([author, state.me]).sorted()
+            return [author].filter { $0 != state.me } + state.friends.subtracting([author, state.me]).sorted()
         }
     }
 
