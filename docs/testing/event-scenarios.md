@@ -281,5 +281,6 @@ What these scenarios do not cover, and limits accepted with their size.
   these are starved and a scenario can take many times longer than usual (above). This affects
   every `AppWorld` suite, and may be part of why the timing-sensitive tests flake under load. Run
   the scenarios on a quiet machine, or set `TASK_MEGA_YIELD_COUNT` lower; not changed here.
-- **Run time.** The lifecycle scenario takes about 9 minutes for its 15 cases (the large public
-  group lets reconciliation run after every step); `EventScenarios` as a whole about 10.5 minutes.
+- **Run time.** On a quiet machine, inside the whole target, the lifecycle scenario's 15 cases took
+  168 s and `EventScenarios` 251 s. These set the target's wall time, which was 251 s. Under heavy
+  load the lifecycle alone took about 9 minutes.
