@@ -8,15 +8,19 @@ public struct PostBody: Codable, Equatable, Sendable {
     /// The post's photos. Left out of the JSON when empty, and empty when the JSON has no `media`
     /// key, so a text post's signed bytes are what they were before photos.
     public var media: [MediaItem]
+    /// What makes the post an event. Left out of the JSON when nil, and nil when the JSON has no
+    /// `event` key, so an ordinary post's signed bytes are what they were before events.
+    public var event: EventDetails?
 
-    public init(text: String, blobs: [Data] = [], media: [MediaItem] = []) {
+    public init(text: String, blobs: [Data] = [], media: [MediaItem] = [], event: EventDetails? = nil) {
         self.text = text
         self.blobs = blobs
         self.media = media
+        self.event = event
     }
 
     private enum CodingKeys: String, CodingKey {
-        case text, blobs, media
+        case text, blobs, media, event
     }
 
     public init(from decoder: any Decoder) throws {
@@ -24,6 +28,7 @@ public struct PostBody: Codable, Equatable, Sendable {
         text = try container.decode(String.self, forKey: .text)
         blobs = try container.decode([Data].self, forKey: .blobs)
         media = try container.decodeIfPresent([MediaItem].self, forKey: .media) ?? []
+        event = try container.decodeIfPresent(EventDetails.self, forKey: .event)
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -33,18 +38,23 @@ public struct PostBody: Codable, Equatable, Sendable {
         if !media.isEmpty {
             try container.encode(media, forKey: .media)
         }
+        if let event {
+            try container.encode(event, forKey: .event)
+        }
     }
 
-    /// Whether a post with this text and these photos may be published: it has text or a photo;
-    /// its text, trimmed, is within `textLimit`, or is empty when there is a photo; it has at most
-    /// `limits.maxPhotos` photos; every photo is valid.
-    public static func isValid(text: String, media: [MediaItem], limits: MediaLimits) -> Bool {
+    /// Whether a post with this text, these photos and this event may be published: it has text,
+    /// a photo or an event; its text, trimmed, is within `textLimit`, or is empty when there is a
+    /// photo or an event; it has at most `limits.maxPhotos` photos; every photo is valid; its
+    /// event, if any, is valid (`EventDetails.isValid`).
+    public static func isValid(text: String, media: [MediaItem], event: EventDetails? = nil, limits: MediaLimits) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
-            guard !media.isEmpty else { return false }
+            guard !media.isEmpty || event != nil else { return false }
         } else {
             guard textLimit.contains(trimmed.count) else { return false }
         }
+        if let event, !event.isValid { return false }
         return media.count <= limits.maxPhotos && media.allSatisfy(\.isValid)
     }
 

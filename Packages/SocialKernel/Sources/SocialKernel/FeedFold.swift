@@ -18,11 +18,13 @@ public struct FeedItem: Equatable, Sendable, Identifiable {
     /// The post's photos, in the order the author picked them. Empty for a text post, and for a
     /// post whose photos were not valid (see `FeedFold`).
     public var media: [MediaItem]
+    /// The event this post is, with its answers and changes; nil for an ordinary post.
+    public var event: FeedEvent?
 
     public init(
         id: RecordID, author: IdentityHash, scope: Scope, text: String, sortTime: UInt64,
         comments: [FeedComment] = [], reactions: [String: Int] = [:], myReaction: String? = nil,
-        media: [MediaItem] = []
+        media: [MediaItem] = [], event: FeedEvent? = nil
     ) {
         self.id = id
         self.author = author
@@ -33,6 +35,7 @@ public struct FeedItem: Equatable, Sendable, Identifiable {
         self.reactions = reactions
         self.myReaction = myReaction
         self.media = media
+        self.event = event
     }
 }
 
@@ -169,6 +172,19 @@ public enum FeedFold {
             item.comments.removeAll { $0.author != me && words.match($0.text) }
             return item
         }
+    }
+
+    /// The events still to come or under way: posts with an event that is not cancelled and not
+    /// over at `now` (`EventDetails.over(in:)` in `calendar`), soonest start first, ties by id.
+    public static func upcoming(in items: [FeedItem], now: Date, calendar: Calendar) -> [FeedItem] {
+        items
+            .compactMap { item -> (start: UInt64, item: FeedItem)? in
+                guard let event = item.event, !event.cancelled,
+                      now < event.details.over(in: calendar) else { return nil }
+                return (event.details.start, item)
+            }
+            .sorted { $0.start != $1.start ? $0.start < $1.start : $0.item.id < $1.item.id }
+            .map(\.item)
     }
 
     /// The person's own posts, in feed order.

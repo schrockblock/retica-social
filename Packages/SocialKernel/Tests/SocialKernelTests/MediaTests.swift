@@ -36,6 +36,15 @@ func mediaItem(seed: UInt8 = 1, tiers: [String] = ["thumb", "screen", "full"]) -
         #expect(String(decoding: bytes, as: UTF8.self) == #"{"blobs":[],"text":"Hello / world"}"#)
     }
 
+    /// The literals are what the encoder gave before events existed (captured on the commit before
+    /// `PostBody.event`): an ordinary post's signed bytes must never change.
+    @Test func ordinaryPostsSignTheSameBytesAsBeforeEvents() throws {
+        let text = try CanonicalJSON.encode(PostBody(text: "Tea at four / bring cups"))
+        #expect(String(decoding: text, as: UTF8.self) == #"{"blobs":[],"text":"Tea at four / bring cups"}"#)
+        let photo = try CanonicalJSON.encode(PostBody(text: "One photo", media: [mediaItem(seed: 1, tiers: ["thumb"])]))
+        #expect(String(decoding: photo, as: UTF8.self) == #"{"blobs":[],"media":[{"h":1920,"ph":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB","tiers":[{"hash":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=","name":"thumb","size":1000,"type":"image/jpeg"}],"w":2560}],"text":"One photo"}"#)
+    }
+
     @Test func aPostWithoutMediaKeyDecodes() throws {
         let old = Data(#"{"blobs":[],"text":"Hello"}"#.utf8)
         let body = try JSONDecoder().decode(PostBody.self, from: old)

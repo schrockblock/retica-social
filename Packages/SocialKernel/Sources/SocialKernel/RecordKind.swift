@@ -20,4 +20,8 @@ public enum RecordKind: String, Codable, Sendable, CaseIterable {
     case groupCard
     /// "Join this public group", in the two-person scope with the invitee (`GroupPointer`).
     case invite
+    /// "I'm going", "Can't go", or taking that back, in the event post's scope (`RSVPBody`).
+    case rsvp
+    /// The host changes or cancels their event, in the post's scope (`EventEditBody`).
+    case eventEdit
 }
