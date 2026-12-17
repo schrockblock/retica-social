@@ -2,7 +2,7 @@ import Foundation
 import Testing
 import ComposableArchitecture
 import SocialKernel
-import SocialNotify
+@testable import SocialNotify
 @testable import SocialFeatures
 
 /// The notification snapshot the app writes for the extension: the builder's rules, the app writing
@@ -454,4 +454,183 @@ func judge(_ row: NotifyJudgeCase) throws {
         default: try sign(dan, PostBody(text: "Hi"), .post, .publicLog(dan.identity))
         }
         #expect(NotifyJudge.decide(.inline(recordJSON: record.bytes), snapshot: snapshot) == row.expected)
+}
+
+// MARK: - Events
+
+/// The snapshot's `going` list, built from hand-made `FeedItem`s (not the fold), and real
+/// SocialKernel event records judged against it. Times: S = Sat 19 Dec 2026 22:00 UTC.
+@Suite struct EventNotifySnapshotTests {
+    static let start: UInt64 = 1_797_717_600
+    static let tokyo: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Asia/Tokyo")!
+        return calendar
+    }()
+    static let utc: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "UTC")!
+        return calendar
+    }()
+    static let me = IdentityHash(unchecked: Data(repeating: 0x0A, count: 16))
+    static let ada = IdentityHash(unchecked: Data(repeating: 0xAD, count: 16))
+    static let bob = IdentityHash(unchecked: Data(repeating: 0xB0, count: 16))
+
+    static func item(_ byte: UInt8, by author: IdentityHash = ada, title: String = "Potluck", start: UInt64 = start,
+                     end: UInt64? = nil, cancelled: Bool = false, answer: RSVPBody.Answer = .going) -> FeedItem {
+        FeedItem(id: RecordID(unchecked: Data(repeating: byte, count: 32)), author: author, scope: .publicLog(author),
+                 text: "", sortTime: start,
+                 event: FeedEvent(details: EventDetails(title: title, start: start, end: end), cancelled: cancelled,
+                                  myAnswer: answer))
+    }
+
+    static func build(_ items: [FeedItem], now: UInt64? = nil, calendar: Calendar? = utc) -> NotifySnapshot {
+        NotifySnapshotBuilder.build(
+            me: me, friends: [], blocked: [], requesters: [], people: People(), book: CircleBook(), hidden: [],
+            myPosts: [], keys: [:], feedItems: items, limits: SpreadLimits(),
+            now: now.map { Date(timeIntervalSince1970: TimeInterval($0)) }, calendar: calendar)
+    }
+
+    @Test func goingListsOnlyEventsIAmGoingToThatAreNotCancelledOrOver() {
+        let now = Self.start - 3_600
+        let ahead = Self.item(0x01, title: "Potluck")
+        let underWay = Self.item(0x02, by: Self.bob, title: "Walk", start: now - 60, end: now + 1)
+        let items = [
+            ahead, underWay,
+            Self.item(0x03, cancelled: true),
+            Self.item(0x04, answer: .cantGo),
+            Self.item(0x05, answer: .none),
+            Self.item(0x06, start: now - 60, end: now),              // over exactly now
+            Self.item(0x07, start: now - 60, end: now - 1),          // over
+            FeedItem(id: RecordID(unchecked: Data(repeating: 0x08, count: 32)), author: Self.ada,
+                     scope: .publicLog(Self.ada), text: "Just a post", sortTime: Self.start),
+        ]
+        let snapshot = Self.build(items, now: now)
+        #expect(snapshot.going == [
+            ahead.id.hex: .init(host: Self.ada.bytes, title: "Potluck"),
+            underWay.id.hex: .init(host: Self.bob.bytes, title: "Walk"),
+        ])
+    }
+
+    @Test func goingIsNilWhenIAmGoingToNothing() {
+        #expect(Self.build([Self.item(0x01, answer: .cantGo)], now: Self.start).going == nil)
+        #expect(Self.build([], now: Self.start).going == nil)
+    }
+
+    /// With no end, an event is over at midnight in my calendar: in Tokyo (UTC+9) an event at
+    /// 23:30 is over 30 minutes later, while in UTC the same moment is mid-afternoon.
+    @Test func withNoEndItIsOverAtMidnightInMyCalendar() {
+        let tokyoMidnight: UInt64 = 1_797_692_400          // 2026-12-19 15:00 UTC = 20 Dec 00:00 Tokyo
+        let utcMidnight: UInt64 = 1_797_724_800            // 2026-12-20 00:00 UTC
+        let late = Self.item(0x01, start: tokyoMidnight - 1_800)
+        func listed(_ now: UInt64, _ calendar: Calendar) -> Bool {
+            Self.build([late], now: now, calendar: calendar).going?[late.id.hex] != nil
+        }
+        #expect(listed(tokyoMidnight - 1, Self.tokyo))
+        #expect(!listed(tokyoMidnight, Self.tokyo))
+        #expect(listed(tokyoMidnight, Self.utc))
+        #expect(listed(utcMidnight - 1, Self.utc))
+        #expect(!listed(utcMidnight, Self.utc))
+    }
+
+    /// Without `now` and `calendar`, the builder reads the clock and calendar dependencies, so
+    /// `AppFeature` passes nothing new.
+    @Test func theClockAndCalendarDefaultToTheDependencies() {
+        let tokyoMidnight: UInt64 = 1_797_692_400
+        let late = Self.item(0x01, start: tokyoMidnight - 1_800)
+        for (now, expected) in [(tokyoMidnight - 1, true), (tokyoMidnight, false)] {
+            let snapshot = withDependencies {
+                $0.date.now = Date(timeIntervalSince1970: TimeInterval(now))
+                $0.calendar = Self.tokyo
+            } operation: {
+                Self.build([late], now: nil, calendar: nil)
+            }
+            #expect((snapshot.going?[late.id.hex] != nil) == expected, "now \(now)")
+        }
+    }
+
+    // MARK: SocialNotify's event rules agree with EventDetails.isValid
+
+    static let titles = [
+        "P", String(repeating: "t", count: 80), "", String(repeating: "t", count: 81), " P", "P ", "P\n",
+        "\u{00A0}P", "P\u{2028}", "Pot\nluck", "Pot\u{7}luck", "\u{7F}x", "Pot\u{200D}luck", "Pot\u{200B}luck",
+        "e\u{301}", "👨‍👩‍👧", String(repeating: "👍", count: 80), String(repeating: "👍", count: 81),
+        String(repeating: "e\u{301}", count: 80), String(repeating: "e\u{301}", count: 81),
+    ]
+    static let places: [String?] = [
+        nil, "x", String(repeating: "p", count: 120), String(repeating: "p", count: 121), "", " ", " x", "x\t",
+        "a\u{85}b", "a\u{1}b", "Elm St garden",
+    ]
+    static let ends: [UInt64?] = [nil, start, start + 1, start - 1, 0]
+
+    @Test func notifyEventAgreesWithEventDetailsOnEverySample() throws {
+        var checked = 0, valid = 0
+        func check(_ title: String, _ start: UInt64, _ end: UInt64?, _ place: String?) throws {
+            let details = EventDetails(title: title, start: start, end: end, place: place)
+            let kernel = details.isValid
+            #expect(NotifyEvent.isValid(title: title, start: start, end: end, place: place) == kernel,
+                    "\(title.debugDescription) \(start) \(String(describing: end)) \(String(describing: place?.debugDescription))")
+            // And through the JSON the record carries.
+            let json = try JSONDecoder().decode(PacketJSONValue.self, from: JSONEncoder().encode(details))
+            #expect((NotifyEvent(json) != nil) == kernel, "json \(title.debugDescription)")
+            checked += 1
+            if kernel { valid += 1 }
+        }
+        for title in Self.titles { try check(title, Self.start, nil, nil) }
+        for place in Self.places { try check("Potluck", Self.start, nil, place) }
+        for end in Self.ends { try check("Potluck", Self.start, end, "Elm St garden") }
+        try check("Potluck", 0, nil, nil)
+        try check("Potluck", .max, nil, nil)
+        // Both sides are exercised.
+        #expect(valid > 5 && checked - valid > 5)
+    }
+
+    /// JSON SocialKernel cannot decode as `EventDetails` makes no event in SocialNotify either.
+    @Test(arguments: [
+        #"{"title":"P","start":1}"#, #"{"title":"P","start":1,"place":null,"end":null}"#,
+        #"{"title":"P","start":-1}"#, #"{"title":"P","start":1.5}"#, #"{"title":"P","start":"1"}"#,
+        #"{"title":7,"start":1}"#, #"{"title":"P"}"#, #"{"start":1}"#, #"{"title":"P","start":1,"end":"2"}"#,
+        #"{"title":"P","start":1,"place":5}"#, #"{"title":"P","start":1,"end":2,"extra":true}"#, #""P""#,
+    ])
+    func malformedJSONAgrees(_ json: String) throws {
+        let data = Data(json.utf8)
+        let kernel = (try? JSONDecoder().decode(EventDetails.self, from: data))?.isValid ?? false
+        let notify = NotifyEvent(try JSONDecoder().decode(PacketJSONValue.self, from: data)) != nil
+        #expect(notify == kernel)
+    }
+
+    // MARK: Real records, judged against the built snapshot
+
+    @Test func realEventRecordsBannerOnlyFromTheHost() throws {
+        let me = Signer.ephemeral(), ada = Signer.ephemeral(), bob = Signer.ephemeral()
+        let scope = SocialKernel.Scope.publicLog(ada.identity)
+        func sign<B: Codable & Equatable & Sendable>(_ signer: Signer, _ body: B, _ kind: RecordKind) throws -> Data {
+            try #require(RecordEnvelope(try signer.sign(body, kind: kind, scope: scope, issuedAt: 1_800_000_000_000))).bytes
+        }
+        var people = People()
+        people.add([try #require(RecordEnvelope(try ada.sign(ProfileBody(displayName: "Ada"), kind: .profile,
+                                                             scope: scope, issuedAt: 1)))])
+        let details = EventDetails(title: "Potluck", start: Self.start, place: "Elm St garden")
+        let post = try #require(RecordEnvelope(try ada.sign(PostBody(text: "Bring a dish", event: details), kind: .post,
+                                                            scope: scope, issuedAt: 1_800_000_000_000)))
+        let item = FeedItem(id: post.id, author: ada.identity, scope: scope, text: "Bring a dish", sortTime: Self.start,
+                            event: FeedEvent(details: details, myAnswer: .going))
+        let snapshot = NotifySnapshotBuilder.build(
+            me: me.identity, friends: [ada.identity], blocked: [], requesters: [], people: people, book: CircleBook(),
+            hidden: [], myPosts: [], keys: [:], feedItems: [item], limits: SpreadLimits(),
+            now: Date(timeIntervalSince1970: TimeInterval(Self.start - 3_600)), calendar: Self.utc)
+        func judge(_ record: Data) -> NotifyDecision {
+            NotifyJudge.decide(.inline(recordJSON: record), snapshot: snapshot,
+                               timeZone: TimeZone(identifier: "America/New_York")!, locale: Locale(identifier: "en_GB"))
+        }
+        let day = "Sat 19 Dec at 17:00"
+        #expect(judge(post.bytes) == .banner(title: "Ada posted an event", body: "Potluck, \(day)"))
+        let changed = EventDetails(title: "Potluck at Six", start: Self.start, place: "Elm St garden")
+        #expect(judge(try sign(ada, EventEditBody(post: post.id, event: changed, cancelled: false), .eventEdit))
+                == .banner(title: "Ada changed Potluck at Six", body: "\(day), Elm St garden"))
+        #expect(judge(try sign(ada, EventEditBody(post: post.id, event: details, cancelled: true), .eventEdit))
+                == .banner(title: "Ada cancelled Potluck", body: day))
+        #expect(judge(try sign(bob, EventEditBody(post: post.id, event: changed, cancelled: true), .eventEdit)) == .silent)
+        #expect(judge(try sign(ada, RSVPBody(post: post.id, answer: .going), .rsvp)) == .silent)
+    }
 }

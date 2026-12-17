@@ -90,4 +90,36 @@ import Testing
         encoder.outputFormatting = [.sortedKeys]
         #expect(String(decoding: try encoder.encode(expected), as: UTF8.self) == json)
     }
+
+    /// A version-2 file written before `going` existed still loads, through the store, with no
+    /// events; an empty `going` is written as no key at all, so such a file is unchanged.
+    @Test func aFileWithoutGoingStillLoads() throws {
+        let directory = tempDirectory()
+        let store = NotifySnapshotStore(directory: directory)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let json = #"{"blocked":[],"circles":{},"friends":[],"keys":{},"me":"AAAAAAAAAAAAAAAAAAAAAQ==","myPosts":[],"names":{},"threads":[],"version":2}"#
+        try Data(json.utf8).write(to: store.url)
+        let loaded = try #require(store.load())
+        #expect(loaded.going == nil)
+        #expect(NotifySnapshot.currentVersion == 2)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        #expect(String(decoding: try encoder.encode(NotifySnapshot(me: loaded.me, going: [:])), as: UTF8.self) == json)
+    }
+
+    /// The `going` key's format is pinned: post id hex to the host (base64) and title.
+    @Test func goingIsPinnedAndRoundTrips() throws {
+        let json = #"{"blocked":[],"circles":{},"friends":[],"going":{"e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1":{"host":"AQEBAQEBAQEBAQEBAQEBAQ==","title":"Potluck"}},"keys":{},"me":"AAAAAAAAAAAAAAAAAAAAAQ==","myPosts":[],"names":{},"threads":[],"version":2}"#
+        var me = Data(repeating: 0, count: 16); me[15] = 1
+        let expected = NotifySnapshot(
+            me: me, going: [F.hex(Data(repeating: 0xE1, count: 32)): .init(host: Data(repeating: 1, count: 16),
+                                                                            title: "Potluck")])
+        #expect(try JSONDecoder().decode(NotifySnapshot.self, from: Data(json.utf8)) == expected)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        #expect(String(decoding: try encoder.encode(expected), as: UTF8.self) == json)
+        let store = NotifySnapshotStore(directory: tempDirectory())
+        #expect(try store.save(expected))
+        #expect(store.load() == expected)
+    }
 }

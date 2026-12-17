@@ -9,7 +9,8 @@ import Foundation
 /// lowercase hex in dictionary keys. JSON keys are FROZEN once shipped; bump `currentVersion` on
 /// any incompatible change (a snapshot of another version loads as nil, which gives "New activity").
 public struct NotifySnapshot: Codable, Equatable, Sendable {
-    /// 2: `CircleKind.open`, `CircleInfo.large` and `threads` (public groups).
+    /// 2: `CircleKind.open`, `CircleInfo.large` and `threads` (public groups). Later optional
+    /// fields (`hiddenWords`, `going`) keep 2, since a file without them still loads.
     public static let currentVersion = 2
 
     /// Mirrors SocialKernel's `CircleKind` raw values (SocialNotify cannot import SocialKernel).
@@ -63,9 +64,28 @@ public struct NotifySnapshot: Codable, Equatable, Sendable {
     /// written before it existed still loads.
     public var hiddenWords: [String]?
 
+    /// An event I said I am going to: who hosts it (posted it), so a change from anyone else is
+    /// ignored, and its current title.
+    public struct GoingInfo: Codable, Equatable, Sendable {
+        /// The host's 16-byte identity hash.
+        public var host: Data
+        public var title: String
+
+        public init(host: Data, title: String) {
+            self.host = host
+            self.title = title
+        }
+    }
+
+    /// Lowercase post id hex (32 bytes) to the event, for every event I am going to that is neither
+    /// cancelled nor over (when the app wrote the file), so "changed" and "cancelled" banners reach
+    /// only people going. Nil when there are none. Optional, so a file written before it existed
+    /// still loads and `currentVersion` stays 2.
+    public var going: [String: GoingInfo]?
+
     public init(me: Data, friends: [Data] = [], blocked: [Data] = [], names: [String: String] = [:],
                 circles: [String: CircleInfo] = [:], myPosts: [Data] = [], threads: [Data] = [],
-                keys: [String: Data] = [:], hiddenWords: [String] = []) {
+                keys: [String: Data] = [:], hiddenWords: [String] = [], going: [String: GoingInfo] = [:]) {
         self.version = Self.currentVersion
         self.me = me
         self.friends = friends
@@ -76,6 +96,7 @@ public struct NotifySnapshot: Codable, Equatable, Sendable {
         self.threads = threads
         self.keys = keys
         self.hiddenWords = hiddenWords.isEmpty ? nil : hiddenWords
+        self.going = going.isEmpty ? nil : going
     }
 }
 

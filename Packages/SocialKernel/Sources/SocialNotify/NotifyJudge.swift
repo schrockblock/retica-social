@@ -29,16 +29,23 @@ public enum NotifyDecision: Equatable, Sendable {
 ///   on a post in `threads`, "<Name> also commented in <Circle>"; nobody else's post;
 /// - invite to me (direct scope) from anyone not blocked: "<Name> invited you to <Group>", the
 ///   group named by the body's `GroupPointer` (silent when its id does not match owner and
-///   nonce), or "<Name> invited you to a group" for a nudge.
+///   nonce), or "<Name> invited you to a group" for a nudge;
+/// - a post with a valid event (`NotifyEvent`), inline: as a post above, with "posted an event"
+///   for "posted", and the body "<title>, <day and time>";
+/// - an event change, inline, from the host of an event the snapshot lists in `going`:
+///   "<Name> changed <new title>", body "<day and time>[, <place>]", or "<Name> cancelled
+///   <title>", body "<day and time>". A nudge, an `rsvp`, anyone else's change: silent.
 /// The body is the post or comment text (inline only, cut to `bodyLimit`), else empty.
 /// A post, comment or invitation whose text or group name has a hidden word is silent (a nudge
-/// carries no text to look in).
+/// carries no text to look in), as is an event whose title or place has one.
 /// Everything else is silent. No snapshot: "New activity" with no content, for anything that decoded.
 public enum NotifyJudge {
     public static let bodyLimit = 140
     public static let fallback = NotifyDecision.banner(title: "New activity", body: "")
 
-    public static func decide(_ packet: SyncPacket, snapshot: NotifySnapshot?) -> NotifyDecision {
+    /// `timeZone` and `locale` say how an event's day and time read (the phone's own by default).
+    public static func decide(_ packet: SyncPacket, snapshot: NotifySnapshot?,
+                              timeZone: TimeZone = .current, locale: Locale = .current) -> NotifyDecision {
         guard let snapshot else { return fallback }
         guard let item = PacketItem(packet) else { return .silent }
         let me = snapshot.me
@@ -65,20 +72,30 @@ public enum NotifyJudge {
         switch item.kind {
         case "post":
             let body: String
+            // "posted an event" for a post with a valid event. An invalid event is left out, as
+            // SocialKernel's fold leaves it out, and the post judges as an ordinary one. A nudge
+            // carries no body, so it cannot tell: "posted".
+            var posted = "posted"
             if let fields = item.body {
                 guard let text = fields["text"]?.string, !hidden.match(text) else { return .silent }
-                body = excerpt(text)
+                if let event = NotifyEvent(fields["event"]) {
+                    guard !hides(hidden, event.title, event.place) else { return .silent }
+                    posted = "posted an event"
+                    body = excerpt("\(event.title), \(when(event.start, timeZone: timeZone, locale: locale))")
+                } else {
+                    body = excerpt(text)
+                }
             } else {
                 body = ""
             }
             switch item.scope {
             case let .publicLog(owner):
                 guard owner == sender, isFriend else { return .silent }
-                return .banner(title: "\(name) posted", body: body)
+                return .banner(title: "\(name) \(posted)", body: body)
             case let .circle(id):
                 if id == friendsCircleID(of: sender) {
                     guard isFriend else { return .silent }
-                    return .banner(title: "\(name) posted", body: body)
+                    return .banner(title: "\(name) \(posted)", body: body)
                 }
                 // The snapshot lists every circle I have accepted. One it does not list is a
                 // group I have not accepted yet, have left, or never knew: no banner.
@@ -87,17 +104,17 @@ public enum NotifyJudge {
                     // A large public group: only my friends' posts. The snapshot lists it only
                     // when I take part, and lists no members.
                     guard isFriend else { return .silent }
-                    return .banner(title: "\(name) posted in \(circle.name)", body: body)
+                    return .banner(title: "\(name) \(posted) in \(circle.name)", body: body)
                 }
                 guard circle.members.contains(me) else { return .silent }
                 switch circle.kind {
                 case .group, .open:
                     // A public group at or below the large limit judges as a private group.
                     guard circle.members.contains(sender) else { return .silent }
-                    return .banner(title: "\(name) posted in \(circle.name)", body: body)
+                    return .banner(title: "\(name) \(posted) in \(circle.name)", body: body)
                 case .personal:
                     guard allowed else { return .silent }
-                    return .banner(title: "\(name) posted", body: body)
+                    return .banner(title: "\(name) \(posted)", body: body)
                 case .friends:
                     // Someone else's Friends circle: only its owner posts there.
                     return .silent
@@ -154,11 +171,45 @@ public enum NotifyJudge {
                 ? .banner(title: "\(name) sent you a friend request", body: "")
                 : .banner(title: "\(name) accepted your friend request", body: "")
 
+        case "eventEdit":
+            // Only to people going, only from the host, inline only: a nudge names no post (and
+            // has no body to show), so it is silent. The details must be valid, as the fold
+            // ignores an invalid edit.
+            guard let fields = item.body,
+                  let postHex = fields["post"]?.string, let post = Data(pushHex: postHex),
+                  post.count == 32, postHex == post.pushHex,
+                  let going = snapshot.going?[postHex], going.host == sender,
+                  let event = NotifyEvent(fields["event"]),
+                  case let .bool(cancelled)? = fields["cancelled"]
+            else { return .silent }
+            guard !hidden.match(going.title), !hides(hidden, event.title, event.place) else { return .silent }
+            let day = when(event.start, timeZone: timeZone, locale: locale)
+            if cancelled {
+                return .banner(title: "\(name) cancelled \(going.title)", body: day)
+            }
+            return .banner(title: "\(name) changed \(event.title)",
+                           body: excerpt(event.place.map { "\(day), \($0)" } ?? day))
+
         default:
-            // reaction, roster, retract, leave, unfriend, profile, join, ban, groupCard, and any
-            // kind added later.
+            // reaction, rsvp (the host sees the count; no banner per guest), roster, retract,
+            // leave, unfriend, profile, join, ban, groupCard, and any kind added later.
             return .silent
         }
+    }
+
+    /// Whether an event's title or place has a hidden word.
+    static func hides(_ hidden: HiddenWords, _ title: String, _ place: String?) -> Bool {
+        hidden.match(title) || place.map(hidden.match) == true
+    }
+
+    /// An event's start as a banner shows it: weekday, day, month and time in `timeZone`, in
+    /// `locale`'s order and clock ("Sat 19 Dec at 17:00" in en_GB, "Sat, Dec 19 at 5:00 PM" in en_US).
+    public static func when(_ start: UInt64, timeZone: TimeZone, locale: Locale) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = locale
+        formatter.timeZone = timeZone
+        formatter.setLocalizedDateFormatFromTemplate("EEEdMMMjmm")
+        return formatter.string(from: Date(timeIntervalSince1970: TimeInterval(start)))
     }
 
     /// An `open` circle the snapshot marks large (its members are not listed).

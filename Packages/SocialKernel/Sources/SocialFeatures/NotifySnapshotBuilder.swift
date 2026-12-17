@@ -24,11 +24,15 @@ import SocialNotify
 /// - `keys`: the public key, when known, of every friend and every co-member of a listed circle I
 ///   am in, so the extension can verify their nudges.
 /// - `hiddenWords`: the words I hide, so no banner shows a text that has one.
+/// - `going`: every event in `feedItems` I said I am going to that is neither cancelled nor over
+///   at `now` (`FeedFold.upcoming`), with its host (the post's author) and current title, so only
+///   the host's change or cancellation of one of them gives a banner.
 public enum NotifySnapshotBuilder {
     public static let myPostsLimit = 200
     public static let threadsLimit = 500
 
-    /// `limits` defaults to the `\.spreadLimits` dependency.
+    /// `limits` defaults to the `\.spreadLimits` dependency, `now` to `\.date.now` and `calendar`
+    /// to `\.calendar` (read only when some item is an event I am going to).
     public static func build(
         me: IdentityHash,
         friends: Set<IdentityHash>,
@@ -41,7 +45,9 @@ public enum NotifySnapshotBuilder {
         keys: [IdentityHash: Data],
         feedItems: [FeedItem] = [],
         hiddenWords: HiddenWords = HiddenWords(),
-        limits: SpreadLimits? = nil
+        limits: SpreadLimits? = nil,
+        now: Date? = nil,
+        calendar: Calendar? = nil
     ) -> NotifySnapshot {
         @Dependency(\.spreadLimits) var dependencyLimits
         let limits = limits ?? dependencyLimits
@@ -86,7 +92,23 @@ public enum NotifySnapshotBuilder {
             myPosts: myPosts.prefix(myPostsLimit).map(\.bytes),
             threads: threads(me: me, in: feedItems).map(\.bytes),
             keys: snapshotKeys,
-            hiddenWords: hiddenWords.entries)
+            hiddenWords: hiddenWords.entries,
+            going: going(in: feedItems, now: now, calendar: calendar))
+    }
+
+    /// The events in `items` I am going to that are neither cancelled nor over at `now` in
+    /// `calendar`, by post id hex. The clock and calendar dependencies are read only when needed.
+    static func going(in items: [FeedItem], now: Date?, calendar: Calendar?) -> [String: NotifySnapshot.GoingInfo] {
+        let mine = items.filter { $0.event?.myAnswer == .going }
+        guard !mine.isEmpty else { return [:] }
+        @Dependency(\.date.now) var dependencyNow
+        @Dependency(\.calendar) var dependencyCalendar
+        var going: [String: NotifySnapshot.GoingInfo] = [:]
+        for item in FeedFold.upcoming(in: mine, now: now ?? dependencyNow, calendar: calendar ?? dependencyCalendar) {
+            guard let event = item.event else { continue }
+            going[item.id.hex] = NotifySnapshot.GoingInfo(host: item.author.bytes, title: event.details.title)
+        }
+        return going
     }
 
     /// The posts in `items` I commented on, ordered by my newest comment on each (newest first,
