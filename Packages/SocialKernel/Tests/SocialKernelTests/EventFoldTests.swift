@@ -1,5 +1,5 @@
 import Foundation
-import SocialNotify
+import SocialNotify   // HiddenWords, for the hidden-words tests
 import Testing
 @testable import SocialKernel
 
@@ -23,9 +23,11 @@ import Testing
 /// | edit sequence              | one; two in either order; ties on issuedAt; cancel then un-cancel     |
 /// | edit validity              | valid; invalid change; invalid cancel                                 |
 /// | edit placement             | its post's scope; another scope; before its post; post with no event  |
-/// | edit retracted             | the latest by the host, so the earlier stands                         |
+/// | edit retracted             | the latest by the host, so the earlier stands; a cancellation (stays  |
+/// |                            | cancelled); a forged cancellation                                     |
 /// | changedSinceMyAnswer       | change of start, end, place after my going; title only; before my     |
-/// |                            | going; my cantGo; the host; no edits; cancel with no change           |
+/// |                            | going; my cantGo; the host; no edits; cancel with no change; issued   |
+/// |                            | before my going but delivered after it, and delivered before it       |
 /// | hidden words               | title, place, edited title; mine stay; none                           |
 /// | time zone / clock change   | an edited event's end of day over a DST change (`upcoming`)           |
 ///
@@ -76,14 +78,17 @@ import Testing
         try env(signer, .retract, RetractBody(target: target.id), target.scope, at: at)
     }
 
-    func fold(_ records: [RecordEnvelope], me reader: Signer? = nil) -> [FeedItem] {
-        FeedFold.items(me: (reader ?? me).identity, records: records.map { ($0, receivedAt: $0.issuedAt) },
+    /// Everything received at its own issuedAt unless `received` says otherwise.
+    func fold(_ records: [RecordEnvelope], me reader: Signer? = nil, received: [RecordID: UInt64] = [:]) -> [FeedItem] {
+        FeedFold.items(me: (reader ?? me).identity,
+                       records: records.map { ($0, receivedAt: received[$0.id] ?? $0.issuedAt) },
                        canRead: { _ in true })
     }
 
     /// The one post's event, failing (not trapping) when there is no post or no event.
-    func event(_ records: [RecordEnvelope], me reader: Signer? = nil) throws -> FeedEvent {
-        let items = fold(records, me: reader)
+    func event(_ records: [RecordEnvelope], me reader: Signer? = nil,
+               received: [RecordID: UInt64] = [:]) throws -> FeedEvent {
+        let items = fold(records, me: reader, received: received)
         #expect(items.count == 1)
         let item = try #require(items.first)
         return try #require(item.event)
@@ -399,6 +404,29 @@ import Testing
         #expect(try event([p, one, two, try retract(host, two, at: 40)]).details == first)
     }
 
+    /// Cancelling is final: the host retracting the cancelling change does not bring the event
+    /// back, in any arrival order. The retracted change's details no longer count.
+    @Test func retractingACancellationDoesNotUncancel() throws {
+        let p = try eventPost()
+        let moved = EventDetails(title: "Picnic", start: 1_100_000)
+        let earlier = try edit(p, moved, at: 15)
+        let cancel = try edit(p, EventDetails(title: "Picnic", start: 1_200_000), cancelled: true, at: 20)
+        let undo = try retract(host, cancel, at: 30)
+        for order in permutations([p, earlier, cancel, undo]) {
+            let e = try event(order)
+            #expect(e.cancelled)
+            #expect(e.details == moved)
+        }
+    }
+
+    /// Only the host's own cancellation counts, retracted or not.
+    @Test func aRetractedForgedCancellationStillDoesNothing() throws {
+        let p = try eventPost(scope: group)
+        let forged = try edit(bob, p, picnic, cancelled: true, at: 20)
+        let e = try event([p, forged, try retract(bob, forged, at: 30)])
+        #expect(!e.cancelled)
+    }
+
     // MARK: changedSinceMyAnswer
 
     @Test(arguments: [
@@ -438,6 +466,22 @@ import Testing
         renamed.title = "Potluck"
         let records = [p, try edit(p, moved, at: 20), try answer(me, p, .going, at: 30), try edit(p, renamed, at: 40)]
         #expect(try !event(records).changedSinceMyAnswer)
+    }
+
+    /// The spec's failure case: the host moved the time offline (issued at 25), I said I was going
+    /// at 30 having seen the old time, and the change reached my phone at 40. I am told.
+    @Test func aChangeMadeBeforeMyGoingButDeliveredAfterIsFlagged() throws {
+        let p = try eventPost()
+        let change = try edit(p, EventDetails(title: "Picnic", start: 2_000_000), at: 25)
+        let going = try answer(me, p, .going, at: 30)
+        #expect(try event([p, change, going], received: [change.id: 40]).changedSinceMyAnswer)
+        // Delivered before my answer, I had seen it: not flagged.
+        #expect(try !event([p, change, going], received: [change.id: 28]).changedSinceMyAnswer)
+        // A late title-only change is still not a change of time or place.
+        var renamed = picnic
+        renamed.title = "Potluck"
+        let rename = try edit(p, renamed, at: 25)
+        #expect(try !event([p, rename, going], received: [rename.id: 40]).changedSinceMyAnswer)
     }
 
     @Test func aChangeIsNotFlaggedWhenICantGo() throws {

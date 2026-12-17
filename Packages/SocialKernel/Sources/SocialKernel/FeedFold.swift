@@ -81,10 +81,13 @@ public struct FeedComment: Equatable, Sendable, Identifiable {
 /// - Changes (`eventEdit`): only the post's own author's, and only valid ones (`isValid`; an
 ///   invalid one is ignored whole, its `cancelled` too). The details are the latest change's by
 ///   `(issuedAt, id)`, or the post's with none. Any counted change with `cancelled` cancels it for
-///   good. Retracting a change removes it, as for any record.
-/// - `changedSinceMyAnswer`: my answer is `going`, I am not the host, and the latest change whose
-///   start, end or place differs from the details before it (in `(issuedAt, id)` order) is later
-///   than my answer.
+///   good: retracting that change takes its details away but leaves the event cancelled.
+///   Retracting any other change removes it, as for any record.
+/// - `changedSinceMyAnswer`: my answer is `going`, I am not the host, and some change whose start,
+///   end or place differs from the details before it (in `(issuedAt, id)` order) reached this
+///   phone after my answer: its `max(issuedAt, receivedAt)` is later than my answer's `issuedAt`.
+///   So a change made before my answer but delivered after it flags. Only my own flag depends on
+///   when records reached this phone, so it need not agree with other phones.
 public enum FeedFold {
     /// What orders answers, reactions and changes: the later `issuedAt`, ties by the larger id.
     typealias Stamp = (issuedAt: UInt64, id: RecordID)
@@ -97,6 +100,8 @@ public enum FeedFold {
         var value: Value
         var issuedAt: UInt64
         var id: RecordID
+        /// When this phone first got it.
+        var receivedAt: UInt64
         var stamp: Stamp { (issuedAt, id) }
     }
 
@@ -142,12 +147,22 @@ public enum FeedFold {
         var reactions: [Aimed<String>] = []
         var answers: [Aimed<RSVPBody.Answer>] = []
         var changes: [Aimed<EventEditBody>] = []
+        // Cancelling is final: a cancelling change its author retracted still cancels, though its
+        // details no longer count.
+        var retractedCancels: [Aimed<EventEditBody>] = []
 
-        for (envelope, receivedAt) in byID.values where !isRetracted(envelope) {
+        for (envelope, receivedAt) in byID.values {
             let time = min(envelope.issuedAt, receivedAt)
             func aimed<Value>(at post: RecordID, _ value: Value) -> Aimed<Value> {
                 Aimed(post: post, scope: envelope.scope, author: envelope.author, value: value,
-                      issuedAt: envelope.issuedAt, id: envelope.id)
+                      issuedAt: envelope.issuedAt, id: envelope.id, receivedAt: receivedAt)
+            }
+            if isRetracted(envelope) {
+                if envelope.kind == .eventEdit, let record = envelope.decode(EventEditBody.self),
+                   record.body.cancelled {
+                    retractedCancels.append(aimed(at: record.body.post, record.body))
+                }
+                continue
             }
             switch envelope.kind {
             case .post:
@@ -205,23 +220,29 @@ public enum FeedFold {
         }
 
         // Events. A change counts only from the post's author, in its scope, and when valid.
+        func counts(_ change: Aimed<EventEditBody>) -> Bool {
+            guard let post = posts[change.post] else { return false }
+            return post.scope == change.scope && post.author == change.author && change.value.event.isValid
+        }
         var changesByPost: [RecordID: [Aimed<EventEditBody>]] = [:]
-        for change in changes {
-            guard let post = posts[change.post], post.scope == change.scope, post.author == change.author,
-                  change.value.event.isValid
-            else { continue }
+        for change in changes where counts(change) {
             changesByPost[change.post, default: []].append(change)
         }
+        let cancelledForGood = Set(retractedCancels.filter(counts).map(\.post))
         let latestAnswers = latestPerAuthor(answers, posts: posts)
         for (id, post) in posts {
             guard var event = post.event else { continue }
-            // The details before each change decide whether it moved the time or place.
-            var lastMove: Stamp?
+            if cancelledForGood.contains(id) { event.cancelled = true }
+            // The details before each change decide whether it moved the time or place. A move
+            // counts against my answer from when it reached this phone, so one made before my
+            // answer but delivered after it still flags.
+            var lastMoveReachedMe: UInt64?
             for change in (changesByPost[id] ?? []).sorted(by: { $0.stamp < $1.stamp }) {
                 let next = change.value.event
                 if next.start != event.details.start || next.end != event.details.end
                     || next.place != event.details.place {
-                    lastMove = change.stamp
+                    let reached = max(change.issuedAt, change.receivedAt)
+                    lastMoveReachedMe = max(lastMoveReachedMe ?? reached, reached)
                 }
                 event.details = next
                 if change.value.cancelled { event.cancelled = true }
@@ -232,7 +253,8 @@ public enum FeedFold {
             event.cantGo = inOrder.filter { $0.value == .cantGo }.map(\.author)
             if let mine = byAuthor[me] {
                 event.myAnswer = mine.value
-                if mine.value == .going, me != post.author, let lastMove, lastMove > mine.stamp {
+                if mine.value == .going, me != post.author, let lastMoveReachedMe,
+                   lastMoveReachedMe > mine.issuedAt {
                     event.changedSinceMyAnswer = true
                 }
             }
