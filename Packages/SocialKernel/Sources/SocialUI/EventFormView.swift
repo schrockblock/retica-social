@@ -8,11 +8,10 @@ import SocialFeatures
 struct EventFormFields: View {
     @Binding var draft: EventDraft
 
-
     var body: some View {
         TextField("Title", text: $draft.title)
             .accessibilityIdentifier("event.form.title")
-        DatePicker("Starts", selection: $draft.start)
+        DatePicker("Starts", selection: Binding(get: { draft.start }, set: { draft = Self.moving(draft, to: $0) }))
             .accessibilityIdentifier("event.form.start")
         Toggle("End time", isOn: Binding(
             get: { draft.end != nil },
@@ -34,9 +33,22 @@ struct EventFormFields: View {
         }
     }
 
+    /// A new start. The end moves by the same amount, as in Calendar, so the event keeps its length
+    /// and the Ends picker never holds a time before its range. (Moving it only once the start
+    /// passed it went wrong with the keypad, whose in-between times, such as 12:06 on the way to
+    /// 6:30, stretched the length first.)
+    static func moving(_ draft: EventDraft, to start: Date) -> EventDraft {
+        var moved = draft
+        moved.start = start
+        if let end = draft.end {
+            moved.end = end.addingTimeInterval(start.timeIntervalSince(draft.start))
+        }
+        return moved
+    }
+
     /// Why the draft cannot be sent yet, once there is something to say: a title or place over its
-    /// limit, a control character, or an end not after the start. nil while the title is just empty
-    /// (Post or Save is simply off).
+    /// limit, a line break or other control character, or an end not after the start. nil while the
+    /// title is just empty (Post or Save is simply off).
     static func hint(_ draft: EventDraft) -> String? {
         guard draft.details == nil else { return nil }
         let title = draft.title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -47,17 +59,21 @@ struct EventFormFields: View {
         if place.count > EventDetails.placeLimit.upperBound {
             return "The place can be up to \(EventDetails.placeLimit.upperBound) characters."
         }
-        if let end = draft.end, EventDraftSeconds.of(end) <= EventDraftSeconds.of(draft.start) {
+        if let end = draft.end, EventDraft.seconds(end) <= EventDraft.seconds(draft.start) {
             return "The end must be after the start."
         }
+        if hasControl(title) || hasControl(place) {
+            return "The title and place must be on one line."
+        }
         if title.isEmpty { return nil }
-        return "The title and place must be on one line."
+        return "This event can't be posted as it is."
     }
-}
 
-/// Whole Unix seconds, rounded down, as `EventDraft.details` counts them.
-private enum EventDraftSeconds {
-    static func of(_ date: Date) -> Int64 { Int64(date.timeIntervalSince1970.rounded(.down)) }
+    /// A line break, tab or other control character (general category Cc), as `EventDetails.valid`
+    /// refuses them.
+    private static func hasControl(_ s: String) -> Bool {
+        s.unicodeScalars.contains { $0.properties.generalCategory == .control }
+    }
 }
 
 /// The event part of the composer box: the fields, and a button that takes the event off again.

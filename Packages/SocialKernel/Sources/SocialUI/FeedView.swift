@@ -24,7 +24,7 @@ public struct FeedView: View {
             LazyVStack(spacing: 10) {
                 ComposerView(store: store.scope(state: \.composer, action: \.composer),
                              prompt: store.prompt, myName: store.people.name(of: store.me))
-                ComingUpRow(upcoming: { store.state.upcoming(now: $0, calendar: .current) }) {
+                ComingUpRow(upcoming: { FeedFold.upcoming(in: Array(store.items), now: $0, calendar: .current) }) {
                     store.send(.comingUpTapped)
                 }
                 if store.items.isEmpty {
@@ -70,7 +70,7 @@ public struct FeedView: View {
             set: { if !$0 { store.send(.comingUpDismissed) } })) {
             NavigationStack {
                 UpcomingEventsView(
-                    upcoming: { store.state.upcoming(now: $0, calendar: .current) },
+                    upcoming: { FeedFold.upcoming(in: Array(store.items), now: $0, calendar: .current) },
                     authorName: { store.people.name(of: $0) },
                     onOpen: { id in
                         // Close the list, then open the post on the feed's own stack.

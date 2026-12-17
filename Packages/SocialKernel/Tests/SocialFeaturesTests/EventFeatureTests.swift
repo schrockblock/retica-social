@@ -214,13 +214,15 @@ enum EventTestKit {
     let host = Signer.ephemeral()
     var me: IdentityHash { signer.identity }
 
-    func makeStore(_ state: PostDetailFeature.State, now: Date = FeedUITestKit.now) -> TestStoreOf<PostDetailFeature> {
+    func makeStore(_ state: PostDetailFeature.State, now: Date = FeedUITestKit.now,
+                   clock: any Clock<Duration> = ImmediateClock()) -> TestStoreOf<PostDetailFeature> {
         TestStore(initialState: state) {
             PostDetailFeature()
         } withDependencies: { [signer] in
             $0.signer = signer
             $0.date.now = now
             $0.calendar = EventTestKit.utc
+            $0.continuousClock = clock
         }
     }
 
@@ -483,9 +485,12 @@ enum EventTestKit {
         await store.send(.deleteTapped(item.id)) {
             $0.confirmDelete = PostDetailFeature.deleteEventDialog(item.id)
         }
-        // "Cancel Event" there asks the same "can't be undone" question as the page's own button.
+        // "Cancel Event" there asks the same "can't be undone" question as the page's own button,
+        // once the dialog has gone.
         await store.send(.confirmDelete(.presented(.cancelEvent))) {
             $0.confirmDelete = nil
+        }
+        await store.receive(\.cancelEventAlertDue) {
             $0.confirmEvent = PostDetailFeature.cancelEventAlert
         }
         await store.send(.confirmEvent(.presented(.cancel))) {
@@ -501,6 +506,50 @@ enum EventTestKit {
             $0.confirmDelete = nil
         }
         #expect(try #require(await published(store)).kind == .retract)
+    }
+
+    /// The delete dialog's "Cancel Event": the alert waits until the dialog has had time to close
+    /// (presenting it at once landed while the dialog was still going away).
+    @Test func theCancelQuestionWaitsForTheDeleteDialogToClose() async {
+        let guest = Signer.ephemeral().identity
+        let item = myEvent(going: [guest])
+        let clock = TestClock()
+        let store = makeStore(PostDetailFeature.State(me: me, item: item), clock: clock)
+        await store.send(.deleteTapped(item.id)) {
+            $0.confirmDelete = PostDetailFeature.deleteEventDialog(item.id)
+        }
+        await store.send(.confirmDelete(.presented(.cancelEvent))) {
+            $0.confirmDelete = nil
+        }
+        // Not yet: the dialog is still closing.
+        await clock.advance(by: PostDetailFeature.afterDialogDelay - .milliseconds(1))
+        #expect(store.state.confirmEvent == nil)
+        await clock.advance(by: .milliseconds(1))
+        await store.receive(\.cancelEventAlertDue) {
+            $0.confirmEvent = PostDetailFeature.cancelEventAlert
+        }
+    }
+
+    /// The event was cancelled (another device's change folded in) while the dialog closed: no
+    /// question comes up.
+    @Test func noCancelQuestionWhenTheEventStoppedBeingCancellableMeanwhile() async {
+        let guest = Signer.ephemeral().identity
+        let item = myEvent(going: [guest])
+        let clock = TestClock()
+        let store = makeStore(PostDetailFeature.State(me: me, item: item), clock: clock)
+        await store.send(.deleteTapped(item.id)) {
+            $0.confirmDelete = PostDetailFeature.deleteEventDialog(item.id)
+        }
+        await store.send(.confirmDelete(.presented(.cancelEvent))) {
+            $0.confirmDelete = nil
+        }
+        let cancelled = myEvent(going: [guest], cancelled: true)
+        await store.send(.binding(.set(\.item, cancelled))) {
+            $0.item = cancelled
+        }
+        await clock.advance(by: PostDetailFeature.afterDialogDelay)
+        await store.receive(\.cancelEventAlertDue)
+        #expect(store.state.confirmEvent == nil)
     }
 
     @Test func deletingAnEventNobodyElseIsGoingToAsksAsForAPost() async {

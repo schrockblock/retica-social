@@ -105,6 +105,7 @@ public struct ComposerView: View {
                     }
                 }
             }
+            .onChange(of: picked) { _, items in loadPicks(items) }
             Group {
                 if let error = store.error {
                     Text(error).foregroundStyle(.red)
@@ -187,20 +188,23 @@ public struct ComposerView: View {
         .buttonStyle(.plain)
         .disabled(photoRoom == 0 || store.isPosting || isLoadingPicks)
         .accessibilityIdentifier("composer.addPhotos")
-        .onChange(of: picked) { _, items in
-            guard !items.isEmpty else { return }
-            picked = []
-            isLoadingPicks = true
-            Task {
-                // In pick order. A pick whose file cannot be loaded goes in as empty bytes, so the
-                // composer drops it with its "couldn't be read" message like any unreadable file.
-                var files: [Data] = []
-                for item in items {
-                    files.append((try? await item.loadTransferable(type: Data.self)) ?? Data())
-                }
-                isLoadingPicks = false
-                store.send(.photosPicked(files))
+    }
+
+    /// The picker's picks, loaded once. Attached once, outside the `ViewThatFits` (which builds the
+    /// button in both of its layouts), so a pick is never loaded twice.
+    private func loadPicks(_ items: [PhotosPickerItem]) {
+        guard !items.isEmpty else { return }
+        picked = []
+        isLoadingPicks = true
+        Task {
+            // In pick order. A pick whose file cannot be loaded goes in as empty bytes, so the
+            // composer drops it with its "couldn't be read" message like any unreadable file.
+            var files: [Data] = []
+            for item in items {
+                files.append((try? await item.loadTransferable(type: Data.self)) ?? Data())
             }
+            isLoadingPicks = false
+            store.send(.photosPicked(files))
         }
     }
 

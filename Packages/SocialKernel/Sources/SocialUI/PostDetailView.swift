@@ -59,7 +59,7 @@ public struct PostDetailView: View {
         #endif
         .confirmationDialog($store.scope(state: \.confirmDelete, action: \.confirmDelete))
         .alert($store.scope(state: \.publicAnswerAlert, action: \.publicAnswerAlert))
-        .modifier(EventAlertAfterDialog(store: store, inEditSheet: false))
+        .modifier(EventAlert(store: store, inEditSheet: false))
         .sheet(isPresented: Binding(
             get: { store.eventEdit != nil },
             set: { if !$0, store.eventEdit != nil { store.send(.eventEditDismissed) } })) {
@@ -72,7 +72,7 @@ public struct PostDetailView: View {
                                onSave: { store.send(.eventEditSaveTapped) },
                                onCancel: { store.send(.eventEditDismissed) })
                     // "Change this event?" comes up over the sheet.
-                    .modifier(EventAlertAfterDialog(store: store, inEditSheet: true))
+                    .modifier(EventAlert(store: store, inEditSheet: true))
             }
         }
     }
@@ -283,30 +283,18 @@ public struct PostDetailView: View {
 }
 
 /// The event's confirmations ("Change this event?", "Cancel this event?"), shown from the page, or
-/// from the "Edit event" sheet while it is open, never both.
-///
-/// "Cancel Event" in the delete dialog closes the dialog and asks "Cancel this event?" in the same
-/// step. iOS cannot present an alert while the dialog is still going away, so the alert is held
-/// back until the dialog has had time to leave.
-private struct EventAlertAfterDialog: ViewModifier {
+/// from the "Edit event" sheet while it is open, never both. (After the delete dialog's "Cancel
+/// Event", the reducer waits for the dialog to close before asking: `cancelEventAlertDue`.)
+private struct EventAlert: ViewModifier {
     @Bindable var store: StoreOf<PostDetailFeature>
     let inEditSheet: Bool
-    @State private var holding = false
 
     func body(content: Content) -> some View {
         let scoped = $store.scope(state: \.confirmEvent, action: \.confirmEvent)
         let here = inEditSheet == (store.eventEdit != nil)
         content
             .alert(Binding(
-                get: { here && !holding ? scoped.wrappedValue : nil },
+                get: { here ? scoped.wrappedValue : nil },
                 set: { scoped.wrappedValue = $0 }))
-            .onChange(of: store.confirmDelete == nil) { _, closed in
-                guard closed, !inEditSheet else { return }
-                holding = true
-                Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(450))
-                    holding = false
-                }
-            }
     }
 }

@@ -175,6 +175,9 @@ public struct PostDetailFeature {
         /// The host's "Cancel event": asks before sending.
         case cancelEventTapped
         case confirmEvent(PresentationAction<ConfirmEvent>)
+        /// "Cancel Event" in the delete dialog, once the dialog has had time to close: now ask
+        /// "Cancel this event?" (iOS cannot present an alert while a dialog is still closing).
+        case cancelEventAlertDue
         case delegate(Delegate)
 
         public enum ConfirmDelete: Equatable, Sendable {
@@ -208,6 +211,12 @@ public struct PostDetailFeature {
     @Dependency(\.signer) var signer
     @Dependency(\.date.now) var now
     @Dependency(\.calendar) var calendar
+    @Dependency(\.continuousClock) var clock
+
+    /// How long "Cancel this event?" waits for the delete dialog to finish closing.
+    public static let afterDialogDelay: Duration = .milliseconds(500)
+
+    enum CancelID { case cancelEventAlert }
 
     public init() {}
 
@@ -276,7 +285,17 @@ public struct PostDetailFeature {
                 return .send(.delegate(.publish(envelope)))
 
             case .confirmDelete(.presented(.cancelEvent)):
-                // The same "can't be undone" question as the page's own "Cancel event".
+                // The same "can't be undone" question as the page's own "Cancel event", asked once
+                // the dialog has gone: presenting it in the same step lands while the dialog is
+                // still closing.
+                guard state.canChangeEvent else { return .none }
+                return .run { [clock] send in
+                    try await clock.sleep(for: Self.afterDialogDelay)
+                    await send(.cancelEventAlertDue)
+                }
+                .cancellable(id: CancelID.cancelEventAlert, cancelInFlight: true)
+
+            case .cancelEventAlertDue:
                 guard state.canChangeEvent else { return .none }
                 state.confirmEvent = Self.cancelEventAlert
                 return .none

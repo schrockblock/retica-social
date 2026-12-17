@@ -167,9 +167,11 @@ struct EventBlockView: View {
                 status("Ended", id: "event.ended", color: .secondary)
             } else if let onAnswer {
                 HStack(spacing: 8) {
-                    answerButton(EventAnswering.goingLabel, systemImage: "checkmark.circle",
+                    answerButton(EventAnswering.goingLabel, symbol: "checkmark.circle",
+                                 chosenSymbol: "checkmark.circle.fill",
                                  answer: .going, id: "event.going", action: onAnswer)
-                    answerButton(EventAnswering.cantGoLabel, systemImage: "xmark.circle",
+                    answerButton(EventAnswering.cantGoLabel, symbol: "xmark.circle",
+                                 chosenSymbol: "xmark.circle.fill",
                                  answer: .cantGo, id: "event.cantGo", action: onAnswer)
                 }
                 .padding(.top, 4)
@@ -190,14 +192,13 @@ struct EventBlockView: View {
             .accessibilityIdentifier(id)
     }
 
-    private func answerButton(_ title: String, systemImage: String, answer: RSVPBody.Answer, id: String,
-                              action: @escaping (RSVPBody.Answer) -> Void) -> some View {
+    private func answerButton(_ title: String, symbol: String, chosenSymbol: String, answer: RSVPBody.Answer,
+                              id: String, action: @escaping (RSVPBody.Answer) -> Void) -> some View {
         let chosen = event.myAnswer == answer
         return Button {
             action(answer)
         } label: {
-            Label(title, systemImage: chosen ? systemImage.replacingOccurrences(of: ".circle", with: ".circle.fill")
-                                             : systemImage)
+            Label(title, systemImage: chosen ? chosenSymbol : symbol)
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(chosen ? Color.white : FeedStyle.accent)
                 .padding(.vertical, 8)

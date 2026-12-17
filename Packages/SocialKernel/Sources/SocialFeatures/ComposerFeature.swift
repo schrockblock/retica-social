@@ -50,7 +50,7 @@ public struct EventDraft: Equatable, Sendable {
 
     public var isValid: Bool { details != nil }
 
-    static func seconds(_ date: Date) -> UInt64 {
+    public static func seconds(_ date: Date) -> UInt64 {
         UInt64(max(0, date.timeIntervalSince1970.rounded(.down)))
     }
 
