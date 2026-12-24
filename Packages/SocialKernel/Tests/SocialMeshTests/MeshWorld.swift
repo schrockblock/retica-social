@@ -33,6 +33,8 @@ import SocialNotify
 //  - The relay is ReTiCA's transport node, not rnsd (Gaefu). How reference RNS relays, rate-limits
 //    announces or answers path requests is read, not reproduced.
 //  - The push hub (dormant interfaces, APNs) and the notification extension.
+//  - Network stamps: the phones run with `NetworkStampPolicy.off` (see `applyClocks`), and the
+//    relay enforces none (an RNS 1.6.2 node drops an unstamped announce, path or link request).
 //  - Each connection a phone makes is a fresh relay slot, up to `maxConnectionsPerRelayLife`; the
 //    relay learns of a drop at once.
 //  - Frames arrive whole, in order, with no delay, or not at all: no reordering, latency, partial
@@ -180,6 +182,13 @@ final class MeshWorld {
 
     nonisolated func applyClocks(_ values: inout DependencyValues) {
         values.context = .live
+        // Except network stamps (`NetworkStampPolicy`): live, every phone would mine its announce
+        // stamp at value 25 (tens of seconds of CPU in a debug build) and hold its announces for it,
+        // while `settle()` reads real-time quiet as "nothing moves", and the live stamp store would
+        // write into this process's UserDefaults. The world's relay does not enforce stamps, so off
+        // changes nothing it can observe; stamping is `NetworkStampTests`'.
+        values.networkStampPolicy = .off
+        values.destinationStampStore = .inert
         let world = self
         let date = DateGenerator { world.now }
         values.continuousClock = clock
