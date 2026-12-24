@@ -6,6 +6,7 @@ import ReTiCAInterfaces
 import ReTiCATransport
 import SocialKernel
 import SocialNotify
+import os
 
 /// The reducer bridging ReTiCA's `TransportEndpoint` to ReticaSocial. Adapted from Nbhd's
 /// `NbhdMesh/MeshClientLive.swift` (`MeshRoot`), which wraps `LXMFNode`; ReticaSocial has no LXMF,
@@ -244,6 +245,10 @@ public struct MeshRoot {
     }
 
     @Dependency(\.continuousClock) var clock
+    @Dependency(\.networkStampPolicy) var networkStampPolicy
+    @Dependency(\.destinationStampStore) var destinationStampStore
+
+    static let log = Logger(subsystem: SocialConfig.bundleID, category: "mesh")
 
     public init() {}
 
@@ -253,7 +258,16 @@ public struct MeshRoot {
         Reduce { state, action in
             switch action {
             case .start:
-                return .concatenate(register(&state), .send(.endpoint(.start)))
+                // Stamp what we send (`NetworkStampPolicy`), set before the endpoint starts below.
+                if networkStampPolicy.stampsWhatWeSend {
+                    state.endpoint.transport.stampDestinations = true
+                    state.endpoint.transport.stampPathRequests = true
+                    state.endpoint.linkPlane.alwaysStampLinkRequests = true
+                }
+                // Our announce's saved stamp reaches Transport before any interface can come up and
+                // announce: an announce made before it is back would start a search for one we have.
+                return .concatenate(register(&state), rehydrateDestinationStamp(state),
+                                    .send(.endpoint(.start)))
 
             case .stop:
                 state.awaitedLinks = [:]
@@ -443,6 +457,14 @@ public struct MeshRoot {
                 effects.append(.send(.delegate(.requestFailed(linkID: linkID))))
             }
 
+        case let .delegate(.destinationStampGenerated(destination, stamp, value)):
+            // Mined once per destination (an identity's first launch, or after a stamp stopped
+            // fitting). The time it took is the gap between this line and the `announce held` line
+            // before it in the device log. `reticasocial.sync` is our only announcing destination.
+            guard destination == SocialSyncDestination.hash(forIdentityHash: state.identity.hash) else { break }
+            destinationStampStore.save(destination, stamp)
+            MeshRoot.log.notice("destination stamp mined for \(destination.prefix(4).map { String(format: "%02x", $0) }.joined(), privacy: .public): value \(value, privacy: .public), saved")
+
         case let .delegate(.requestFailed(linkID, _)):
             effects.append(.send(.delegate(.requestFailed(linkID: linkID))))
 
@@ -506,6 +528,19 @@ public struct MeshRoot {
         else { return .none }
         state.syncHash = destination.hash
         return .send(.endpoint(.registerLocalDestination(destination)))
+    }
+
+    /// `.rehydrateDestinationStamp` for our sync destination when a stamp for it was saved. Without
+    /// one, its first announce mines it and waits for it, which the log line here dates.
+    private func rehydrateDestinationStamp(_ state: State) -> Effect<Action> {
+        let ours = SocialSyncDestination.hash(forIdentityHash: state.identity.hash)
+        guard let stamp = destinationStampStore.load(ours) else {
+            if networkStampPolicy.stampsWhatWeSend {
+                MeshRoot.log.notice("announce held: no saved destination stamp, mining one at the first announce")
+            }
+            return .none
+        }
+        return .send(.endpoint(.rehydrateDestinationStamp(destinationHash: ours, stamp: stamp)))
     }
 
     /// Announce now if `immediate` or the window since the last announce has elapsed; otherwise
